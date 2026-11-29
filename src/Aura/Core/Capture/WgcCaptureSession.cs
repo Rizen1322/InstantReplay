@@ -23,12 +23,14 @@ internal sealed class WgcCaptureSession : IScreenCapture
 
     private GraphicsCaptureItem? _item;
     private Direct3D11CaptureFramePool? _framePool;
-    private GraphicsCaptureSession? _session;
+    private volatile GraphicsCaptureSession? _session;
     private int _monitorIndex;
     private int _targetFps;
     private long _generation;
     private volatile bool _prepared;
     private bool _started;
+    private volatile bool _borderDisablePending;
+    private int _borderRecoveryAttempted;
     private long _minFrameIntervalTicks;
     private long _lastAcceptedTicks;
     /// <summary>Отбор по сетке слотов (эксперимент AURA_CAPTURE_GATE=1); null — по времени.</summary>
@@ -98,6 +100,8 @@ internal sealed class WgcCaptureSession : IScreenCapture
             _generation = generation;
             _prepared = false;
             _started = false;
+            _borderDisablePending = false;
+            Interlocked.Exchange(ref _borderRecoveryAttempted, 0);
             _minFrameIntervalTicks = targetFps > 0 ? 10_000_000L / targetFps : 0;
             _lastAcceptedTicks = 0;
             _slotGate = Encoding.CaptureGate.UsesSlotGate && targetFps > 0 ? new Encoding.CaptureSlotGate(targetFps, Encoding.CaptureGate.PerSlot) : null;
@@ -207,16 +211,71 @@ internal sealed class WgcCaptureSession : IScreenCapture
     private void DisableBorder()
     {
         if (!CaptureAccess.IsBorderControlSupported || _session is null) return;
+
+        WgcBorderDisableResult result = WgcBorderPolicy.TryDisableBorder(
+            disableOnCurrentSession: () => _session!.IsBorderRequired = false,
+            recreateSession: () =>
+            {
+                GraphicsCaptureSession? previous = _session;
+                _session = null;
+                previous?.Dispose();
+                _session = _framePool!.CreateCaptureSession(_item!);
+            },
+            sleep: Thread.Sleep);
+
+        if (_session is null)
+            _session = _framePool!.CreateCaptureSession(_item!);
+
+        switch (result.Outcome)
+        {
+            case WgcBorderDisableOutcome.Disabled:
+                if (result.Attempts > 1)
+                    Log.Info("Capture", $"Рамка записи отключена после ожидания DWM (попытка {result.Attempts}, {result.ElapsedWaitMs} мс)");
+                if (!CaptureAccess.BorderlessGranted)
+                    Log.Warn("Capture", "Права на захват без рамки нет — рамка записи останется");
+                break;
+
+            case WgcBorderDisableOutcome.TransientFailureExhausted:
+                _borderDisablePending = true;
+                Log.Warn("Capture", $"Не удалось отключить рамку записи после {result.Attempts} попыток ({result.ElapsedWaitMs} мс): {result.LastError?.Message} — попробую снять рамку при приходе кадров");
+                break;
+
+            case WgcBorderDisableOutcome.PermanentFailure:
+                Log.Warn("Capture", $"Не удалось отключить рамку записи: {result.LastError?.Message}");
+                break;
+        }
+    }
+
+    private bool TryRecoverBorderAfterStart()
+    {
+        _borderDisablePending = false;
+        GraphicsCaptureSession? session = _session;
+        if (session is null || !_prepared) return false;
+
         try
         {
-            _session.IsBorderRequired = false;
-            if (!CaptureAccess.BorderlessGranted)
-                Log.Warn("Capture", "Права на захват без рамки нет — рамка записи останется");
+            session.IsBorderRequired = false;
         }
         catch (Exception ex)
         {
-            Log.Warn("Capture", $"Не удалось отключить рамку записи: {ex.Message}");
+            Log.Warn("Capture", $"Рамка записи не отключилась даже после прихода кадров: {ex.Message}");
+            return false;
         }
+
+        if (Failed is not { } failed)
+        {
+            Log.Info("Capture", "Рамка записи отключена после прихода кадров");
+            return false;
+        }
+
+        Log.Info("Capture", "DWM восстановился после старта — пересобираю WGC для гарантированного снятия рамки");
+        failed.Invoke(new CaptureFailure(
+            CaptureFailureKind.CaptureFormatChanged,
+            new InvalidOperationException("Повторное отключение рамки записи после восстановления DWM"),
+            $"{_sourceName}: снятие рамки после восстановления DWM",
+            _generation,
+            _targetRevision));
+        return true;
     }
 
     private int PoolSizeFor(int height)
@@ -303,6 +362,11 @@ internal sealed class WgcCaptureSession : IScreenCapture
                 ReportFormatChange(previousWidth, previousHeight);
                 return;
             }
+
+            if (_borderDisablePending &&
+                Interlocked.Exchange(ref _borderRecoveryAttempted, 1) == 0 &&
+                TryRecoverBorderAfterStart())
+                return;
 
             long ticks = frame.SystemRelativeTime.Ticks;
             Interlocked.Increment(ref _framesReceived);
@@ -468,6 +532,8 @@ internal sealed class WgcCaptureSession : IScreenCapture
     {
         _prepared = false;
         _started = false;
+        _borderDisablePending = false;
+        Interlocked.Exchange(ref _borderRecoveryAttempted, 0);
         if (_framePool is not null) _framePool.FrameArrived -= OnFrameArrived;
         if (_item is not null) _item.Closed -= OnItemClosed;
         _item = null;

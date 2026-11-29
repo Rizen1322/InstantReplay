@@ -71,10 +71,10 @@ public static class CaptureAccess
         lock (Sync)
         {
             if (_requested) return;
-            _requested = true;
 
             if (!IsBorderControlSupported)
             {
+                _requested = true;
                 Log.Warn("Capture", "ОС не умеет отключать рамку записи (нужна Windows 11) — рамка останется");
                 return;
             }
@@ -86,6 +86,7 @@ public static class CaptureAccess
 
             if (!ApiInformation.IsTypePresent("Windows.Graphics.Capture.GraphicsCaptureAccess"))
             {
+                _requested = true;
                 Log.Info("Capture", "GraphicsCaptureAccess недоступен — полагаемся на IsBorderRequired");
                 return;
             }
@@ -102,6 +103,7 @@ public static class CaptureAccess
                     return;
                 }
                 Report(task.Result);
+                _requested = true;
             }
             catch (Exception ex)
             {
