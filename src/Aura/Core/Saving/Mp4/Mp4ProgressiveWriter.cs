@@ -42,7 +42,7 @@ public static class Mp4ProgressiveWriter
 {
     private const long ChunkTicks = 5_000_000; // 0.5 с
 
-    private sealed class Track
+    internal sealed class Track
     {
         public required bool Audio;
         public required int Timescale;
@@ -60,9 +60,110 @@ public static class Mp4ProgressiveWriter
         public IReadOnlyList<byte[]>? AudioFrames;
     }
 
-    /// <summary>Записать клип в поток. Возвращает число записанных байт.</summary>
-    public static long Write(Stream output, Mp4VideoFormat video, IMp4VideoSource frames,
-                             IReadOnlyList<Mp4AudioInput> audio, Action<double>? progress = null)
+    /// <summary>Заранее собранные таблицы контейнера и точный размер файла до начала записи.</summary>
+    public sealed class Prepared
+    {
+        private readonly Mp4VideoFormat _video;
+        private readonly IMp4VideoSource _frames;
+        private readonly List<Track> _tracks;
+        private readonly List<(int Track, int Chunk)> _order;
+        private readonly byte[] _ftyp;
+        private readonly byte[] _moov;
+        private readonly bool _mdat64;
+        private readonly long _dataBytes;
+
+        internal Prepared(
+            Mp4VideoFormat video,
+            IMp4VideoSource frames,
+            List<Track> tracks,
+            List<(int Track, int Chunk)> order,
+            byte[] ftyp,
+            byte[] moov,
+            bool mdat64,
+            long dataBytes)
+        {
+            _video = video;
+            _frames = frames;
+            _tracks = tracks;
+            _order = order;
+            _ftyp = ftyp;
+            _moov = moov;
+            _mdat64 = mdat64;
+            _dataBytes = dataBytes;
+            long mdatHeader = mdat64 ? 16 : 8;
+            TotalBytes = ftyp.Length + moov.Length + mdatHeader + dataBytes;
+        }
+
+        /// <summary>Точный итоговый размер MP4 в байтах — для предварительного выделения места на диске.</summary>
+        public long TotalBytes { get; }
+
+        /// <summary>Записать подготовленный MP4 в поток. Возвращает число записанных байт.</summary>
+        public long WriteTo(Stream output, Action<double>? progress = null)
+        {
+            output.Write(_ftyp);
+            output.Write(_moov);
+            var header = new BoxWriter();
+            if (_mdat64)
+            {
+                header.U32(1);
+                header.FourCc("mdat");
+                header.U64((ulong)(_dataBytes + 16));
+            }
+            else
+            {
+                header.U32((uint)(_dataBytes + 8));
+                header.FourCc("mdat");
+            }
+            output.Write(header.Span);
+
+            byte[] scratch = ArrayPool<byte>.Shared.Rent(1 << 20);
+            long written = 0;
+            long lastReport = 0;
+            try
+            {
+                foreach (var (t, c) in _order)
+                {
+                    var track = _tracks[t];
+                    var (first, count) = track.Chunks[c];
+                    for (int i = first; i < first + count; i++)
+                    {
+                        if (!track.Audio)
+                        {
+                            var data = _frames.Data(i);
+                            if (scratch.Length < track.Sizes[i] + 64)
+                            {
+                                ArrayPool<byte>.Shared.Return(scratch);
+                                scratch = ArrayPool<byte>.Shared.Rent(track.Sizes[i] + 64);
+                            }
+                            int size = VideoSamples.Write(_video.Codec, data, scratch);
+                            if (size != track.Sizes[i])
+                                throw new InvalidOperationException("Размер кадра изменился между проходами");
+                            output.Write(scratch, 0, size);
+                        }
+                        else
+                        {
+                            output.Write(track.AudioFrames![i]);
+                        }
+                        written += track.Sizes[i];
+                    }
+                    if (progress is not null && written - lastReport > 4 << 20)
+                    {
+                        lastReport = written;
+                        progress(Math.Clamp(written / (double)Math.Max(1, _dataBytes), 0, 1));
+                    }
+                }
+            }
+            finally { ArrayPool<byte>.Shared.Return(scratch); }
+
+            if (written != _dataBytes) throw new InvalidOperationException("Записано не столько, сколько объявлено");
+            progress?.Invoke(1);
+            return TotalBytes;
+        }
+    }
+
+    /// <summary>Подготовить таблицы MP4 и узнать точный итоговый размер файла до открытия потока.</summary>
+    public static Prepared Prepare(Mp4VideoFormat video, IMp4VideoSource frames,
+                                   IReadOnlyList<Mp4AudioInput> audio)
     {
         if (frames.Count == 0) throw new InvalidOperationException("Нет кадров");
 
@@ -164,66 +265,13 @@ public static class Mp4ProgressiveWriter
         }
         moov = BuildMoov(tracks, co64);   // размер тот же — ширина полей не зависит от значений
 
-        // ---- 4. Запись ----
-        output.Write(ftyp.Span);
-        output.Write(moov);
-        var header = new BoxWriter();
-        if (mdat64)
-        {
-            header.U32(1);
-            header.FourCc("mdat");
-            header.U64((ulong)(dataBytes + 16));
-        }
-        else
-        {
-            header.U32((uint)(dataBytes + 8));
-            header.FourCc("mdat");
-        }
-        output.Write(header.Span);
-
-        byte[] scratch = ArrayPool<byte>.Shared.Rent(1 << 20);
-        long written = 0;
-        long lastReport = 0;
-        try
-        {
-            foreach (var (t, c) in order)
-            {
-                var track = tracks[t];
-                var (first, count) = track.Chunks[c];
-                for (int i = first; i < first + count; i++)
-                {
-                    if (!track.Audio)
-                    {
-                        var data = frames.Data(i);
-                        if (scratch.Length < track.Sizes[i] + 64)
-                        {
-                            ArrayPool<byte>.Shared.Return(scratch);
-                            scratch = ArrayPool<byte>.Shared.Rent(track.Sizes[i] + 64);
-                        }
-                        int size = VideoSamples.Write(video.Codec, data, scratch);
-                        if (size != track.Sizes[i])
-                            throw new InvalidOperationException("Размер кадра изменился между проходами");
-                        output.Write(scratch, 0, size);
-                    }
-                    else
-                    {
-                        output.Write(track.AudioFrames![i]);
-                    }
-                    written += track.Sizes[i];
-                }
-                if (progress is not null && written - lastReport > 4 << 20)
-                {
-                    lastReport = written;
-                    progress(Math.Clamp(written / (double)Math.Max(1, dataBytes), 0, 1));
-                }
-            }
-        }
-        finally { ArrayPool<byte>.Shared.Return(scratch); }
-
-        if (written != dataBytes) throw new InvalidOperationException("Записано не столько, сколько объявлено");
-        progress?.Invoke(1);
-        return ftyp.Length + moov.Length + mdatHeader + dataBytes;
+        return new Prepared(video, frames, tracks, order, ftyp.ToArray(), moov, mdat64, dataBytes);
     }
+
+    /// <summary>Записать клип в поток. Возвращает число записанных байт.</summary>
+    public static long Write(Stream output, Mp4VideoFormat video, IMp4VideoSource frames,
+                             IReadOnlyList<Mp4AudioInput> audio, Action<double>? progress = null) =>
+        Prepare(video, frames, audio).WriteTo(output, progress);
 
     private static byte[] BuildMoov(List<Track> tracks, bool co64)
     {

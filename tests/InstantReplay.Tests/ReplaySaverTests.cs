@@ -1,0 +1,170 @@
+using Aura.Core.Buffering;
+using Aura.Core.Saving;
+using Aura.Core.Saving.Mp4;
+using Xunit;
+
+namespace InstantReplay.Tests;
+
+public class ReplaySaverTests
+{
+    private const long FrameTicks = 166_666;
+    private static readonly byte[] H264Sps = Convert.FromHexString("6764001facb201405ff2e022000003000200000300f01e306490");
+    private static readonly byte[] H264Pps = Convert.FromHexString("68ebc3cb22c0");
+
+    private static byte[] AnnexB(params byte[][] nals)
+    {
+        var ms = new MemoryStream();
+        foreach (var nal in nals) { ms.Write([0, 0, 0, 1]); ms.Write(nal); }
+        return ms.ToArray();
+    }
+
+    private static byte[] Slice(byte header, int length, byte fill)
+    {
+        var nal = new byte[length];
+        Array.Fill(nal, fill);
+        nal[0] = header;
+        nal[^1] = 0x80;
+        return nal;
+    }
+
+    private sealed class FramesSource(List<(byte[] Data, bool Key)> frames, long frameTicks) : IMp4VideoSource
+    {
+        public int Count => frames.Count;
+        public ReadOnlySpan<byte> Data(int i) => frames[i].Data;
+        public long Pts(int i) => i * frameTicks;
+        public long Dts(int i) => i * frameTicks;
+        public bool IsKeyframe(int i) => frames[i].Key;
+        public long LastDuration => frameTicks;
+    }
+
+    private static List<(byte[] Data, bool Key)> MakeClip(int count)
+    {
+        var list = new List<(byte[], bool)>(count);
+        for (int i = 0; i < count; i++)
+        {
+            bool key = i % 30 == 0;
+            byte[] frame = key
+                ? AnnexB(H264Sps, H264Pps, Slice(0x65, 800, (byte)i))
+                : AnnexB(Slice(0x41, 250 + i, (byte)i));
+            list.Add((frame, key));
+        }
+        return list;
+    }
+
+    [Fact]
+    public void Prepared_mp4_matches_write_byte_for_byte_and_predicts_exact_total_bytes()
+    {
+        var frames = MakeClip(60);
+        var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 1920, 1080, [], frames[0].Data)
+                     with { FrameRate = 60 };
+        var aac = new Mp4AudioFormat(48000, 2, Mp4AudioFormat.AacLcConfig(48000, 2), 192000, "Game audio");
+        var audioFrames = Enumerable.Range(0, 47).Select(i => new byte[] { 0x21, (byte)i, 0x10 }).ToList();
+        var audioInputs = new[] { new Mp4AudioInput(aac, audioFrames, 0) };
+
+        var directMs = new MemoryStream();
+        long directBytes = Mp4ProgressiveWriter.Write(directMs, format, new FramesSource(frames, FrameTicks), audioInputs);
+
+        var prepared = Mp4ProgressiveWriter.Prepare(format, new FramesSource(frames, FrameTicks), audioInputs);
+        var preparedMs = new MemoryStream();
+        long writtenBytes = prepared.WriteTo(preparedMs);
+
+        Assert.Equal(directBytes, prepared.TotalBytes);
+        Assert.Equal(prepared.TotalBytes, writtenBytes);
+        Assert.Equal(directMs.ToArray(), preparedMs.ToArray());
+    }
+
+    [Fact]
+    public void Save_preallocates_publishes_atomically_and_leaves_no_part_file()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "AuraTests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        var buffer = new ReplayVideoBuffer { MaxDurationTicks = 5 * 10_000_000L };
+        try
+        {
+            buffer.Allocate(8_000_000, seconds: 5);
+            var frames = MakeClip(30);
+            for (int i = 0; i < frames.Count; i++)
+            {
+                var (data, key) = frames[i];
+                buffer.Add(new EncodedFrame(data, 0, data.Length, i * FrameTicks, FrameTicks, key));
+            }
+
+            using var snapshot = buffer.TakeSnapshot(5 * 10_000_000L, out long token);
+            try
+            {
+                var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 1920, 1080, [], snapshot[0].Span)
+                             with { FrameRate = 60 };
+                var aac = new Mp4AudioFormat(48000, 2, Mp4AudioFormat.AacLcConfig(48000, 2), 192000, "Game");
+                var audioFrames = Enumerable.Range(0, 20).Select(i => new byte[] { 0x21, (byte)i, 0x10 }).ToList();
+                var audio = new AudioSnapshot([new AudioTrackSnapshot(AudioTrackKind.Game, audioFrames, 0)]);
+                var tracks = new[] { (AudioTrackKind.Game, aac) };
+
+                // Заранее посчитаем ожидаемый размер тем же Prepare, чтобы убедиться, что файл совпадает байт в байт.
+                var expectedPrepared = Mp4ProgressiveWriter.Prepare(
+                    format,
+                    new FramesSource(frames, FrameTicks),
+                    [new Mp4AudioInput(aac, audioFrames, 0)]);
+
+                string target = Path.Combine(tempDir, "clip.mp4");
+                string published = ReplaySaver.Save(target, snapshot, format, audio, tracks);
+
+                Assert.Equal(target, published);
+                Assert.True(File.Exists(published));
+                Assert.False(File.Exists(target + ".part"));
+                Assert.Equal(expectedPrepared.TotalBytes, new FileInfo(published).Length);
+            }
+            finally
+            {
+                buffer.ReleaseSnapshot(token);
+            }
+        }
+        finally
+        {
+            buffer.Clear();
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Save_picks_next_available_path_when_target_already_exists()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "AuraTests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        var buffer = new ReplayVideoBuffer { MaxDurationTicks = 5 * 10_000_000L };
+        try
+        {
+            buffer.Allocate(8_000_000, seconds: 5);
+            var frames = MakeClip(10);
+            for (int i = 0; i < frames.Count; i++)
+            {
+                var (data, key) = frames[i];
+                buffer.Add(new EncodedFrame(data, 0, data.Length, i * FrameTicks, FrameTicks, key));
+            }
+
+            using var snapshot = buffer.TakeSnapshot(5 * 10_000_000L, out long token);
+            try
+            {
+                var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 1920, 1080, [], snapshot[0].Span)
+                             with { FrameRate = 60 };
+                string target = Path.Combine(tempDir, "clip.mp4");
+                File.WriteAllText(target, "existing");
+
+                string published = ReplaySaver.Save(target, snapshot, format, AudioSnapshot.Empty, []);
+
+                Assert.NotEqual(target, published);
+                Assert.True(File.Exists(published));
+                Assert.False(File.Exists(target + ".part"));
+                Assert.Equal("existing", File.ReadAllText(target));
+            }
+            finally
+            {
+                buffer.ReleaseSnapshot(token);
+            }
+        }
+        finally
+        {
+            buffer.Clear();
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+}

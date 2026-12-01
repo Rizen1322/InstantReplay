@@ -256,16 +256,10 @@ public sealed partial class ReplayEngine
         // тогда мог бы вернуть Running/Stopped и сбить честный статус блокировки.
         // В Recovering состояние и так ведёт восстановление.
         if (_state == EngineState.Running) SetState(EngineState.Saving);
-        bool inGame = !string.Equals(game, "Desktop", StringComparison.OrdinalIgnoreCase);
         lock (_saveQueueSync) _savingActive = true;
         _saveTask = Task.Run(() =>
         {
             _saveTaskId = Task.CurrentId;
-            // Пакетная фоновая работа не должна конкурировать с потоками захвата и
-            // кодирования: в замерах сохранение на обычном приоритете давало дропы.
-            var self = Thread.CurrentThread;
-            var previousPriority = self.Priority;
-            self.Priority = ThreadPriority.BelowNormal;
             string? file = null;
             try
             {
@@ -275,7 +269,7 @@ public sealed partial class ReplayEngine
                 file = ReserveFilePath(game, "replay", capturedAt);
                 Log.Info("Saver", $"До записи: {saveClock.ElapsedMilliseconds} мс с начала обработки сохранения, " +
                                   $"снимок видео {snapshotMs} мс, ожидание/снимок AAC {audioMs} мс; файл {file}");
-                string published = SaveWithRescue(file, video, videoFormat, audio, audioTracks, inGame);
+                string published = SaveWithRescue(file, video, videoFormat, audio, audioTracks);
                 _storage.RegisterSaved(published);
                 // ГРУППА ОБЯЗАНА ОСТАВАТЬСЯ "stats": обработчик групп video/audio/replay
                 // берёт _lifecycle, а Stop() в это время ждёт ЭТУ задачу под тем же замком.
@@ -295,7 +289,6 @@ public sealed partial class ReplayEngine
                 // Файл записан — возвращаем буферу место, которое занимали кадры клипа.
                 lease.Dispose();
                 if (file is not null) ReleaseFilePath(file);
-                self.Priority = previousPriority;
                 CompleteSavingState();
             }
         });
@@ -344,12 +337,12 @@ public sealed partial class ReplayEngine
     /// заблокировал антивирус — клип всё равно должен где-то оказаться.
     /// </summary>
     private string SaveWithRescue(string file, VideoSnapshot video, Mp4VideoFormat videoFormat,
-        AudioSnapshot audio, List<(AudioTrackKind, Mp4AudioFormat)> audioTracks, bool inGame)
+        AudioSnapshot audio, List<(AudioTrackKind, Mp4AudioFormat)> audioTracks)
     {
         try
         {
             return ReplaySaver.Save(file, video, videoFormat, audio, audioTracks,
-                                    p => SaveProgress = p, gentleIo: inGame);
+                                    p => SaveProgress = p);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -360,7 +353,7 @@ public sealed partial class ReplayEngine
             string target = FileNaming.NextAvailablePath(Path.Combine(rescue, Path.GetFileName(file)), File.Exists);
             Log.Warn("Engine", $"Клип не записался в папку записей ({ex.Message}) — сохраняю в {target}");
             string published = ReplaySaver.Save(target, video, videoFormat, audio, audioTracks,
-                                                p => SaveProgress = p, gentleIo: false);
+                                                p => SaveProgress = p);
             Warning?.Invoke($"Папка записей недоступна ({ex.Message}). Клип сохранён в запасную папку: {published}");
             return published;
         }

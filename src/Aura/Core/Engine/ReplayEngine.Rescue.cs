@@ -121,8 +121,7 @@ public sealed partial class ReplayEngine
                              Path.GetFileNameWithoutExtension(reserved) + " (до сбоя)" + Path.GetExtension(reserved)),
                 File.Exists);
             var audio = WaitAndSnapshotAudio(part.StartTicks, part.EndTicks);
-            bool inGame = !string.Equals(part.Game, "Desktop", StringComparison.OrdinalIgnoreCase);
-            string published = SaveWithRescue(named, part.Video, part.Format, audio, part.AudioTracks, inGame);
+            string published = SaveWithRescue(named, part.Video, part.Format, audio, part.AudioTracks);
             _storage.RegisterSaved(published);
             Log.Info("Engine", $"Повтор до сбоя сохранён: {published}");
             return (published, part.Seconds);

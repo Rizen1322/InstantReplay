@@ -32,9 +32,19 @@ public static class ReplaySaver
     }
 
     /// <summary>
-    /// Записать клип. Пишется в соседний «.part» и переименовывается только после
-    /// успешной записи: незавершённый файл не носит имени клипа и не попадает в
-    /// библиотеку. Возвращает путь опубликованного файла.
+    /// Записать клип. Таблицы MP4 и точный размер файла рассчитываются заранее,
+    /// файл «.part» создаётся с предварительным выделением места (PreallocationSize),
+    /// заполняется последовательно, сбрасывается в кэш ОС и переименовывается только
+    /// после успешной записи: незавершённый файл не носит имени клипа и не попадает
+    /// в библиотеку. Возвращает путь опубликованного файла.
+    ///
+    /// Как и в OBS / ShadowPlay, принудительный FlushFileBuffers (Flush(true)) здесь
+    /// не вызывается: под игрой на общем диске он блокировал поток на десятки секунд,
+    /// удерживал снимок в арене до переполнения буфера и всё равно не защищал от
+    /// потери данных при падении ОС так, чтобы платить за это простоями при каждом клипе.
+    /// Запись в системный кэш + Flush() + закрытие дескриптора + переименование
+    /// гарантируют целостность при падении процесса или нехватке места, и файл
+    /// сразу доступен для чтения из кэша ОС, пока Lazy Writer сбрасывает его на SSD.
     /// </summary>
     public static string Save(
         string filePath,
@@ -42,8 +52,7 @@ public static class ReplaySaver
         Mp4VideoFormat videoFormat,
         AudioSnapshot audio,
         IReadOnlyList<(AudioTrackKind Kind, Mp4AudioFormat Format)> audioTracks,
-        Action<double>? progress = null,
-        bool gentleIo = false)
+        Action<double>? progress = null)
     {
         if (video.Count == 0) throw new InvalidOperationException("Видеобуфер пуст");
 
@@ -61,32 +70,26 @@ public static class ReplaySaver
             audioFrames += track.Frames.Count;
         }
 
+        var prepared = Mp4ProgressiveWriter.Prepare(videoFormat, new SnapshotSource(video), inputs);
+        long prepareMs = sw.ElapsedMilliseconds;
+
         Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
         string partPath = filePath + ".part";
         long fileBytes;
-        long flushMs;
-        long openMs, prepareMs, writeMs, bufferedFlushMs;
+        long openMs, writeMs, bufferedFlushMs;
         bool written = false;
         try
         {
-            using (var file = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.Read,
-                                             1 << 20, FileOptions.SequentialScan))
-            using (var stream = new GentleWriteStream(file, gentleIo))
+            long openStart = sw.ElapsedMilliseconds;
+            using (var file = OpenPartFile(partPath, prepared.TotalBytes))
             {
-                openMs = sw.ElapsedMilliseconds;
-                fileBytes = Mp4ProgressiveWriter.Write(stream, videoFormat, new SnapshotSource(video),
-                                                       inputs, progress);
-                prepareMs = stream.FirstWriteMs;
-                writeMs = stream.WriteElapsedMs;
-                stream.FinishIo();
+                openMs = sw.ElapsedMilliseconds - openStart;
+                long writeStart = sw.ElapsedMilliseconds;
+                fileBytes = prepared.WriteTo(file, progress);
+                writeMs = sw.ElapsedMilliseconds - writeStart;
                 long bufferedFlushStart = sw.ElapsedMilliseconds;
-                stream.Flush();
+                file.Flush();
                 bufferedFlushMs = sw.ElapsedMilliseconds - bufferedFlushStart;
-                // До переименования данные должны быть на диске, а не в кэше: иначе
-                // при выключении питания остаётся файл с именем клипа и нулями внутри
-                long flushStart = sw.ElapsedMilliseconds;
-                file.Flush(flushToDisk: true);
-                flushMs = sw.ElapsedMilliseconds - flushStart;
             }
             written = true;
         }
@@ -112,12 +115,32 @@ public static class ReplaySaver
         Log.Info("Saver", $"Сохранено: {published} ({videoFormat.Width}x{videoFormat.Height}, {video.Count} кадров за {clipSeconds:F1} с{fps}, " +
                           $"звук: {inputs.Count} дорожк., {audioFrames} кадров AAC); " +
                           $"{fileBytes / (1024 * 1024)} МБ за {ms} мс" +
-                          (ms > 0 ? $", {fileBytes / 1024.0 / 1024 / (ms / 1000.0):F0} МБ/с" : "") +
-                          $" (из них сброс на диск {flushMs} мс)");
-        Log.Info("Saver", $"Этапы: открытие/подготовка входа {openMs} мс, таблицы до первой записи {prepareMs} мс, " +
-                          $"подача в FileStream {writeMs} мс, Flush {bufferedFlushMs} мс, " +
-                          $"Flush(true) {flushMs} мс, публикация {ms - publishStart} мс");
+                          (ms > 0 ? $", {fileBytes / 1024.0 / 1024 / (ms / 1000.0):F0} МБ/с" : ""));
+        Log.Info("Saver", $"Этапы: подготовка таблиц {prepareMs} мс, открытие+prealloc {openMs} мс, " +
+                          $"запись в FileStream {writeMs} мс, Flush {bufferedFlushMs} мс, " +
+                          $"публикация {ms - publishStart} мс");
         return published;
+    }
+
+    private static FileStream OpenPartFile(string partPath, long preallocationSize)
+    {
+        try
+        {
+            return new FileStream(partPath, new FileStreamOptions
+            {
+                Mode = FileMode.Create,
+                Access = FileAccess.Write,
+                Share = FileShare.Read,
+                BufferSize = 1 << 20,
+                Options = FileOptions.SequentialScan,
+                PreallocationSize = preallocationSize,
+            });
+        }
+        catch (IOException ex) when ((ex.HResult & 0xFFFF) == 0x32 /* ERROR_NOT_SUPPORTED */)
+        {
+            return new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.Read,
+                                  1 << 20, FileOptions.SequentialScan);
+        }
     }
 
     internal static bool DiskFull(IOException ex) =>
@@ -160,90 +183,5 @@ public static class ReplaySaver
         public long Dts(int index) => snapshot[index].DtsTicks - _base;
         public bool IsKeyframe(int index) => snapshot[index].IsKeyframe;
         public long LastDuration => Math.Max(1, snapshot[snapshot.Count - 1].DurationTicks);
-    }
-
-    /// <summary>
-    /// Запись с пониженным приоритетом ввода-вывода, пока идёт игра.
-    ///
-    /// Залп в сотни мегабайт на диск не должен отбирать ввод-вывод у игры, поэтому
-    /// поток сохранения уходит в фоновый режим Windows. Но если запись затянулась
-    /// (под нагрузкой фоновый приоритет может растянуть её в разы), режим снимается
-    /// и файл дописывается в полную силу: клип важнее пары секунд чужой подгрузки.
-    /// Режим снимается и в Dispose — поток вернётся в пул без него.
-    /// </summary>
-    internal sealed class GentleWriteStream : Stream
-    {
-        private const long BudgetMs = 1500;
-
-        private readonly Stream _inner;
-        private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
-        private bool _escalated;
-        private readonly bool _gentle;
-        private readonly ThreadPriority _previousPriority = Thread.CurrentThread.Priority;
-        public long FirstWriteMs { get; private set; } = -1;
-        public long WriteElapsedMs => _clock.ElapsedMilliseconds - FirstWriteMs;
-        private long _bytesWritten;
-
-        public GentleWriteStream(Stream inner, bool gentle)
-        {
-            _inner = inner;
-            _gentle = gentle;
-        }
-
-        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
-
-        public override void Write(ReadOnlySpan<byte> buffer)
-        {
-            if (FirstWriteMs < 0)
-            {
-                FirstWriteMs = _clock.ElapsedMilliseconds;
-                // Таблицы MP4 уже построены; фоновый режим нужен только для вывода.
-                BackgroundIoScope.EnterIf(_gentle);
-            }
-            _inner.Write(buffer);
-            _bytesWritten += buffer.Length;
-            if (!_escalated && _clock.ElapsedMilliseconds > BudgetMs)
-            {
-                _escalated = true;
-                bool wasGentle = BackgroundIoScope.ReleaseForCurrentThread();
-                // BelowNormal под игрой, занявшей все ядра, почти не получает процессора:
-                // 677 МБ писались 50 с. Захват и кодирование на AboveNormal — Normal им не мешает.
-                // Прежний приоритет вернёт finally в ReplayEngine.SaveReplay.
-                var self = Thread.CurrentThread;
-                if (self.Priority < ThreadPriority.Normal) self.Priority = ThreadPriority.Normal;
-                Log.Info("Saver", $"Запись затянулась ({_clock.ElapsedMilliseconds} мс, передано {_bytesWritten} байт) — " +
-                                  (wasGentle ? "фоновый режим ввода-вывода снят, " : "") +
-                                  $"background active={BackgroundIoScope.IsActive}, приоритет {self.Priority}");
-            }
-        }
-
-        public void FinishIo()
-        {
-            BackgroundIoScope.ReleaseForCurrentThread();
-            // Финальный сброс не должен ждать свободного времени между запросами игры.
-            if (Thread.CurrentThread.Priority < ThreadPriority.Normal)
-                Thread.CurrentThread.Priority = ThreadPriority.Normal;
-        }
-
-        public override void Flush() => _inner.Flush();
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing)
-            {
-                BackgroundIoScope.ReleaseForCurrentThread();
-                Thread.CurrentThread.Priority = _previousPriority;
-            }
-            base.Dispose(disposing);
-        }
-
-        public override bool CanRead => false;
-        public override bool CanSeek => false;
-        public override bool CanWrite => true;
-        public override long Length => _inner.Length;
-        public override long Position { get => _inner.Position; set => throw new NotSupportedException(); }
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
     }
 }
