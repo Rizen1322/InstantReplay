@@ -12,9 +12,16 @@ using Vortice.MediaFoundation;
 
 static void Require(bool ok, string message) { if (!ok) throw new Exception(message); }
 bool uiOnly = args.Length == 2 && args[0] == "--ui-only";
+bool syncOnly = args.Length >= 1 && args[0] == "--sync-check";
 string root = uiOnly ? Path.GetFullPath(args[1]) : Path.GetFullPath(Path.Combine("artifacts", "tests", "assembly-" + Guid.NewGuid().ToString("N")));
 Directory.CreateDirectory(root);
 MediaFactory.MFStartup();
+if (syncOnly)
+{
+    await SyncCheck.Run(args.Length >= 2 ? args[1] : null, Path.Combine(root, "sync"));
+    MediaFactory.MFShutdown();
+    return;
+}
 string? mixedPreviewSource = null;
 async Task<string> Fixture(string name, Color color, int width, int height, double seconds, int frequency)
 {
@@ -263,6 +270,7 @@ if (args.Length > 0)
     catch (OperationCanceledException) { }
     Require(!Directory.GetDirectories(fallbackRoot, ".aura-normalize-*").Any(), "Cancelled VLC fallback leaked intermediates");
     Console.WriteLine("PASS: bundled codec fallback preserves selected/mixed audio, cuts and Unicode/apostrophe paths; cancellation cleans intermediates");
+    await SyncCheck.Run(ffmpeg, Path.Combine(root, "sync"));
 }
 Console.WriteLine("Fixtures: " + root);
 await CheckUi();

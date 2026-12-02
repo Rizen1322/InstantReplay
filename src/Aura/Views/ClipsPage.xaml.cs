@@ -407,6 +407,8 @@ public partial class ClipsPage : PageBase
     /// </summary>
     private void ToggleSelection(ClipItem clip)
     {
+        if (!_shown.Contains(clip)) return;
+
         if (clip.IsSelected)
         {
             clip.IsSelected = false;
@@ -587,6 +589,7 @@ public partial class ClipsPage : PageBase
                 // Пункт переключает выделение, поэтому и называется по действию,
                 // которое сделает: на отмеченной записи это «Снять выделение».
                 case "SelectItem" when named is MenuItem select:
+                    select.Visibility = Visibility.Visible;
                     select.Header = clip?.IsSelected == true ? "Снять выделение" : "Выделить";
                     break;
 

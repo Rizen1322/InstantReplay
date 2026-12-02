@@ -166,7 +166,7 @@ public static partial class VideoAssembly
                         }
                         Logging.Log.Warn("Editor", $"Windows не смогла выполнить монтаж (0x{ex.HResult:X8}: {ex.Message}); резервный путь с промежуточным перекодированием");
                         try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-                        await Task.Run(() => RenderWithVlcAsync(segments, temp, targetMegabytes, progress, ct), ct);
+                        await Task.Run(() => RenderWithVlcAsync(segments, temp, targetMegabytes, progress, ct, bitrateScale), ct);
                     }
             }
             if (!copied) await TranscodeAsync(0.90);
@@ -347,6 +347,18 @@ public static partial class VideoAssembly
         var composition = new MediaComposition();
         Logging.Log.Info("Editor", $"Windows: подготовка {segments.Count} видеофрагментов");
         var sources = new Dictionary<string, MediaClip>(StringComparer.OrdinalIgnoreCase);
+        var timings = new Dictionary<string, IReadOnlyList<Mp4Trim.TrackTiming>>(StringComparer.OrdinalIgnoreCase);
+        var tempFiles = new List<string>();
+        IReadOnlyList<Mp4Trim.TrackTiming> TimingsOf(string path)
+        {
+            string full = Path.GetFullPath(path);
+            if (!timings.TryGetValue(full, out var list))
+                timings[full] = list = string.Equals(Path.GetExtension(full), ".mp4", StringComparison.OrdinalIgnoreCase)
+                    ? Mp4Trim.ReadTrackTimings(full) : [];
+            return list;
+        }
+        try
+        {
         TimeSpan offset = TimeSpan.Zero;
         foreach (var segment in segments)
         {
@@ -356,17 +368,46 @@ public static partial class VideoAssembly
                 composition.Clips.Add(MediaClip.CreateFromColor(Windows.UI.Color.FromArgb(255, 0, 0, 0), segment.Gap));
                 offset += segment.Gap;
             }
-            var file = await StorageFile.GetFileFromPathAsync(System.IO.Path.GetFullPath(segment.Path));
+            string fullPath = System.IO.Path.GetFullPath(segment.Path);
+            var file = await StorageFile.GetFileFromPathAsync(fullPath);
             var clip = await MediaClip.CreateFromFileAsync(file);
             sources[segment.Path] = clip;
-            if (segment.Start >= clip.OriginalDuration || segment.End > clip.OriginalDuration + TimeSpan.FromMilliseconds(100))
+            var vTiming = TimingsOf(fullPath).FirstOrDefault(t => !t.Audio);
+            double videoEmpty = vTiming is not null &&
+                VideoSyncTiming.ShouldApplyEmptyEdit(clip.OriginalDuration.TotalSeconds, vTiming.EmptySeconds, vTiming.MediaDurationSeconds)
+                ? vTiming.EmptySeconds : 0;
+            if (segment.Start >= clip.OriginalDuration + TimeSpan.FromSeconds(videoEmpty) ||
+                segment.End > clip.OriginalDuration + TimeSpan.FromSeconds(videoEmpty) + TimeSpan.FromMilliseconds(100))
                 throw new InvalidDataException("Границы фрагмента выходят за конец видео.");
-            TimeSpan end = segment.End < clip.OriginalDuration ? segment.End : clip.OriginalDuration;
-            clip.TrimTimeFromStart = segment.Start;
-            clip.TrimTimeFromEnd = clip.OriginalDuration - end;
-            clip.Volume = 0;
-            composition.Clips.Add(clip);
-            offset += end - segment.Start;
+            if (videoEmpty > 0)
+            {
+                var mapped = VideoSyncTiming.MapVideoWindow(segment.Start, segment.End, clip.OriginalDuration, videoEmpty);
+                if (mapped is null)
+                {
+                    composition.Clips.Add(MediaClip.CreateFromColor(Windows.UI.Color.FromArgb(255, 0, 0, 0), segment.Duration));
+                    offset += segment.Duration;
+                    continue;
+                }
+                if (mapped.Value.LeadingBlack > TimeSpan.Zero)
+                {
+                    composition.Clips.Add(MediaClip.CreateFromColor(Windows.UI.Color.FromArgb(255, 0, 0, 0), mapped.Value.LeadingBlack));
+                    offset += mapped.Value.LeadingBlack;
+                }
+                clip.TrimTimeFromStart = mapped.Value.TrimFromStart;
+                clip.TrimTimeFromEnd = mapped.Value.TrimFromEnd;
+                clip.Volume = 0;
+                composition.Clips.Add(clip);
+                offset += clip.OriginalDuration - mapped.Value.TrimFromStart - mapped.Value.TrimFromEnd;
+            }
+            else
+            {
+                TimeSpan end = segment.End < clip.OriginalDuration ? segment.End : clip.OriginalDuration;
+                clip.TrimTimeFromStart = segment.Start;
+                clip.TrimTimeFromEnd = clip.OriginalDuration - end;
+                clip.Volume = 0;
+                composition.Clips.Add(clip);
+                offset += end - segment.Start;
+            }
         }
         Logging.Log.Info("Editor", "Windows: подготовка звуковых источников");
         foreach (string path in audioSegments.Select(p => p.Path).Concat(audioSegments.SelectMany(p => p.AudioEvents).Select(e => e.SourcePath).OfType<string>()).Distinct(StringComparer.OrdinalIgnoreCase))
@@ -377,16 +418,51 @@ public static partial class VideoAssembly
                 part.AudioEvents.Any(e => e.Track >= TrackCount(e.SourcePath ?? part.Path)))
                 throw new InvalidDataException("Выбранная звуковая дорожка отсутствует.");
         var sounds = AssemblyAudio.Sounds(audioSegments, TrackCount);
+        var audioClipsCache = new Dictionary<string, IReadOnlyList<Mp4Trim.AacClip>>(StringComparer.OrdinalIgnoreCase);
+        var wavCache = new Dictionary<(string Path, int Track), string>();
         foreach (var sound in sounds.Where(s => s.Gain > 0))
         {
             string path = sound.Path;
+            string fullPath = Path.GetFullPath(path);
             var source = sources[path];
-            int nativeTrack = (int)VideoEditor.WindowsAudioTrackIndex(path, source.EmbeddedAudioTracks.Count, sound.Track);
-            var audio = BackgroundAudioTrack.CreateFromEmbeddedAudioTrack(source.EmbeddedAudioTracks[nativeTrack]);
-            TimeSpan audioEnd = sound.End < audio.OriginalDuration ? sound.End : audio.OriginalDuration;
-            if (sound.Start >= audioEnd) continue;
-            audio.TrimTimeFromStart = sound.Start; audio.TrimTimeFromEnd = audio.OriginalDuration - audioEnd;
-            audio.Delay = sound.Position; audio.Volume = sound.Gain;
+            var audioTimings = TimingsOf(fullPath).Where(t => t.Audio).ToArray();
+            var aTiming = sound.Track >= 0 && sound.Track < audioTimings.Length ? audioTimings[sound.Track] : null;
+            BackgroundAudioTrack? audio = null;
+            double trackOffset = 0;
+            if (aTiming is { HasGaps: true } or { EmptySeconds: > 0.005 } or { MediaStartSeconds: > 0.005 })
+            {
+                try
+                {
+                    if (!wavCache.TryGetValue((fullPath, sound.Track), out string? wavPath))
+                    {
+                        if (!audioClipsCache.TryGetValue(fullPath, out var clips))
+                            audioClipsCache[fullPath] = clips = await Task.Run(() => Mp4Trim.ReadAudio(fullPath, ct), ct);
+                        wavPath = Path.Combine(Path.GetDirectoryName(temp)!, $".aura-wav-{Guid.NewGuid():N}.wav");
+                        tempFiles.Add(wavPath);
+                        await Task.Run(() => AudioMixdown.WriteGapFilledWav(clips[sound.Track], wavPath, ct), ct);
+                        wavCache[(fullPath, sound.Track)] = wavPath;
+                    }
+                    audio = await BackgroundAudioTrack.CreateFromFileAsync(await StorageFile.GetFileFromPathAsync(wavPath));
+                }
+                catch (NotSupportedException)
+                {
+                    audio = null;
+                }
+            }
+            if (audio is null)
+            {
+                int nativeTrack = (int)VideoEditor.WindowsAudioTrackIndex(path, source.EmbeddedAudioTracks.Count, sound.Track);
+                audio = BackgroundAudioTrack.CreateFromEmbeddedAudioTrack(source.EmbeddedAudioTracks[nativeTrack]);
+                if (aTiming is not null &&
+                    VideoSyncTiming.ShouldApplyEmptyEdit(audio.OriginalDuration.TotalSeconds, aTiming.EmptySeconds, aTiming.MediaDurationSeconds))
+                    trackOffset = aTiming.EmptySeconds;
+            }
+            var trim = VideoSyncTiming.MapAudioWindow(sound.Start, sound.End, sound.Position, audio.OriginalDuration, trackOffset);
+            if (trim is null) continue;
+            audio.TrimTimeFromStart = trim.Value.TrimFromStart;
+            audio.TrimTimeFromEnd = trim.Value.TrimFromEnd;
+            audio.Delay = trim.Value.Delay;
+            audio.Volume = sound.Gain;
             composition.BackgroundAudioTracks.Add(audio);
         }
         var profile = MediaEncodingProfile.CreateMp4(VideoEncodingQuality.HD1080p);
@@ -430,6 +506,12 @@ public static partial class VideoAssembly
         ct.ThrowIfCancellationRequested();
         if (result != TranscodeFailureReason.None)
             throw new WindowsTranscodeException($"Windows не смогла обработать формат видео ({result}). Выберите ffmpeg в окне сборки.");
+        }
+        finally
+        {
+            foreach (string tf in tempFiles)
+                try { File.Delete(tf); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
     }
 
     private static uint TargetBitrate(int megabytes, double seconds, double scale = 0.90)
@@ -487,7 +569,9 @@ public static partial class VideoAssembly
                 Args("-hwaccel", "cuda");
             else if (string.Equals(infos[segment.Path].VideoCodec, "av01", StringComparison.OrdinalIgnoreCase))
                 Args("-hwaccel", "d3d11va");
-            Args("-thread_queue_size", "512", "-ss", Number(segment.Start.TotalSeconds), "-t", Number(segment.Duration.TotalSeconds), "-i", System.IO.Path.GetFullPath(segment.Path));
+            Args("-thread_queue_size", "512");
+            if (segment.Start > TimeSpan.Zero) Args("-ss", Number(segment.Start.TotalSeconds));
+            Args("-t", Number(segment.Duration.TotalSeconds), "-i", System.IO.Path.GetFullPath(segment.Path));
         }
         var graph = new StringBuilder();
         var audioSources = new string[audible.Length];
@@ -503,13 +587,15 @@ public static partial class VideoAssembly
             {
                 double relStart = (sound.Start - owner.Start).TotalSeconds;
                 double relEnd = (sound.End - owner.Start).TotalSeconds;
-                audioSources[i] = $"[{sound.Owner}:a:{sound.Track}]atrim=start={Number(relStart)}:end={Number(relEnd)},asetpts=PTS-STARTPTS";
+                audioSources[i] = VideoSyncTiming.BuildFfmpegSameInputAudioFilter(sound.Owner, sound.Track, relStart, relEnd);
             }
             else
             {
                 int extraIdx = segments.Count + extraAudioCount++;
-                Args("-thread_queue_size", "512", "-ss", Number(sound.Start.TotalSeconds), "-t", Number(sound.Duration.TotalSeconds), "-i", Path.GetFullPath(sound.Path));
-                audioSources[i] = $"[{extraIdx}:a:{sound.Track}]atrim=duration={Number(sound.Duration.TotalSeconds)},asetpts=PTS-STARTPTS";
+                Args("-thread_queue_size", "512");
+                if (sound.Start > TimeSpan.Zero) Args("-ss", Number(sound.Start.TotalSeconds));
+                Args("-t", Number(sound.Duration.TotalSeconds), "-i", Path.GetFullPath(sound.Path));
+                audioSources[i] = VideoSyncTiming.BuildFfmpegExtraAudioFilter(extraIdx, sound.Track, sound.Duration.TotalSeconds);
             }
         }
         int pieces = 0;
@@ -545,14 +631,14 @@ public static partial class VideoAssembly
             string resize = !source.Anamorphic && source.Width == width && source.Height == height ? "" :
                 $"scale='max(2,2*trunc(min({width},{height}*dar)/2))':'max(2,2*trunc(min({height},{width}/dar)/2))',pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,";
             finish += segment.Duration.TotalSeconds;
-            AppendPicture($"[{i}:v:0]{resize}setsar=1,format=yuv420p,setpts=PTS-STARTPTS,fps={rate}:start_time=0", finish);
+            AppendPicture(VideoSyncTiming.BuildFfmpegVideoFilter(i, resize, rate), finish);
         }
         AppendPicture(black, duration);
         graph.Append(videoParts).Append($"concat=n={pieces}:v=1:a=1[vbase][silence];[vbase]fps={rate}:start_time=0,trim=end_frame={frame}[v];");
         for (int i = 0; i < audible.Length; i++)
         {
             var sound = audible[i];
-            graph.Append($"{audioSources[i]},volume={Number(sound.Gain)},aresample=48000,aformat=channel_layouts=stereo,adelay={Number(sound.Position.TotalMilliseconds)}:all=1[a{i}];");
+            graph.Append($"{audioSources[i]},{VideoSyncTiming.BuildFfmpegAudioPostFilter(sound.Gain, sound.Position.TotalMilliseconds)}[a{i}];");
         }
         graph.Append("[silence]");
         for (int i = 0; i < audible.Length; i++) graph.Append($"[a{i}]");

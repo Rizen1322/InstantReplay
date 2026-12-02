@@ -20,7 +20,7 @@ public static partial class VideoAssembly
     });
 
     private static async Task RenderWithVlcAsync(IReadOnlyList<VideoSegment> segments, string temp,
-        int? targetMegabytes, IProgress<double>? progress, CancellationToken ct)
+        int? targetMegabytes, IProgress<double>? progress, CancellationToken ct, double bitrateScale = 0.90)
     {
         string work = Path.Combine(Path.GetDirectoryName(temp)!, ".aura-normalize-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(work);
@@ -29,11 +29,12 @@ public static partial class VideoAssembly
         try
         {
             var nativeCompatible = new bool[segments.Count];
+            var srcInfos = new VideoFileInfo[segments.Count];
             for (int i = 0; i < segments.Count; i++)
             {
+                srcInfos[i] = await ReadInfoAsync(segments[i].Path, ct);
                 if (!string.Equals(Path.GetExtension(segments[i].Path), ".mp4", StringComparison.OrdinalIgnoreCase)) continue;
-                var info = await ReadInfoAsync(segments[i].Path, ct);
-                nativeCompatible[i] = info.VideoCodec?.ToLowerInvariant() is "h264" or "avc1" or "avc3" or "mp4v";
+                nativeCompatible[i] = srcInfos[i].VideoCodec?.ToLowerInvariant() is "h264" or "avc1" or "avc3" or "mp4v";
             }
             bool skipCompatible = nativeCompatible.Any(c => !c);
             int toNormalize = Enumerable.Range(0, segments.Count).Count(i => !(skipCompatible && nativeCompatible[i]));
@@ -73,6 +74,7 @@ public static partial class VideoAssembly
                         TimeSpan? stop = segment.End;
                         TimeSpan progressSpan = segment.End;
                         double? prePrefix = null;
+                        double preAnchor = 0;
                         TimeSpan? nonMp4Start = null;
                         // Вырезаем нужный кусок по ключевым кадрам до VLC: иначе при монтаже
                         // конца двухминутной записи VLC перекодирует все две минуты с начала.
@@ -88,6 +90,7 @@ public static partial class VideoAssembly
                                 source = cut;
                                 stop = null;
                                 progressSpan = cutInfo.Duration > TimeSpan.Zero ? cutInfo.Duration : segment.Duration;
+                                preAnchor = anchor;
                                 prePrefix = Math.Max(0, segment.Start.TotalSeconds - anchor);
                             }
                             catch (Exception ex) when (ex is NotSupportedException or InvalidDataException or ArgumentException)
@@ -102,12 +105,16 @@ public static partial class VideoAssembly
                         }
                         string converted = Path.Combine(work, index.ToString(CultureInfo.InvariantCulture) + ".mp4");
                         lock (files) files.Add(converted);
-                        await NormalizeWithVlcAsync(source, converted, nonMp4Start, stop, progressSpan, threadsPerJob,
+                        await NormalizeWithVlcAsync(source, converted, nonMp4Start, stop, progressSpan, srcInfos[index].Fps, threadsPerJob,
                             new Progress<double>(p => ReportSegment(index, p)), ct).ConfigureAwait(false);
                         if (prePrefix is not null)
                             try { File.Delete(source); } catch (IOException) { } catch (UnauthorizedAccessException) { }
                         var result = await ReadInfoAsync(converted, ct).ConfigureAwait(false);
-                        TimeSpan expected = prePrefix is not null || nonMp4Start is not null ? segment.Duration : segment.End;
+                        double leadingGap = prePrefix is not null && preAnchor > segment.Start.TotalSeconds + 0.005
+                            ? Math.Min(segment.Duration.TotalSeconds, preAnchor - segment.Start.TotalSeconds) : 0;
+                        TimeSpan expected = prePrefix is not null
+                            ? TimeSpan.FromSeconds(Math.Max(0, segment.Duration.TotalSeconds - leadingGap))
+                            : nonMp4Start is not null ? segment.Duration : segment.End;
                         if (result.Duration + TimeSpan.FromMilliseconds(100) < expected)
                             throw new InvalidDataException($"Не удалось подготовить видео для монтажа: длительность {result.Duration.TotalSeconds:F3} из {expected.TotalSeconds:F3} с.");
                         TimeSpan start, end = segment.End;
@@ -115,7 +122,7 @@ public static partial class VideoAssembly
                         {
                             // Если VLC при transcode проигнорировал elst, видео начинается с ключевого кадра anchor,
                             // а в хвосте могут быть лишние B-кадры: берём точный сдвиг от anchor, не от result.Duration.
-                            double withElst = segment.Duration.TotalSeconds;
+                            double withElst = Math.Max(0.05, segment.Duration.TotalSeconds - leadingGap);
                             double withoutElst = withElst + prefix;
                             bool ignoredElst = prefix > 0.05 &&
                                 Math.Abs(result.Duration.TotalSeconds - withoutElst) < Math.Abs(result.Duration.TotalSeconds - withElst);
@@ -132,7 +139,7 @@ public static partial class VideoAssembly
                             end = TimeSpan.FromSeconds(Math.Min(result.Duration.TotalSeconds, segment.End.TotalSeconds));
                             start = TimeSpan.FromSeconds(Math.Min(segment.Start.TotalSeconds, Math.Max(0, end.TotalSeconds - 0.05)));
                         }
-                        parts[index] = segment with { Path = converted, Start = start, End = end };
+                        parts[index] = segment with { Path = converted, Start = start, End = end, Gap = segment.Gap + TimeSpan.FromSeconds(leadingGap) };
                         ReportSegment(index, 1);
                     }
                     finally { gate.Release(); }
@@ -142,7 +149,7 @@ public static partial class VideoAssembly
             try
             {
                 await RenderWindowsAsync(parts, temp, targetMegabytes,
-                    new Progress<double>(p => progress?.Report(0.5 + p * 0.5)), ct, audioSegments: segments);
+                    new Progress<double>(p => progress?.Report(0.5 + p * 0.5)), ct, audioSegments: segments, bitrateScale: bitrateScale);
             }
             catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or WindowsTranscodeException)
             {
@@ -153,7 +160,7 @@ public static partial class VideoAssembly
                 foreach (string path in segments.Select(s => s.Path).Concat(segments.SelectMany(s => s.AudioEvents).Select(e => e.SourcePath).OfType<string>()).Distinct(StringComparer.OrdinalIgnoreCase))
                     trackCounts[path] = (await ReadInfoAsync(path, ct)).AudioTracks;
                 var sounds = AssemblyAudio.Sounds(segments, path => trackCounts[path]).Where(s => !s.Removed && s.Gain > 0).ToArray();
-                var audioCache = new Dictionary<(string Path, int Track), string>();
+                var audioCache = new Dictionary<(string Path, int Track), (string File, TimeSpan Duration, double EmptyOffset)>();
                 var keys = sounds.Select(s => (Path: Path.GetFullPath(s.Path), s.Track)).Distinct().ToArray();
                 for (int k = 0; k < keys.Length; k++)
                 {
@@ -161,16 +168,29 @@ public static partial class VideoAssembly
                     string audioFile = Path.Combine(work, $"audio-{k}.m4a");
                     files.Add(audioFile);
                     await NormalizeAudioWithVlcAsync(key.Path, audioFile, key.Track, ct);
-                    audioCache[key] = audioFile;
+                    var normAudioInfo = await ReadInfoAsync(audioFile, ct);
+                    double emptyOffset = 0;
+                    if (string.Equals(Path.GetExtension(key.Path), ".mp4", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var aTiming = Mp4Trim.ReadTrackTimings(key.Path).Where(t => t.Audio).ElementAtOrDefault(key.Track);
+                        if (aTiming is not null && VideoSyncTiming.ShouldApplyEmptyEdit(normAudioInfo.Duration.TotalSeconds, aTiming.EmptySeconds, aTiming.MediaDurationSeconds))
+                            emptyOffset = aTiming.EmptySeconds;
+                    }
+                    audioCache[key] = (audioFile, normAudioInfo.Duration, emptyOffset);
                 }
                 var normalizedAudio = parts.Select((p, idx) =>
                 {
                     var events = sounds.Where(s => s.Owner == idx).Select(s =>
-                        new AudioEvent(0, s.Start, s.End, s.Gain) { SourcePath = audioCache[(Path.GetFullPath(s.Path), s.Track)], Position = s.Position }).ToArray();
+                    {
+                        var cached = audioCache[(Path.GetFullPath(s.Path), s.Track)];
+                        var trim = VideoSyncTiming.MapAudioWindow(s.Start, s.End, s.Position, cached.Duration, cached.EmptyOffset);
+                        return trim is null ? null : new AudioEvent(0, trim.Value.TrimFromStart, cached.Duration - trim.Value.TrimFromEnd, s.Gain)
+                        { SourcePath = cached.File, Position = trim.Value.Delay };
+                    }).OfType<AudioEvent>().ToArray();
                     return p with { AudioTrack = -1, AudioLinked = false, AudioDetached = true, AudioEvents = events };
                 }).ToArray();
                 await RenderWindowsAsync(parts, temp, targetMegabytes,
-                    new Progress<double>(p => progress?.Report(0.5 + p * 0.5)), ct, audioSegments: normalizedAudio);
+                    new Progress<double>(p => progress?.Report(0.5 + p * 0.5)), ct, audioSegments: normalizedAudio, bitrateScale: bitrateScale);
             }
         }
         finally
@@ -182,23 +202,27 @@ public static partial class VideoAssembly
     }
 
     private static Task NormalizeWithVlcAsync(string input, string output, TimeSpan? startTime, TimeSpan? stopTime, TimeSpan progressSpan,
-        int threads, IProgress<double>? progress, CancellationToken ct) => Task.Run(async () =>
+        double targetFps, int threads, IProgress<double>? progress, CancellationToken ct) => Task.Run(async () =>
     {
         ct.ThrowIfCancellationRequested();
         var vlc = TranscodeEngine.Value;
         using var media = new Media(vlc, new Uri(input));
         // shortcut: VLC 3 seek breaks MP4 muxing; normalize each input prefix,
         // replace with seek-safe transcoding if long source videos make this too slow.
+        string fpsStr = VideoSyncTiming.FormatVlcFps(targetFps);
         media.AddOption(":avcodec-hw=none");
         media.AddOption(":avcodec-threads=0");
         media.AddOption(":no-sout-audio");
+        media.AddOption($":sout-transcode-fps={fpsStr}");
         if (startTime is TimeSpan start)
             media.AddOption(":start-time=" + start.TotalSeconds.ToString("0.######", CultureInfo.InvariantCulture));
         if (stopTime is TimeSpan stop)
             media.AddOption(":stop-time=" + stop.TotalSeconds.ToString("0.######", CultureInfo.InvariantCulture));
         // The bundled VLC has MPEG-4 Part 2, but no 8-bit x264 encoder. Windows can
         // decode this intermediate even without the optional HEVC extension.
-        media.AddOption($":sout=#transcode{{vcodec=mp4v,venc=avcodec{{codec=mpeg4,qmin=2,qmax=4}},vb=35000,threads={threads}}}:std{{access=file,mux=mp4,dst=" + ChainValue(output) + "}");
+        // Явно фиксируем fps внутри transcode и через :sout-transcode-fps, чтобы VFR-исходники
+        // (включая AV1 при пережатии без расширений Windows) пересчитывались в ровный CFR.
+        media.AddOption($":sout=#transcode{{vcodec=mp4v,fps={fpsStr},venc=avcodec{{codec=mpeg4,qmin=2,qmax=4}},vb=35000,threads={threads}}}:std{{access=file,mux=mp4,dst=" + ChainValue(output) + "}");
         using var player = new MediaPlayer(vlc);
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         player.EndReached += (_, _) => completed.TrySetResult();

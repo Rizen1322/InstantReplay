@@ -29,10 +29,66 @@ public static class Mp4Trim
 
     /// <summary>
     /// Звуковая дорожка AAC для сведения: кадры подряд и время первого из них на
-    /// шкале исходного файла, секунды.
+    /// шкале исходного файла, секунды. При разрывах внутри дорожки
+    /// <see cref="SampleOffsets"/> задаёт позицию каждого кадра в сэмплах от первого.
     /// </summary>
     public sealed record AacClip(int SampleRate, int Channels, byte[] Config, int Bitrate,
-                                 IReadOnlyList<byte[]> Frames, double StartSeconds);
+                                 IReadOnlyList<byte[]> Frames, double StartSeconds,
+                                 long[]? SampleOffsets = null);
+
+    internal sealed record TrackTiming(bool Audio, double EmptySeconds, double MediaStartSeconds, double MediaDurationSeconds, bool HasGaps);
+
+    internal static IReadOnlyList<TrackTiming> ReadTrackTimings(string input)
+    {
+        try
+        {
+            using var source = new FileStream(input, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (Mp4Keyframes.ReadTopLevel(source, "moov") is not byte[] moov) return [];
+            bool fragmented = Mp4Keyframes.Find(moov, 8, moov.Length, "mvex") is not null;
+            var tracks = fragmented
+                ? FromFragments(Mp4Defragment.ReadFragmented(source) ?? throw new NotSupportedException())
+                : ReadTracks(moov);
+            var result = new List<TrackTiming>(tracks.Count);
+            foreach (var t in tracks)
+            {
+                if (t.Sizes.Length == 0 || t.Timescale <= 0) continue;
+                double empty = t.EmptySeconds;
+                long origin = t.MediaStart;
+                if (fragmented && t.Audio && t.EmptySeconds == 0 && t.Dts[0] > 0)
+                {
+                    empty = (double)t.Dts[0] / t.Timescale;
+                    origin = t.Dts[0];
+                }
+                long mediaEnd = 0;
+                bool hasGaps = false;
+                if (t.Audio)
+                {
+                    mediaEnd = t.Dts[^1] + t.LastDuration;
+                    long gapThreshold = Math.Max(1, (long)Math.Round(t.Timescale * 0.032));
+                    for (int i = 0; i + 1 < t.Dts.Length; i++)
+                    {
+                        if (t.Dts[i + 1] - t.Dts[i] > gapThreshold)
+                        {
+                            hasGaps = true;
+                            break;
+                        }
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < t.Sizes.Length; i++)
+                        mediaEnd = Math.Max(mediaEnd, t.Dts[i] + t.Cts[i] + t.Duration(i));
+                }
+                double mediaDur = (double)Math.Max(0, mediaEnd - origin) / t.Timescale;
+                result.Add(new TrackTiming(t.Audio, empty, (double)t.MediaStart / t.Timescale, mediaDur, hasGaps));
+            }
+            return result;
+        }
+        catch
+        {
+            return [];
+        }
+    }
 
     public static IReadOnlyList<AacClip> ReadAudio(string input, CancellationToken ct = default)
     {
@@ -525,14 +581,25 @@ public static class Mp4Trim
     {
         var (rate, channels, config, bitrate) = ParseMp4a(t.Stsd);
         var frames = new byte[last - first + 1][];
+        long expectedStep = Math.Max(1, (long)Math.Round(Mp4AudioFormat.FrameSamples * (double)t.Timescale / rate));
+        bool hasGaps = false;
         for (int i = first; i <= last; i++)
         {
             var frame = new byte[t.Sizes[i]];
             source.Position = t.Offsets[i];
             source.ReadExactly(frame);
             frames[i - first] = frame;
+            if (!hasGaps && i < last && Math.Abs((t.Dts[i + 1] - t.Dts[i]) - expectedStep) > expectedStep / 2)
+                hasGaps = true;
         }
-        return new AacClip(rate, channels, config, bitrate, frames, t.DtsTime(first));
+        long[]? sampleOffsets = null;
+        if (hasGaps)
+        {
+            sampleOffsets = new long[frames.Length];
+            for (int i = first; i <= last; i++)
+                sampleOffsets[i - first] = (long)Math.Round((t.Dts[i] - t.Dts[first]) * (double)rate / t.Timescale);
+        }
+        return new AacClip(rate, channels, config, bitrate, frames, t.DtsTime(first), sampleOffsets);
     }
 
     /// <summary>Сведённая дорожка как дорожка-источник: кадры в памяти, шкала — частота.</summary>

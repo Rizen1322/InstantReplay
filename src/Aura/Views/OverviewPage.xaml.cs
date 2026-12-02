@@ -67,6 +67,7 @@ public partial class OverviewPage : PageBase
 
         // Клик по карточке в «Последних» открывает файл, как в «Клипах»
         Recent.AddHandler(ButtonBase.ClickEvent, new RoutedEventHandler(Card_Click));
+        Recent.AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler(Card_ContextMenuOpening));
     }
 
     public override void OnShown()
@@ -352,6 +353,39 @@ public partial class OverviewPage : PageBase
 
     private void AllClips_Click(object sender, RoutedEventArgs e) =>
         (Window.GetWindow(this) as MainWindow)?.Navigate("clips");
+
+    private void Card_ContextMenuOpening(object sender, ContextMenuEventArgs e)
+    {
+        if (e.OriginalSource is not FrameworkElement source) return;
+        var card = source as Button ?? FindCard(source) as Button;
+        var menu = source.ContextMenu ?? card?.ContextMenu;
+        if (menu is null) return;
+
+        var clip = (source.DataContext ?? card?.DataContext) as ClipItem;
+        foreach (var element in menu.Items)
+        {
+            if (element is not FrameworkElement named) continue;
+            switch (named.Name)
+            {
+                case "SelectItem":
+                case "ManySeparator":
+                case "DeleteManyItem":
+                    named.Visibility = Visibility.Collapsed;
+                    break;
+                case "VegasItem":
+                    named.Visibility = clip is { IsScreenshot: false } &&
+                                       Core.Saving.Mp4.Mp4Defragment.NeedsVegasFix(clip.FullPath)
+                        ? Visibility.Visible : Visibility.Collapsed;
+                    break;
+            }
+        }
+    }
+
+    private static DependencyObject? FindCard(DependencyObject? source)
+    {
+        while (source is not null and not Button) source = VisualTreeHelper.GetParent(source);
+        return source;
+    }
 
     /// <summary>
     /// Открываем через explorer.exe, а не напрямую: приложение работает с правами

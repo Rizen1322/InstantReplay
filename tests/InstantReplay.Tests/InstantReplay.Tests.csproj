@@ -16,6 +16,7 @@
     <Compile Include="..\..\src\Aura\Core\Tools\VideoSegment.cs" Link="App\VideoSegment.cs" />
     <Compile Include="..\..\src\Aura\Core\Tools\AssemblyAudio.cs" Link="App\AssemblyAudio.cs" />
     <Compile Include="..\..\src\Aura\Core\Tools\VideoTimeline.cs" Link="App\VideoTimeline.cs" />
+    <Compile Include="..\..\src\Aura\Core\Tools\VideoSyncTiming.cs" Link="App\VideoSyncTiming.cs" />
     <Compile Include="..\..\src\InstantReplaySetup\InstallerPayloadVerification.cs" Link="Setup\InstallerPayloadVerification.cs" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.8.1" />
     <!-- Приведение формата звука — чистая логика над ISampleProvider, её и проверяем -->

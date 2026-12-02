@@ -70,17 +70,23 @@ public static class AudioMixdown
         private readonly Mp4Trim.AacClip _clip;
         private readonly AacDecoder _decoder;
         private readonly List<float> _pcm = [];
+        private readonly long[]? _sampleOffsets;
         private readonly int _offset;
-        private int _frame, _sample, _decodedFrames;
+        private int _frame, _sample;
+        private long _timelineSample, _silenceRemaining;
         public int End { get; }
-        public int ActualEnd => checked(_offset + _decodedFrames);
-        public bool Ended => _frame >= _clip.Frames.Count && _sample >= _pcm.Count;
+        public int ActualEnd => checked(_offset + (int)_timelineSample + (_pcm.Count - _sample) / _clip.Channels);
+        public bool Ended => _frame >= _clip.Frames.Count && _sample >= _pcm.Count && _silenceRemaining <= 0;
 
         public TrackReader(Mp4Trim.AacClip clip, double start)
         {
             _clip = clip;
             _offset = checked((int)Math.Round((clip.StartSeconds - start) * clip.SampleRate));
-            End = checked(_offset + clip.Frames.Count * Mp4AudioFormat.FrameSamples);
+            _sampleOffsets = clip.SampleOffsets is { Length: > 0 } offsets && offsets.Length == clip.Frames.Count
+                ? offsets : null;
+            End = _sampleOffsets is not null
+                ? checked(_offset + (int)_sampleOffsets[^1] + Mp4AudioFormat.FrameSamples)
+                : checked(_offset + clip.Frames.Count * Mp4AudioFormat.FrameSamples);
             _decoder = new AacDecoder(clip.SampleRate, clip.Channels, clip.Config);
         }
 
@@ -90,16 +96,29 @@ public static class AudioMixdown
             int last = Math.Clamp(End - at, 0, BlockFrames);
             while (first < last)
             {
+                if (_silenceRemaining > 0)
+                {
+                    int skip = (int)Math.Min(last - first, _silenceRemaining);
+                    _silenceRemaining -= skip;
+                    _timelineSample += skip;
+                    first += skip;
+                    continue;
+                }
                 if (_sample >= _pcm.Count)
                 {
                     if (_frame >= _clip.Frames.Count) return;
+                    if (_sampleOffsets is not null && _sampleOffsets[_frame] > _timelineSample)
+                    {
+                        _silenceRemaining = _sampleOffsets[_frame] - _timelineSample;
+                        continue;
+                    }
                     _pcm.Clear();
                     _sample = 0;
-                    _decoder.Decode(_clip.Frames[_frame], (long)_frame * Mp4AudioFormat.FrameSamples *
-                        10_000_000 / _clip.SampleRate, _pcm);
+                    long ptsTicks = (_sampleOffsets is not null ? _sampleOffsets[_frame] : (long)_frame * Mp4AudioFormat.FrameSamples)
+                        * 10_000_000 / _clip.SampleRate;
+                    _decoder.Decode(_clip.Frames[_frame], ptsTicks, _pcm);
                     _frame++;
                     if (_pcm.Count % _clip.Channels != 0) throw new InvalidDataException("Декодер вернул неполный звуковой кадр");
-                    _decodedFrames = checked(_decodedFrames + _pcm.Count / _clip.Channels);
                     continue;
                 }
                 int have = Math.Min(last - first, (_pcm.Count - _sample) / _clip.Channels);
@@ -110,10 +129,121 @@ public static class AudioMixdown
                     block[(first + i) * 2] += left;
                     block[(first + i) * 2 + 1] += right;
                 }
+                _timelineSample += have;
                 first += have;
             }
         }
 
         public void Dispose() => _decoder.Dispose();
+    }
+
+    /// <summary>
+    /// Декодировать AAC-дорожку в 16-битный WAV от нуля шкалы фильма: стартовая пауза
+    /// (<see cref="Mp4Trim.AacClip.StartSeconds"/> &gt; 0) и разрывы между кадрами
+    /// (<see cref="Mp4Trim.AacClip.SampleOffsets"/>) заполняются тишиной.
+    /// </summary>
+    internal static void WriteGapFilledWav(Mp4Trim.AacClip clip, string wavPath, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        int rate = clip.SampleRate;
+        int channels = clip.Channels;
+        int bytesPerSampleFrame = channels * 2;
+        long offsetSamples = (long)Math.Round(clip.StartSeconds * rate);
+
+        using var stream = new FileStream(wavPath, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 16);
+        using var writer = new BinaryWriter(stream);
+        writer.Write("RIFF"u8);
+        writer.Write(0); // заглушка размера файла
+        writer.Write("WAVEfmt "u8);
+        writer.Write(16);
+        writer.Write((short)1); // PCM
+        writer.Write((short)channels);
+        writer.Write(rate);
+        writer.Write(rate * bytesPerSampleFrame);
+        writer.Write((short)bytesPerSampleFrame);
+        writer.Write((short)16);
+        writer.Write("data"u8);
+        writer.Write(0); // заглушка размера данных
+
+        byte[] zeroBuf = new byte[16384];
+        void WriteSilence(long sampleFrames)
+        {
+            long bytesLeft = sampleFrames * bytesPerSampleFrame;
+            while (bytesLeft > 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                int chunk = (int)Math.Min(zeroBuf.Length, bytesLeft);
+                stream.Write(zeroBuf, 0, chunk);
+                bytesLeft -= chunk;
+            }
+        }
+
+        long movieSample = 0;
+        if (offsetSamples > 0)
+        {
+            WriteSilence(offsetSamples);
+            movieSample = offsetSamples;
+        }
+        long skipSamples = offsetSamples < 0 ? -offsetSamples : 0;
+
+        using var decoder = new AacDecoder(rate, channels, clip.Config);
+        var pcm = new List<float>(Mp4AudioFormat.FrameSamples * channels * 2);
+        byte[] pcmBytes = new byte[Mp4AudioFormat.FrameSamples * channels * 4];
+        for (int f = 0; f < clip.Frames.Count; f++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (clip.SampleOffsets is { } offsets)
+            {
+                long targetSample = offsetSamples + offsets[f];
+                if (targetSample > movieSample)
+                {
+                    long gap = targetSample - movieSample;
+                    if (skipSamples > 0)
+                    {
+                        long eaten = Math.Min(skipSamples, gap);
+                        skipSamples -= eaten;
+                        gap -= eaten;
+                    }
+                    if (gap > 0)
+                    {
+                        WriteSilence(gap);
+                        movieSample += gap;
+                    }
+                }
+            }
+            pcm.Clear();
+            long ptsTicks = (clip.SampleOffsets is { } off ? off[f] : (long)f * Mp4AudioFormat.FrameSamples)
+                * 10_000_000 / rate;
+            decoder.Decode(clip.Frames[f], ptsTicks, pcm);
+            int decodedFrames = pcm.Count / channels;
+            int startFrame = 0;
+            if (skipSamples > 0)
+            {
+                int eaten = (int)Math.Min(skipSamples, decodedFrames);
+                skipSamples -= eaten;
+                startFrame = eaten;
+            }
+            int keepFrames = decodedFrames - startFrame;
+            if (keepFrames <= 0) continue;
+            int needBytes = keepFrames * bytesPerSampleFrame;
+            if (pcmBytes.Length < needBytes) pcmBytes = new byte[needBytes];
+            int outPos = 0;
+            for (int i = startFrame * channels; i < decodedFrames * channels; i++)
+            {
+                float clamped = Math.Clamp(pcm[i], -1f, 1f);
+                short sample = (short)Math.Round(clamped * short.MaxValue);
+                pcmBytes[outPos++] = (byte)(sample & 0xFF);
+                pcmBytes[outPos++] = (byte)((sample >> 8) & 0xFF);
+            }
+            stream.Write(pcmBytes, 0, needBytes);
+            movieSample += keepFrames;
+        }
+
+        long totalLen = stream.Length;
+        stream.Position = 4;
+        writer.Write((uint)(totalLen - 8));
+        stream.Position = 40;
+        writer.Write((uint)(totalLen - 44));
+        stream.Flush();
     }
 }
