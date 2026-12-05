@@ -208,7 +208,9 @@ Write-Host "   Проверено: в Aura.exe версия $built"
 # целостности. Установщик с такой меткой не может распаковать себя во временную
 # папку и --verify-payload завершается ошибкой 0x800080A0. Метка Medium —
 # обычная для установщика и не влияет на UAC.
-& icacls $setupExe /setintegritylevel Medium *> $null
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try { & icacls $setupExe /setintegritylevel Medium *> $null } finally { $ErrorActionPreference = $prevEap; $global:LASTEXITCODE = 0 }
 
 # Проверяем ресурс из ГОТОВОГО single-file установщика, не только папку publish.
 $verificationDir = Join-Path $root "artifacts\release-verification\$tag"

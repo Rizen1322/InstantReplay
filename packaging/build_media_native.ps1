@@ -34,7 +34,9 @@ New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 
 $zigCache = Join-Path $nativeRoot ".zig-cache"
 New-Item -ItemType Directory -Path $zigCache -Force | Out-Null
-& icacls $zigCache /setintegritylevel "(OI)(CI)Medium" /T *> $null
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try { & icacls $zigCache /setintegritylevel "(OI)(CI)Medium" /T *> $null } finally { $ErrorActionPreference = $prevEap; $global:LASTEXITCODE = 0 }
 
 Push-Location $nativeRoot
 try {
