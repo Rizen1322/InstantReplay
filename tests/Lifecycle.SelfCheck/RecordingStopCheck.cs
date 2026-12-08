@@ -52,6 +52,17 @@ internal static class RecordingStopCheck
                         !(bool)audioRunning.GetValue(audio)!, "Terminal recovery did not close the detached recording and audio");
             }
 
+            // A pipeline may rebuild without yielding a ready encoder for a new file.
+            Set("_state", EngineState.Running);
+            Set("_recordingOnly", true);
+            Set("_continuousRecordingRequested", true);
+            audioRunning.SetValue(audio, true);
+            int stoppedEvents = 0;
+            engine.RecordingChanged += active => { if (!active) stoppedEvents++; };
+            lock (lifecycle) engineType.GetMethod("ResumeRecordingLocked", Private)!.Invoke(engine, null);
+            Require(stoppedEvents == 1 && engine.State == EngineState.Stopped && !engine.IsRecordingToFile &&
+                    !(bool)audioRunning.GetValue(audio)!, "Failed recording resume left capture running or missed its stop event");
+
             engine.Stop();
             using var stale = new CancellationTokenSource();
             stale.Cancel();

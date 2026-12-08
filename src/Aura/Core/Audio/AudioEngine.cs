@@ -263,8 +263,9 @@ public sealed class AudioMixerEngine : IDisposable
             IsBackground = true, Name = "AudioMixer", Priority = ThreadPriority.Highest
         };
         _thread.Start();
-        if (captureGame && !ProcessMode && _game is null) RestartSource(DataFlow.Render, generation);
-        if (captureMic && _mic is null) RestartSource(DataFlow.Capture, generation);
+        // До запуска микшера обработчик Failed ещё не может начать перезапуск.
+        if (captureGame && !ProcessMode && _game?.HasFailed != false) RestartSource(DataFlow.Render, generation);
+        if (captureMic && _mic?.HasFailed != false) RestartSource(DataFlow.Capture, generation);
     }
 
     private WasapiSource? OpenSource(bool loopback, int generation, bool announceFailure = true)
@@ -282,6 +283,12 @@ public sealed class AudioMixerEngine : IDisposable
         {
             var source = new WasapiSource(loopback, deviceId, line);
             source.Failed += _ => RestartSource(loopback ? DataFlow.Render : DataFlow.Capture, generation);
+            // Поток захвата мог завершиться ещё до подписки.
+            if (source.HasFailed)
+            {
+                source.Dispose();
+                return null;
+            }
             if (loopback) source.SilentLoopbackDetected += peak => HandleSilentLoopback(source, peak, generation);
             return source;
         }
@@ -530,6 +537,7 @@ public sealed class AudioMixerEngine : IDisposable
         }
         Task.Run(() =>
         {
+            WasapiSource? published = null;
             try
             {
                 // Windows шлёт уведомление до того, как новое устройство готово. А
@@ -549,22 +557,29 @@ public sealed class AudioMixerEngine : IDisposable
                     if (!_running || generation != Volatile.Read(ref _generation)) return;
 
                     WasapiSource? replacement;
-                    WasapiSource? old;
+                    WasapiSource? old = null;
                     // Источник игры меняем под тем же замком, что и слежение за процессом
                     if (loopback) Monitor.Enter(_gameSwitch);
                     try
                     {
                         replacement = OpenSource(loopback, generation, announceFailure: false);
                         if (replacement is null) continue;
+                        bool active;
                         lock (_sync)
                         {
-                            if (!_running || generation != _generation)
+                            active = _running && generation == _generation;
+                            if (active && !replacement.HasFailed)
                             {
-                                replacement.Dispose();
-                                return;
+                                if (loopback) { old = _game; _game = replacement; }
+                                else { old = _mic; _mic = replacement; }
+                                published = replacement;
                             }
-                            if (loopback) { old = _game; _game = replacement; }
-                            else { old = _mic; _mic = replacement; }
+                        }
+                        if (published is null)
+                        {
+                            replacement.Dispose();
+                            if (!active) return;
+                            continue;
                         }
                     }
                     finally { if (loopback) Monitor.Exit(_gameSwitch); }
@@ -580,7 +595,13 @@ public sealed class AudioMixerEngine : IDisposable
                 lock (_deviceWakeSync)
                 {
                     ref int? restarting = ref RestartGeneration(loopback);
-                    if (restarting == generation) restarting = null;
+                    if (restarting == generation)
+                    {
+                        restarting = null;
+                        // Failed мог только разбудить текущий перезапуск. После
+                        // снятия отметки либо увидим отказ здесь, либо его подхватит обработчик.
+                        if (published?.HasFailed == true) RestartSource(flow, generation);
+                    }
                 }
             }
         });

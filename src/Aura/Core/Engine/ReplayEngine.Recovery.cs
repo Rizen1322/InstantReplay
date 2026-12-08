@@ -197,6 +197,7 @@ public sealed partial class ReplayEngine
                             // Читаем intent под тем же lifecycle-lock: если человек
                             // нажал «остановить» в промежутке, новый файл не создаём.
                             if (_continuousRecordingRequested) ResumeRecordingLocked();
+                            if (_state == EngineState.Stopped) return;
                             if (_stopRequested)
                             {
                                 StopLocked(PipelineStopIntent.UserStop);

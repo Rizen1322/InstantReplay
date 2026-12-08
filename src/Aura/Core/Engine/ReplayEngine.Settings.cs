@@ -96,6 +96,7 @@ public sealed partial class ReplayEngine
                         return;
                     }
                     _recordingOnly = recordingOnly;
+                    bool resumeAttempted = false;
                     try
                     {
                         StartWithFallbackLocked(preserveBuffers: false);
@@ -104,6 +105,7 @@ public sealed partial class ReplayEngine
                             _continuousRecordingRequested = true;
                             RecordingStartedUtc = startedAt;
                             _splittingRecording = true;
+                            resumeAttempted = true;
                             try { ResumeRecordingLocked(); }
                             finally { _splittingRecording = false; }
                         }
@@ -113,7 +115,7 @@ public sealed partial class ReplayEngine
                         // Запись не продолжилась (конвейер не поднялся, нет места):
                         // интерфейс должен узнать, что она кончилась. Закрытие
                         // первой части об этом не сообщало, оно считалось продолжением.
-                        if (wasRecording && _recorder is null)
+                        if (wasRecording && !resumeAttempted && _recorder is null)
                         {
                             _continuousRecordingRequested = false;
                             RecordingStartedUtc = null;

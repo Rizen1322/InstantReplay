@@ -184,6 +184,43 @@ public static class Mp4Defragment
                                   IEnumerable<long> moofOffsets, long mfraOffset, long placeholderOffset = -1)
     {
         long end = file.Length;
+        if (placeholderOffset < 0)
+        {
+            FinalizeCore(file, tracks, headerMoovOffset, moofOffsets, mfraOffset, placeholderOffset, end);
+            return;
+        }
+
+        // Сохраняем исходную разметку до первой записи: короткая запись при замене
+        // free на mdat может сделать недоступными сразу оба оглавления.
+        Span<byte> stub = stackalloc byte[16];
+        Span<byte> ftyp = stackalloc byte[32];
+        file.Position = placeholderOffset;
+        file.ReadExactly(stub);
+        file.Position = 0;
+        file.ReadExactly(ftyp);
+        try { FinalizeCore(file, tracks, headerMoovOffset, moofOffsets, mfraOffset, placeholderOffset, end); }
+        catch
+        {
+            try
+            {
+                // Если даже откат не записывается, вызывающий проверит файл и не
+                // опубликует его как готовый. Первичную ошибку не подменяем.
+                file.Position = 0;
+                file.Write(ftyp);
+                file.Position = placeholderOffset;
+                file.Write(stub);
+                file.SetLength(end);
+                file.Position = end;
+                file.Flush();
+            }
+            catch (Exception ex) { Aura.Core.Logging.Log.Warn("Recorder", $"Не восстановлена разметка MP4: {ex.Message}"); }
+            throw;
+        }
+    }
+
+    private static void FinalizeCore(Stream file, IReadOnlyList<Track> tracks, long headerMoovOffset,
+                                     IEnumerable<long> moofOffsets, long mfraOffset, long placeholderOffset, long end)
+    {
         bool co64 = end > uint.MaxValue - (1L << 26);
         byte[] moov = BuildMoov(tracks, co64);
         file.Position = end;

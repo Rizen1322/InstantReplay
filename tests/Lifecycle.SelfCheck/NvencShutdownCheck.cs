@@ -1,12 +1,13 @@
 using System.Reflection;
 using Aura.Core.Encoding;
 
-/// <summary>Exercises the real VideoEncoder.Dispose path without an NVIDIA device.</summary>
+/// <summary>Exercises VideoEncoder shutdown and init rollback without an NVIDIA device.</summary>
 public static class NvencShutdownCheck
 {
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
     private static readonly FieldInfo SessionField = typeof(VideoEncoder).GetField("_nvenc", Private)!;
     private static readonly FieldInfo InputsField = typeof(VideoEncoder).GetField("_nvencInputs", Private)!;
+    private static readonly MethodInfo Rollback = typeof(VideoEncoder).GetMethod("RollbackInProcessNvenc", Private)!;
     private static readonly PropertyInfo Abandoned = typeof(VideoEncoder).GetProperty("ResourcesAbandoned", Private)!;
 
     public static void Check()
@@ -15,11 +16,13 @@ public static class NvencShutdownCheck
         try
         {
             CheckCleanShutdown();
+            CheckInitRollback(blockDestroy: false);
+            CheckInitRollback(blockDestroy: true);
             foreach (string phase in new[] { "EndOfStream", "TryGet", "Dispose" })
                 CheckTimedOutShutdown(phase);
         }
         finally { VideoEncoder.DirectNvencDisabled = oldDisabled; }
-        Console.WriteLine("PASS: NVENC shutdown preserves clean tail output and abandons blocked EOS/drain/destroy");
+        Console.WriteLine("PASS: NVENC shutdown preserves clean tail output and abandons blocked EOS/drain/destroy; init rollback skips draining and rejects unsafe fallback");
     }
 
     private static void CheckCleanShutdown()
@@ -68,6 +71,48 @@ public static class NvencShutdownCheck
         Require(session.DestroyCalls == (phase == "Dispose" ? 1 : 0), $"Retried or continued into destroy after {phase} timed out");
     }
 
+    private static void CheckInitRollback(bool blockDestroy)
+    {
+        VideoEncoder.DirectNvencDisabled = false;
+        var encoder = CreateEncoder(out var session);
+        SessionField.SetValue(encoder, null); // Setup failed before the session was published.
+        if (blockDestroy) session.BlockedCall = "Dispose";
+        var inputs = Array.CreateInstance(InputsField.FieldType.GetElementType()!, 2); // Partially filled array.
+        InputsField.SetValue(encoder, inputs);
+        var setupError = new InvalidOperationException("Input allocation failed");
+        var rollback = Task.Run(() =>
+        {
+            try
+            {
+                Rollback.Invoke(encoder, new object[] { session, setupError });
+                return (Exception?)null;
+            }
+            catch (TargetInvocationException ex) { return ex.InnerException; }
+        });
+        try
+        {
+            Require(rollback.Wait(TimeSpan.FromSeconds(8)), "NVENC destroy wedged init rollback");
+            Require(!encoder.DirectNvenc && session.DestroyCalls == 1 && session.DrainCalls == 0,
+                "Init rollback must destroy exactly once without publishing or draining the session");
+            if (blockDestroy)
+                Require(rollback.Result is InvalidOperationException ex && ReferenceEquals(ex.InnerException, setupError),
+                    "Blocked init rollback must throw instead of falling back, preserving the setup error");
+            else
+                Require(rollback.Result is null, "Clean init rollback must allow fallback");
+            encoder.Dispose();
+            Require(IsAbandoned(encoder) == blockDestroy && VideoEncoder.DirectNvencDisabled == blockDestroy,
+                "Init rollback must preserve the abandonment marker through teardown only after blocked destroy");
+            Require(ReferenceEquals(InputsField.GetValue(encoder), inputs) == blockDestroy,
+                "Init rollback must retain partial inputs only when destroy is blocked");
+        }
+        finally
+        {
+            session.Resume.Set();
+            if (session.BlockedThread is { } worker)
+                Require(worker.Join(4000), "The released rollback worker did not exit");
+        }
+    }
+
     private static bool IsAbandoned(VideoEncoder encoder) => (bool)Abandoned.GetValue(encoder)!;
 
     private static VideoEncoder CreateEncoder(out ShutdownSessionProxy session)
@@ -92,6 +137,7 @@ public static class NvencShutdownCheck
         public readonly ManualResetEventSlim Resume = new();
         public Thread? BlockedThread;
         public int DestroyCalls;
+        public int DrainCalls;
         private int _outputCount;
         private readonly byte[] _reusedBuffer = new byte[1];
 
@@ -99,6 +145,7 @@ public static class NvencShutdownCheck
         {
             string name = targetMethod!.Name;
             if (name == "Dispose") DestroyCalls++;
+            if (name is "EndOfStream" or "TryGet") DrainCalls++;
             if (name == BlockedCall)
             {
                 BlockedThread = Thread.CurrentThread;

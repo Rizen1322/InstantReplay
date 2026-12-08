@@ -87,13 +87,28 @@ public sealed partial class ReplayEngine
     /// </summary>
     private void ResumeRecordingLocked()
     {
-        try { StartRecordingLocked(); }
-        catch (Exception ex)
+        try
         {
-            _continuousRecordingRequested = false;
-            Log.Warn("Recorder", $"Запись в файл не продолжена: {ex.Message}");
-            Warning?.Invoke($"Запись в файл остановлена: {ex.Message}");
+            StartRecordingLocked();
+            if (_continuousRecordingRequested && (_recorder is null || _recorderDetached))
+                RecordingResumeFailedLocked("кодировщик не готов");
         }
+        catch (Exception ex) { RecordingResumeFailedLocked(ex.Message); }
+    }
+
+    private void RecordingResumeFailedLocked(string reason)
+    {
+        _continuousRecordingRequested = false;
+        RecordingStartedUtc = null;
+        if (_recorder is not null) StopRecordingLocked(wait: false);
+        else RecordingChanged?.Invoke(false);
+        if (_recordingOnly)
+        {
+            _recordingOnly = false;
+            if (_state is not (EngineState.Stopped or EngineState.CaptureBlocked)) StopLocked();
+        }
+        Log.Warn("Recorder", $"Запись в файл не продолжена: {reason}");
+        Warning?.Invoke($"Запись в файл остановлена: {reason}");
     }
 
     /// <summary>Обработчик кадров энкодера, через который пишет текущая запись.</summary>
@@ -159,7 +174,7 @@ public sealed partial class ReplayEngine
                     {
                         lock (_lifecycle)
                         {
-                            if (!ReferenceEquals(_recorder, recorder)) return;
+                            if (!ReferenceEquals(_recorder, recorder) || _recorderFrameHandler != handler) return;
                             Log.Info("Recorder", "Параметры кодека после пересборки другие — запись продолжится новым файлом");
                             SplitRecordingLocked();
                         }
@@ -179,13 +194,21 @@ public sealed partial class ReplayEngine
     /// <summary>Закрыть текущий файл записи и сразу начать следующий.</summary>
     private void SplitRecordingLocked()
     {
+        string? failure = null;
+        bool wasSplitting = _splittingRecording;
         _splittingRecording = true;
         try
         {
             StopRecordingLocked(wait: false);
-            if (_continuousRecordingRequested) StartRecordingLocked();
+            if (_continuousRecordingRequested)
+            {
+                StartRecordingLocked();
+                if (_recorder is null) failure = "кодировщик не готов";
+            }
         }
-        finally { _splittingRecording = false; }
+        catch (Exception ex) { failure = ex.Message; }
+        finally { _splittingRecording = wasSplitting; }
+        if (failure is not null) RecordingResumeFailedLocked(failure);
     }
 
     /// <summary>

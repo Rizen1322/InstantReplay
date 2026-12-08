@@ -380,12 +380,19 @@ public sealed class ManualRecorder : IDisposable
 
         try
         {
+            string part = _filePath + PartSuffix;
+            if (!closed && !HasPlayableLayout(part))
+            {
+                Fail($"не удалось восстановить структуру MP4; временный файл оставлен: «{part}»");
+                return;
+            }
+
             // Проверяем только готовые файлы: NextAvailablePath считает занятым и
             // имя с «.part», то есть наш собственный недописанный файл.
             _publishedPath = File.Exists(_filePath)
                 ? FileNaming.NextAvailablePath(_filePath, candidate => File.Exists(candidate))
                 : _filePath;
-            File.Move(_filePath + PartSuffix, _publishedPath);
+            File.Move(part, _publishedPath);
             _published = true;
             Log.Info("Recorder", $"Файл закрыт{(closed ? "" : " без хвоста")}: {Path.GetFileName(_publishedPath)}, " +
                                  $"{bytes / (1024 * 1024)} МБ");
@@ -394,6 +401,21 @@ public sealed class ManualRecorder : IDisposable
         {
             _publishedPath = _filePath + PartSuffix;
             Fail($"запись сохранена как «{_publishedPath}», переименовать не удалось: {ex.Message}");
+        }
+    }
+
+    private static bool HasPlayableLayout(string part)
+    {
+        try
+        {
+            if (!Mp4Defragment.IsFragmented(part)) return Mp4Defragment.IsCompleteProgressive(part);
+            using var stream = File.OpenRead(part);
+            return Mp4Defragment.CompletePrefix(stream).Fragments > 0;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("Recorder", $"Не удалось проверить сохранённые фрагменты: {ex.Message}");
+            return false;
         }
     }
 

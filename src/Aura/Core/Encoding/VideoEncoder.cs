@@ -587,6 +587,8 @@ public sealed class VideoEncoder : IDisposable
         ID3D11Device? encoderDevice = null;
         ID3D11DeviceContext? encoderContext = null;
         NvencSession? session = null;
+        ID3D11Texture2D[] inputs = [];
+        EncoderTexturePool? pool = null;
         try
         {
             // NVENC на САМОМ устройстве захвата, как MFT: без второго устройства и keyed mutex.
@@ -622,7 +624,7 @@ public sealed class VideoEncoder : IDisposable
                 Usage = ResourceUsage.Default,
                 BindFlags = BindFlags.RenderTarget,
             };
-            var inputs = new ID3D11Texture2D[buffers];
+            inputs = new ID3D11Texture2D[buffers];
             for (int i = 0; i < buffers; i++)
                 inputs[i] = EncoderTexturePool.KeepResident(Aura.Core.Diagnostics.GpuResourceLedger.Track(encoderDevice.CreateTexture2D(inputDesc), "входы NVENC"));
             // Обычный пул на устройстве захвата: очередь плюс запас, без ключей.
@@ -630,8 +632,8 @@ public sealed class VideoEncoder : IDisposable
             // сессиях не глубже одного кадра (8 ноября 2026), а 12 кадров P010 —
             // это 130 МБ видеопамяти, которые нужны игре. Ниже — как было.
             bool heavyStream = !NvencSession.UsesExtras(width, height, fps);
-            var pool = new EncoderTexturePool(device, width, height, tenBit,
-                                              minSlots: heavyStream ? 12 : 24, maxSlots: heavyStream ? 12 : 96);
+            pool = new EncoderTexturePool(device, width, height, tenBit,
+                                          minSlots: heavyStream ? 12 : 24, maxSlots: heavyStream ? 12 : 96);
             // Пул сломан, а не NVENC: пересобираем конвейер, прямой NVENC не запрещаем
             pool.Corrupted += reason =>
             {
@@ -640,7 +642,6 @@ public sealed class VideoEncoder : IDisposable
                 Failed?.Invoke(reason);
             };
 
-            _nvenc = session;
             _nvencAdapter = new NvencLoadAdapter(fps, session.Settings.Multipass, session.Settings.SpatialAq == 1);
             _pendingReconfigure = null;
             _nvencDevice = encoderDevice;
@@ -648,13 +649,17 @@ public sealed class VideoEncoder : IDisposable
             _nvencInputs = inputs;
             _copyPool = pool;
             TenBit = tenBit;
+            _nvenc = session;
         }
         catch (Exception ex)
         {
+            // Keep the owned references available to the abandonment path, but do not publish the session.
+            _nvencDevice = encoderDevice;
+            _nvencContext = encoderContext;
+            _nvencInputs = inputs;
+            _copyPool = pool;
+            RollbackInProcessNvenc(session, ex);
             Log.Info("Encoder", $"NVENC напрямую не поднялся ({ex.Message}) — кодирую через MFT");
-            session?.Dispose();
-            encoderContext?.Dispose();
-            encoderDevice?.Dispose();
             return false;
         }
 
@@ -1318,16 +1323,32 @@ public sealed class VideoEncoder : IDisposable
         }
     }
 
-    private bool CloseInProcessNvenc(INvencSession session)
+    private void RollbackInProcessNvenc(INvencSession? session, Exception setupError)
+    {
+        if (session is not null && !CloseInProcessNvenc(session, drainTail: false))
+        {
+            // NVENC used the capture device. Do not start MFT on it or let pipeline teardown release it.
+            throw new InvalidOperationException("Не удалось закрыть NVENC после ошибки запуска; устройство захвата оставлено.", setupError);
+        }
+
+        foreach (var input in _nvencInputs) input?.Dispose();
+        _nvencInputs = [];
+        _copyPool?.Dispose(); _copyPool = null;
+        _nvencContext?.Dispose();
+        _nvencContext = null;
+        _nvencDevice?.Dispose();
+        _nvencDevice = null;
+    }
+
+    private bool CloseInProcessNvenc(INvencSession session, bool drainTail)
     {
         var frames = new List<(ArraySegment<byte> Data, long Pts, int PictureType)>();
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        string phase = "EOS";
+        string phase = drainTail ? "EOS" : "destroy";
         bool completedInTime = false;
         bool Expired() => clock.ElapsedMilliseconds >= InProcessNvencShutdownMs;
 
-        // One owner for all native shutdown calls. A timeout does not cancel a driver call.
-        var shutdown = new Thread(() =>
+        void DrainTail()
         {
             try
             {
@@ -1350,7 +1371,12 @@ public sealed class VideoEncoder : IDisposable
                 }
             }
             catch (Exception ex) { Log.Info("Encoder", $"NVENC: хвост не выдан при закрытии ({ex.Message})"); }
+        }
 
+        // One owner for all native shutdown calls. A timeout does not cancel a driver call.
+        var shutdown = new Thread(() =>
+        {
+            if (drainTail) DrainTail();
             if (Expired()) return;
             Volatile.Write(ref phase, "destroy");
             try
@@ -1415,7 +1441,7 @@ public sealed class VideoEncoder : IDisposable
             catch (Exception ex) { Log.Info("Encoder", $"NVENC: хвост не выдан при закрытии ({ex.Message})"); }
             session.Dispose();
         }
-        else if (session is not null && !CloseInProcessNvenc(session)) return;
+        else if (session is not null && !CloseInProcessNvenc(session, drainTail: true)) return;
 
         lock (_queueLock) _inputQueue.Clear();
         foreach (var input in _nvencInputs) input.Dispose();
@@ -2764,7 +2790,7 @@ public sealed class VideoEncoder : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0) return;
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0 || ResourcesAbandoned) return;
         if (_nvenc is not null) { DisposeNvenc(); return; }
         _mftDraining = true;
         _running = false;

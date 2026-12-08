@@ -53,6 +53,25 @@ public sealed class ManualRecorderTests : IDisposable
     }
 
     [Fact]
+    public void Short_header_write_restores_playable_fragmented_recording()
+    {
+        string file = Path.Combine(_dir, "header.mp4");
+        FailHeaderOnce? stream = null;
+        using var recorder = new ManualRecorder(file, Format, [], FrameTicks, path => stream = new FailHeaderOnce(path));
+        Frame(recorder, 0);
+        recorder.SealVideo();
+        var result = recorder.Finish();
+
+        Assert.True(stream?.Failed);
+        Assert.True(result.Ok);
+        Assert.NotNull(result.Error);
+        string published = Assert.Single(result.Files);
+        Assert.True(Mp4Defragment.IsFragmented(published));
+        using var check = File.OpenRead(published);
+        Assert.Equal(1, Mp4Defragment.CompletePrefix(check).Fragments);
+    }
+
+    [Fact]
     public void Rejected_frame_does_not_extend_cutoff_and_already_queued_audio_is_trimmed()
     {
         using var entered = new ManualResetEventSlim();
@@ -91,6 +110,24 @@ public sealed class ManualRecorderTests : IDisposable
     }
 
     public void Dispose() => Directory.Delete(_dir, recursive: true);
+
+    private sealed class FailHeaderOnce(string path) : FileStream(path, FileMode.Create, FileAccess.ReadWrite)
+    {
+        public bool Failed { get; private set; }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            if (!Failed && count == 16 && Position < 128 && buffer.AsSpan(offset + 4, 4).SequenceEqual("mdat"u8))
+            {
+                Failed = true;
+                base.Write(buffer, offset, 5);
+                throw new IOException("Simulated short MP4 header write");
+            }
+            base.Write(buffer, offset, count);
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer) => Write(buffer.ToArray(), 0, buffer.Length);
+    }
 
     private sealed class FailAfter(string path, long limit) : FileStream(path, FileMode.Create, FileAccess.ReadWrite)
     {
