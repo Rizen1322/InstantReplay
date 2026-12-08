@@ -208,8 +208,11 @@ public sealed class StorageManager : IDisposable
     private bool IsOwnChange(string path)
     {
         lock (_ownSync)
-            return _ownChanges.TryGetValue(path, out DateTime when) &&
-                   DateTime.UtcNow - when <= OwnChangeWindow;
+            if (!_ownChanges.TryGetValue(path, out DateTime when) ||
+                DateTime.UtcNow - when > OwnChangeWindow) return false;
+
+        // Файл могли изменить извне сразу после сохранения. Это не эхо нашей записи.
+        return !ClipIndex.IsLibraryFile(path) || _index.HasSize(path, ClipIndex.Describe(path)?.SizeBytes);
     }
 
     private static long FreeSpace(string root) => DiskSpace.FreeBytes(root) ?? 0;

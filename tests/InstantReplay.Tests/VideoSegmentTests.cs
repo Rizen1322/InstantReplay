@@ -41,6 +41,34 @@ public sealed class VideoSegmentTests
         Assert.Equal([Part(0, 10)], WithoutIds(original));
     }
 
+    [Fact]
+    public void Resetting_montage_restores_the_original_subrange_and_can_be_undone()
+    {
+        var source = Part(2, 10);
+        var montage = new VideoMontage(source);
+        Assert.False(montage.Reset());
+        Assert.False(montage.CanUndo);
+        Assert.True(montage.Remove(TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(6)));
+        var firstCut = montage.Segments;
+        Assert.True(montage.Remove(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(10)));
+        var secondCut = montage.Segments;
+
+        Assert.True(montage.Reset());
+        Assert.Equal(source, Assert.Single(montage.Segments));
+        Assert.False(montage.HasCuts);
+        Assert.True(montage.CanUndo);
+        Assert.False(montage.Reset());
+        Assert.True(montage.Undo());
+        Assert.True(montage.HasCuts);
+        Assert.Equal(secondCut, montage.Segments);
+        Assert.True(montage.Undo());
+        Assert.Equal(firstCut, montage.Segments);
+        Assert.True(montage.Undo());
+        Assert.Equal(source, Assert.Single(montage.Segments));
+        Assert.False(montage.HasCuts);
+        Assert.False(montage.CanUndo);
+    }
+
     [Theory]
     [InlineData(-1, 1)]
     [InlineData(2, 2)]

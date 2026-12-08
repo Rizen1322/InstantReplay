@@ -91,6 +91,9 @@ internal sealed partial class NvencSession : INvencSession
     /// <summary>Не тип NVENC: выход пропущен, данных нет.</summary>
     public const int SkippedPicture = -1;
 
+    // Diagnostics can read the shim from another thread; keep its memory alive
+    // through TraceNative without taking a lock held by a driver call.
+    private readonly object _traceLifetime = new();
     private IntPtr _session;
     private byte[] _output = new byte[1 << 20];
 
@@ -224,12 +227,15 @@ internal sealed partial class NvencSession : INvencSession
     /// <summary>Состояние сессии и последние вызовы NVENC (из трассировки прослойки).</summary>
     public unsafe string Trace()
     {
-        var session = _session;
-        if (session == IntPtr.Zero) return "сессия закрыта";
-        var buffer = new byte[8192];
-        int n;
-        fixed (byte* p = buffer) n = TraceNative(session, p, buffer.Length);
-        return System.Text.Encoding.UTF8.GetString(buffer, 0, Math.Clamp(n, 0, buffer.Length)).TrimEnd();
+        lock (_traceLifetime)
+        {
+            var session = _session;
+            if (session == IntPtr.Zero) return "сессия закрыта";
+            var buffer = new byte[8192];
+            int n;
+            fixed (byte* p = buffer) n = TraceNative(session, p, buffer.Length);
+            return System.Text.Encoding.UTF8.GetString(buffer, 0, Math.Clamp(n, 0, buffer.Length)).TrimEnd();
+        }
     }
 
     /// <summary>
@@ -351,7 +357,9 @@ internal sealed partial class NvencSession : INvencSession
 
     public void Dispose()
     {
-        var session = Interlocked.Exchange(ref _session, IntPtr.Zero);
+        IntPtr session;
+        lock (_traceLifetime)
+            session = Interlocked.Exchange(ref _session, IntPtr.Zero);
         if (session != IntPtr.Zero) Destroy(session);
     }
 

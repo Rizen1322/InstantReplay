@@ -16,8 +16,6 @@ public sealed record ClipFile(string Path, long SizeBytes, DateTime CreatedUtc, 
 /// </summary>
 public sealed class ClipIndex
 {
-    private static readonly string[] Extensions = [".mp4", ".png", ".jpg", ".jpeg"];
-
     private readonly object _sync = new();
     private readonly Dictionary<string, ClipFile> _files = new(StringComparer.OrdinalIgnoreCase);
     private long _totalBytes;
@@ -50,11 +48,28 @@ public sealed class ClipIndex
         return result;
     }
 
-    /// <summary>Описать файл, если он относится к записям. null — чужое расширение или файл исчез.</summary>
+    /// <summary>Готовая запись или скриншот, не промежуточный файл экспорта.</summary>
+    internal static bool IsLibraryFile(string path)
+    {
+        var ext = System.IO.Path.GetExtension(path.AsSpan());
+        if (!ext.Equals(".mp4", StringComparison.OrdinalIgnoreCase))
+            return ext.Equals(".png", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase);
+
+        var stem = System.IO.Path.GetFileNameWithoutExtension(path.AsSpan());
+        if (stem.EndsWith(".part", StringComparison.OrdinalIgnoreCase)) return false;
+
+        // Быстрая склейка пишет фрагменты с числовым суффиксом .cutN.mp4.
+        int end = stem.Length;
+        while (end > 0 && char.IsAsciiDigit(stem[end - 1])) end--;
+        return end == stem.Length || !stem[..end].EndsWith(".cut", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Описать файл, если он относится к записям. null — чужой файл или файл исчез.</summary>
     public static ClipFile? Describe(string path)
     {
-        string ext = System.IO.Path.GetExtension(path);
-        if (!Extensions.Contains(ext, StringComparer.OrdinalIgnoreCase)) return null;
+        if (!IsLibraryFile(path)) return null;
         try
         {
             var info = new FileInfo(path);
@@ -63,7 +78,7 @@ public sealed class ClipIndex
             // диск дата создания становится датой копирования, и «самый старый клип»
             // определялся бы неверно.
             return new ClipFile(info.FullName, info.Length, info.LastWriteTimeUtc,
-                                ext.Equals(".mp4", StringComparison.OrdinalIgnoreCase));
+                                path.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase));
         }
         catch { return null; }
     }
@@ -92,6 +107,7 @@ public sealed class ClipIndex
 
     public void Add(ClipFile file)
     {
+        if (!IsLibraryFile(file.Path)) return;
         lock (_sync) AddLocked(file);
     }
 
@@ -122,6 +138,13 @@ public sealed class ClipIndex
             _totalBytes -= existing.SizeBytes;
             if (existing.IsClip) _clipCount--;
         }
+    }
+
+    internal bool HasSize(string path, long? size)
+    {
+        string key = Normalize(path);
+        lock (_sync)
+            return _files.TryGetValue(key, out var file) ? file.SizeBytes == size : size is null;
     }
 
     public void Rename(string from, string to)

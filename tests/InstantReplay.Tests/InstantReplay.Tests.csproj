@@ -47,6 +47,7 @@
     <Compile Include="..\..\src\Aura\Core\Buffering\ArenaStorage.cs" Link="App\ArenaStorage.cs" />
     <Compile Include="..\..\src\Aura\Core\Saving\Mp4\*.cs" Link="App\Mp4\%(Filename)%(Extension)" />
     <Compile Include="..\..\src\Aura\Core\Saving\ReplaySaver.cs" Link="App\ReplaySaver.cs" />
+    <Compile Include="..\..\src\Aura\Core\Saving\ManualRecorder.cs" Link="App\ManualRecorder.cs" />
     <Compile Include="..\..\src\Aura\Core\Audio\AudioTimeline.cs" Link="App\AudioTimeline.cs" />
     <Compile Include="..\..\src\Aura\Core\Audio\AudioCaptureHealth.cs" Link="App\AudioCaptureHealth.cs" />
     <Compile Include="..\..\src\Aura\Core\Audio\AudioDsp.cs" Link="App\AudioDsp.cs" />

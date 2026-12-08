@@ -40,11 +40,11 @@ public class Mp4MuxerTests
         return nal;
     }
 
-    private sealed class Frames(List<(byte[] Data, bool Key)> frames, long frameTicks) : IMp4VideoSource
+    private sealed class Frames(List<(byte[] Data, bool Key)> frames, long frameTicks, int[]? presentationSlots = null) : IMp4VideoSource
     {
         public int Count => frames.Count;
         public ReadOnlySpan<byte> Data(int i) => frames[i].Data;
-        public long Pts(int i) => i * frameTicks;
+        public long Pts(int i) => (presentationSlots?[i] ?? i) * frameTicks;
         public long Dts(int i) => i * frameTicks;
         public bool IsKeyframe(int i) => frames[i].Key;
         public long LastDuration => frameTicks;
@@ -123,6 +123,88 @@ public class Mp4MuxerTests
         var stts = Find(file, "moov/trak/mdia/minf/stbl/stts");
         Assert.Equal(1u, BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(stts.Offset + 12)));
         Assert.Equal(1000u, BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(stts.Offset + 20)));
+    }
+
+    private const long ReorderedFrameTicks = 400_000; // 25 fps, 40 ms per frame
+
+    private static (Mp4VideoFormat Format, Frames Frames) ReorderedClip(int firstPresentationSlot)
+    {
+        var frames = H264Clip(4);
+        var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 1280, 720, [], frames[0].Item1)
+            with { FrameRate = 25 };
+        // Sample 2 (a reference frame) presents last, after both following B-frames.
+        int[] presentationSlots = [firstPresentationSlot, 4, firstPresentationSlot + 1, firstPresentationSlot + 2];
+        return (format, new Frames(frames, ReorderedFrameTicks, presentationSlots));
+    }
+
+    private static void AssertVideoEdit(byte[] file, long expectedStart, long expectedEnd, ulong expectedDuration)
+    {
+        var elst = Find(file, "moov/trak/edts/elst");
+        var mvhd = Find(file, "moov/mvhd");
+        var tkhd = Find(file, "moov/trak/tkhd");
+        var mdhd = Find(file, "moov/trak/mdia/mdhd");
+        Assert.True(elst.Offset >= 0, "Video edit list is missing");
+        Assert.Equal(1, file[elst.Offset + 8]); // v1: 64-bit duration and media start
+        Assert.Equal(1u, BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(elst.Offset + 12)));
+        ulong duration = BinaryPrimitives.ReadUInt64BigEndian(file.AsSpan(elst.Offset + 16));
+        long start = BinaryPrimitives.ReadInt64BigEndian(file.AsSpan(elst.Offset + 24));
+        uint movieScale = BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(mvhd.Offset + 28));
+        uint mediaScale = BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(mdhd.Offset + 28));
+        Assert.Equal(expectedStart, start);
+        Assert.Equal(expectedEnd, start + (long)duration * mediaScale / movieScale);
+        Assert.Equal(expectedDuration, duration);
+        Assert.Equal(duration, BinaryPrimitives.ReadUInt64BigEndian(file.AsSpan(tkhd.Offset + 36)));
+        Assert.Equal(duration, BinaryPrimitives.ReadUInt64BigEndian(file.AsSpan(mvhd.Offset + 32)));
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(false, 1)]
+    [InlineData(true, 0)]
+    [InlineData(true, 1)]
+    public void Progressive_video_edit_keeps_the_last_presented_B_frame_group(bool manualRecording, int firstPresentationSlot)
+    {
+        var (format, frames) = ReorderedClip(firstPresentationSlot);
+        using var output = new MemoryStream();
+        if (manualRecording)
+        {
+            using var writer = new FragmentedMp4Writer(output, format, []);
+            for (int i = 0; i < frames.Count; i++)
+                writer.WriteVideo(frames.Data(i), frames.Pts(i), frames.Dts(i), frames.IsKeyframe(i));
+            writer.Finish(frames.LastDuration);
+        }
+        else
+        {
+            Mp4ProgressiveWriter.Write(output, format, frames, []);
+        }
+
+        byte[] file = output.ToArray();
+        AssertVideoEdit(file, firstPresentationSlot * 1000, 5000, (ulong)(5 - firstPresentationSlot) * 40);
+        var mdhd = Find(file, "moov/trak/mdia/mdhd");
+        Assert.Equal(4000uL, BinaryPrimitives.ReadUInt64BigEndian(file.AsSpan(mdhd.Offset + 32)));
+    }
+
+    [Fact]
+    public void Explicit_trim_still_hides_the_B_frame_presentation_tail()
+    {
+        var (format, frames) = ReorderedClip(firstPresentationSlot: 1);
+        string source = Path.Combine(Path.GetTempPath(), $"aura-b-frames-{Guid.NewGuid():N}.mp4");
+        string output = source + ".cut.mp4";
+        try
+        {
+            using (var file = File.Create(source)) Mp4ProgressiveWriter.Write(file, format, frames, []);
+            Mp4Trim.Cut(source, output, 0.04, 0.14, audioTrack: -2);
+
+            byte[] fileBytes = File.ReadAllBytes(output);
+            var stsz = Find(fileBytes, "moov/trak/mdia/minf/stbl/stsz");
+            Assert.Equal(4u, BinaryPrimitives.ReadUInt32BigEndian(fileBytes.AsSpan(stsz.Offset + 16)));
+            AssertVideoEdit(fileBytes, 2000, 4500, 100);
+        }
+        finally
+        {
+            File.Delete(source);
+            File.Delete(output);
+        }
     }
 
     [Fact]

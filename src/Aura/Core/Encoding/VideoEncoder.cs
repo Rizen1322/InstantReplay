@@ -97,7 +97,9 @@ public sealed class VideoEncoder : IDisposable
     private Thread? _feedThread;
     private volatile bool _running;
     private volatile bool _mftDraining;
-    internal bool ResourcesAbandoned { get; private set; }
+    private int _disposeStarted;
+    private volatile bool _resourcesAbandoned;
+    internal bool ResourcesAbandoned { get => _resourcesAbandoned; private set => _resourcesAbandoned = value; }
     private long _lastDeliveredDts = long.MinValue;
 
     internal void WaitForOutputThrough(long ticks)
@@ -633,7 +635,7 @@ public sealed class VideoEncoder : IDisposable
             // Пул сломан, а не NVENC: пересобираем конвейер, прямой NVENC не запрещаем
             pool.Corrupted += reason =>
             {
-                if (_nvencFailed) return;
+                if (!_running || _nvencFailed) return;
                 _nvencFailed = true;
                 Failed?.Invoke(reason);
             };
@@ -769,7 +771,7 @@ public sealed class VideoEncoder : IDisposable
                 throw new InvalidOperationException(attachError);
             pool.Corrupted += reason =>
             {
-                if (_nvencFailed) return;
+                if (!_running || _nvencFailed) return;
                 _nvencFailed = true;
                 Failed?.Invoke(reason);
             };
@@ -1179,16 +1181,16 @@ public sealed class VideoEncoder : IDisposable
     /// </summary>
     private void FailNvencHost(RemoteNvencSession session, string reason)
     {
-        if (_nvencFailed) return;
+        if (_nvencFailed || ResourcesAbandoned) return;
         _nvencFailed = true;
         if (!session.ExpectedDeath) NoteHostFailure();
         Log.Error("Encoder", $"NVENC: {reason} — пересобираю конвейер с новым хостом");
-        var handler = Failed;
-        if (handler is not null) _ = Task.Run(() => handler(reason));
+        NotifyNvencFailure(reason);
     }
 
     private void FailNvenc(string reason)
     {
+        if (ResourcesAbandoned) return;
         // Ошибка NVENC в хосте: свежий процесс с новой сессией может и подняться,
         // поэтому не запрещаем NVENC навсегда, а перезапускаем хост (после трёх
         // отказов NoteHostFailure сам переведёт на MFT)
@@ -1205,8 +1207,16 @@ public sealed class VideoEncoder : IDisposable
         Interlocked.Increment(ref NvencStats.FatalErrors);
         Log.Error("Encoder", $"NVENC: {reason} — сессия непригодна, дальше кодирую через MFT. " +
                              $"Состояние NVENC:\n{_nvenc?.Trace()}");
+        NotifyNvencFailure(reason);
+    }
+
+    private void NotifyNvencFailure(string reason)
+    {
         var handler = Failed;
-        if (handler is not null) _ = Task.Run(() => handler(reason));
+        if (handler is not null) _ = Task.Run(() =>
+        {
+            if (_running) handler(reason);
+        });
     }
 
     private static void RemoveLast<T>(Queue<T> queue)
@@ -1221,6 +1231,7 @@ public sealed class VideoEncoder : IDisposable
 
     private void DeliverNvenc(ArraySegment<byte> data, long pts, int pictureType, long reorderTicks)
     {
+        if (ResourcesAbandoned) return;
         long inputPts;
         long submittedAt = 0;
         lock (_nvencInputPts)
@@ -1282,6 +1293,8 @@ public sealed class VideoEncoder : IDisposable
             _nvencHeader ??= _nvenc?.SequenceHeader();
         }
 
+        // SequenceHeader itself may have returned after shutdown abandoned this worker.
+        if (ResourcesAbandoned) return;
         Interlocked.Increment(ref FramesEncoded);
         FrameEncoded?.Invoke(new EncodedFrame(data.Array!, data.Offset, data.Count,
                                               pts, _frameDurationTicks, keyframe, dts));
@@ -1290,6 +1303,82 @@ public sealed class VideoEncoder : IDisposable
 
     /// <summary>Брошенные сессии NVENC: их поток завис в драйвере, освобождать под ним нельзя.</summary>
     private static readonly List<object> s_abandonedNvenc = [];
+
+    private const int InProcessNvencShutdownMs = 3000;
+
+    private void AbandonNvenc(INvencSession? session)
+    {
+        ResourcesAbandoned = true;
+        // Do not release or clear fields under a worker that may still use them.
+        // Keep the encoder's D3D references rooted even if the worker later exits.
+        lock (s_abandonedNvenc)
+        {
+            s_abandonedNvenc.Add(this);
+            if (session is not null) s_abandonedNvenc.Add(session);
+        }
+    }
+
+    private bool CloseInProcessNvenc(INvencSession session)
+    {
+        var frames = new List<(ArraySegment<byte> Data, long Pts, int PictureType)>();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        string phase = "EOS";
+        bool completedInTime = false;
+        bool Expired() => clock.ElapsedMilliseconds >= InProcessNvencShutdownMs;
+
+        // One owner for all native shutdown calls. A timeout does not cancel a driver call.
+        var shutdown = new Thread(() =>
+        {
+            try
+            {
+                if (Expired()) return;
+                session.EndOfStream();
+                if (Expired()) return;
+                Volatile.Write(ref phase, "drain");
+                var drain = System.Diagnostics.Stopwatch.StartNew();
+                while (!Expired() && drain.ElapsedMilliseconds < 1000 && session.PendingCount > 0)
+                {
+                    if (Expired()) return;
+                    if (session.TryGet(50) is { } frame && !Expired())
+                    {
+                        // TryGet reuses its array. Never publish from this thread, even if it
+                        // returns after the caller has abandoned the encoder and its recorder.
+                        ArraySegment<byte> data = frame.PictureType == NvencSession.SkippedPicture
+                            ? default : new(frame.Data.ToArray());
+                        frames.Add((data, frame.Pts, frame.PictureType));
+                    }
+                }
+            }
+            catch (Exception ex) { Log.Info("Encoder", $"NVENC: хвост не выдан при закрытии ({ex.Message})"); }
+
+            if (Expired()) return;
+            Volatile.Write(ref phase, "destroy");
+            try
+            {
+                session.Dispose();
+                completedInTime = !Expired();
+            }
+            catch (Exception ex) { Log.Warn("Encoder", $"NVENC: сессия не закрылась ({ex.Message})"); }
+        }) { IsBackground = true, Name = "VideoEncoder.NvencShutdown" };
+        shutdown.Start();
+
+        int remainingMs = (int)Math.Max(0, InProcessNvencShutdownMs - clock.ElapsedMilliseconds);
+        if (!shutdown.Join(remainingMs) || !completedInTime)
+        {
+            DirectNvencDisabled = true;
+            AbandonNvenc(session);
+            Log.Warn("Encoder", $"NVENC: закрытие не завершилось ({Volatile.Read(ref phase)}) — сессия и её устройство оставлены");
+            return false;
+        }
+
+        try
+        {
+            foreach (var frame in frames)
+                DeliverNvenc(frame.Data, frame.Pts, frame.PictureType, _nvencReorderTicks);
+        }
+        catch (Exception ex) { Log.Info("Encoder", $"NVENC: хвост не выдан при закрытии ({ex.Message})"); }
+        return true;
+    }
 
     private void DisposeNvenc()
     {
@@ -1308,22 +1397,12 @@ public sealed class VideoEncoder : IDisposable
         }
         if (!loopExited || !pacerExited)
         {
-            ResourcesAbandoned = true;
-            // Поток всё ещё внутри вызова NVENC. Уничтожить сессию, устройство или
-            // текстуры под ним — обращение к освобождённой памяти. Бросаем всё разом
-            // и держим ссылки, чтобы сборщик мусора не освободил их позже.
+            AbandonNvenc(session);
             Log.Warn("Encoder", "Поток NVENC или пейсер не завершился — сессия и её устройство оставлены. " +
                                 $"Состояние NVENC:\n{session?.Trace()}");
-            lock (s_abandonedNvenc)
-                s_abandonedNvenc.AddRange(new object?[] { session, _nvencDevice, _nvencContext, _nvencInputs, _copyPool }
-                                              .Where(o => o is not null)!);
-            _copyPool = null;
-            _nvencDevice = null;
-            _nvencContext = null;
-            _nvencInputs = [];
             return;
         }
-        if (session is not null)
+        if (session is RemoteNvencSession)
         {
             try
             {
@@ -1336,6 +1415,8 @@ public sealed class VideoEncoder : IDisposable
             catch (Exception ex) { Log.Info("Encoder", $"NVENC: хвост не выдан при закрытии ({ex.Message})"); }
             session.Dispose();
         }
+        else if (session is not null && !CloseInProcessNvenc(session)) return;
+
         lock (_queueLock) _inputQueue.Clear();
         foreach (var input in _nvencInputs) input.Dispose();
         _nvencInputs = [];
@@ -2683,6 +2764,7 @@ public sealed class VideoEncoder : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0) return;
         if (_nvenc is not null) { DisposeNvenc(); return; }
         _mftDraining = true;
         _running = false;

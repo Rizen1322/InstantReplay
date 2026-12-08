@@ -131,6 +131,42 @@ public class ClipIndexTests : IDisposable
         Assert.Equal(150, index.TotalBytes);
     }
 
+    [Theory]
+    [InlineData(".aura-edit-0123.part.mp4")]
+    [InlineData(".aura-assembly-0123.PART.MP4")]
+    [InlineData(".aura-assembly-0123.part.mp4.cut0.mp4")]
+    [InlineData("export.MP4.CUT12.MP4")]
+    public void НеИндексируетЧерновикиМонтажа(string name)
+    {
+        string work = CreateFile(name, 100);
+        var index = new ClipIndex();
+        index.Rebuild(_root);
+        index.Add(work);
+        index.Add(new ClipFile(work, 100, DateTime.UtcNow, true));
+
+        Assert.Null(ClipIndex.Describe(work));
+        Assert.Equal(0, index.Count);
+        Assert.Equal(0, index.TotalBytes);
+
+        string published = Path.Combine(_root, "published.mp4");
+        File.Move(work, published);
+        index.Rename(work, published);
+        Assert.Equal(100, index.TotalBytes);
+        Assert.Equal(published, Assert.Single(index.OldestFirst()).Path);
+    }
+
+    [Theory]
+    [InlineData("part.mp4")]
+    [InlineData("cut12.mp4")]
+    [InlineData("clip.cut.mp4")]
+    [InlineData("clip.cut12-final.mp4")]
+    [InlineData("clip.part.png")]
+    public void ПохожиеИменаНеСкрываютГотовыеФайлы(string name)
+    {
+        string path = CreateFile(name, 100);
+        Assert.NotNull(ClipIndex.Describe(path));
+    }
+
     [Fact]
     public void ДобавлениеИУдалениеМеняютИтоги()
     {

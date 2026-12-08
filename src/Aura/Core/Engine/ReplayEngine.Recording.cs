@@ -238,13 +238,8 @@ public sealed partial class ReplayEngine
         }
         recorder.Faulted += _ =>
         {
-            // Только если это всё ещё текущая запись: пользователь мог уже нажать стоп.
-            lock (_lifecycle)
-            {
-                if (!ReferenceEquals(_recorder, recorder)) return;
-                _continuousRecordingRequested = false;
-                StopRecordingLocked(wait: false);   // причину покажет обработчик завершения
-            }
+            // Пользователь мог уже остановить эту запись и начать другую.
+            OnRecorderFaulted(recorder);
         };
         _recorderFrameHandler = recorder.OnFrame;
         _pipeline.Encoder.FrameEncoded += _recorderFrameHandler;
@@ -260,6 +255,15 @@ public sealed partial class ReplayEngine
         _recorderSequenceHeader = _bufferSequenceHeader ?? _pipeline.Encoder.TryGetSequenceHeader();
         _recorderStream = (_bufferCodec, _bufferWidth, _bufferHeight, _bufferFps);
         if (!_splittingRecording) RecordingChanged?.Invoke(true);
+    }
+
+    private void OnRecorderFaulted(ManualRecorder recorder)
+    {
+        lock (_lifecycle)
+        {
+            if (!ReferenceEquals(_recorder, recorder)) return;
+            StopRecordingToFile(); // Как при ручном «Стоп»: без повтора гасим и конвейер.
+        }
     }
 
     /// <summary>
@@ -334,7 +338,7 @@ public sealed partial class ReplayEngine
         if (recorder is null) return null;
         long cutoff = (long)(System.Diagnostics.Stopwatch.GetTimestamp() *
             (10_000_000.0 / System.Diagnostics.Stopwatch.Frequency));
-        _pipeline.Encoder?.WaitForOutputThrough(cutoff);
+        if (!_recorderDetached && !recorder.HasFault) _pipeline.Encoder?.WaitForOutputThrough(cutoff);
         _recorder = null;
         Log.Info("Encoder", $"NVENC за запись: {NvencStats.Take().Since(_recorderNvencStats)}");
         // Одно чтение поля вместо двух: параллельный снос обнулял _pipeline.Encoder ровно

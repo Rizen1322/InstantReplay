@@ -9,8 +9,9 @@ namespace Aura.Views;
 
 public partial class ClipEditorWindow
 {
-    private IReadOnlyList<VideoSegment> _keptSegments = [];
-    private readonly Stack<IReadOnlyList<VideoSegment>> _cutHistory = new();
+    private VideoMontage? _montage;
+    private IReadOnlyList<VideoSegment> KeptSegments => _montage?.Segments ?? [];
+    private bool HasCuts => _montage?.HasCuts == true;
     private VideoSegment? _initialSegment;
     private IReadOnlyList<VideoSegment>? _pickedSegments;
     private bool _selectForAssembly, _externalVideo;
@@ -37,13 +38,12 @@ public partial class ClipEditorWindow
 
     private void InitializeCuts()
     {
-        _startSeconds = _initialSegment?.Start.TotalSeconds ?? 0;
-        _endSeconds = Math.Min(_durationSeconds, _initialSegment?.End.TotalSeconds ?? _durationSeconds);
-        _keptSegments = [new VideoSegment(_item.FullPath, TimeSpan.FromSeconds(_startSeconds), TimeSpan.FromSeconds(_endSeconds))];
+        ResetSelectionToSource();
+        _montage = new VideoMontage(new VideoSegment(_item.FullPath, TimeSpan.FromSeconds(_startSeconds), TimeSpan.FromSeconds(_endSeconds)));
         if (_initialSegment is not null) Seek(_startSeconds);
     }
 
-    private IReadOnlyList<VideoSegment> SelectedSegments() => _keptSegments
+    private IReadOnlyList<VideoSegment> SelectedSegments() => KeptSegments
         .Select(s => s with
         {
             Start = s.Start > TimeSpan.FromSeconds(_startSeconds) ? s.Start : TimeSpan.FromSeconds(_startSeconds),
@@ -59,16 +59,13 @@ public partial class ClipEditorWindow
 
     private void RemoveRange_Click(object sender, RoutedEventArgs e)
     {
-        if (_exportCancellation is not null || _keptSegments.Count == 0) return;
+        if (_exportCancellation is not null || _montage is null) return;
         try
         {
-            var kept = VideoSegment.Remove(_keptSegments, TimeSpan.FromSeconds(_startSeconds), TimeSpan.FromSeconds(_endSeconds));
-            if (kept.SequenceEqual(_keptSegments)) return;
-            _cutHistory.Push(_keptSegments);
-            _keptSegments = kept;
+            if (!_montage.Remove(TimeSpan.FromSeconds(_startSeconds), TimeSpan.FromSeconds(_endSeconds))) return;
             _player?.SetPause(true);
             ResetSelectionToSource();
-            Seek(_keptSegments[0].Start.TotalSeconds);
+            Seek(KeptSegments[0].Start.TotalSeconds);
             UpdateTimelineVisuals();
             ExportHint.Text = DefaultHint();
         }
@@ -77,11 +74,27 @@ public partial class ClipEditorWindow
 
     private void UndoCut_Click(object sender, RoutedEventArgs e)
     {
-        if (_exportCancellation is not null || !_cutHistory.TryPop(out var previous)) return;
-        _keptSegments = previous;
-        ResetSelectionToSource();
+        bool hadCuts = HasCuts;
+        if (_exportCancellation is not null || _montage?.Undo() != true) return;
+        // Отмена сброса монтажа не трогает границы выделения, как и сам сброс.
+        if (hadCuts) ResetSelectionToSource();
+        _cutSeekTarget = null;
         UpdateTimelineVisuals();
         ExportHint.Text = DefaultHint();
+    }
+
+    private void ResetMontage_Click(object sender, RoutedEventArgs e)
+    {
+        if (_exportCancellation is not null || _montage?.Reset() != true) return;
+        _cutSeekTarget = null;
+        UpdateTimelineVisuals();
+        ExportHint.Text = DefaultHint();
+    }
+
+    private void UpdateCutButtons()
+    {
+        UndoCutButton.IsEnabled = _exportCancellation is null && _montage?.CanUndo == true;
+        ResetMontageButton.IsEnabled = _exportCancellation is null && HasCuts;
     }
 
     private void DrawCuts(double width)
@@ -89,15 +102,15 @@ public partial class ClipEditorWindow
         RemovedRanges.Children.Clear();
         if (_durationSeconds <= 0) return;
         double at = 0;
-        foreach (var part in _keptSegments)
+        foreach (var part in KeptSegments)
         {
             Shade(at, part.Start.TotalSeconds);
             at = part.End.TotalSeconds;
         }
         Shade(at, _durationSeconds);
-        UndoCutButton.IsEnabled = _cutHistory.Count > 0 && _exportCancellation is null;
+        UpdateCutButtons();
         var selected = SelectedSegments();
-        CutSummary.Text = _cutHistory.Count == 0 ? "I / O — границы участка. Delete — убрать его." :
+        CutSummary.Text = !HasCuts ? "I / O — границы участка. Delete — убрать его." :
             $"Останется частей: {selected.Count} · {TimeSpan.FromTicks(selected.Sum(s => s.Duration.Ticks)):mm\\:ss\\.fff}";
         void Shade(double start, double end)
         {
@@ -110,11 +123,11 @@ public partial class ClipEditorWindow
 
     private bool SkipRemovedSection()
     {
-        if (_cutHistory.Count == 0 || _player?.IsPlaying != true || _scrubbing) return false;
+        if (!HasCuts || _player?.IsPlaying != true || _scrubbing) return false;
         double now = _cutSeekTarget is null ? LogicalSeconds : CurrentSeconds;
-        if (_keptSegments.Any(s => now >= s.Start.TotalSeconds && now < s.End.TotalSeconds))
+        if (KeptSegments.Any(s => now >= s.Start.TotalSeconds && now < s.End.TotalSeconds))
         { _cutSeekTarget = null; return false; }
-        var next = _keptSegments.FirstOrDefault(s => s.Start.TotalSeconds > now);
+        var next = KeptSegments.FirstOrDefault(s => s.Start.TotalSeconds > now);
         if (next is not null)
         {
             // Time обновляется асинхронно: повторные seek не дают декодеру закончить переход.

@@ -53,6 +53,47 @@ public sealed record VideoSegment(string Path, TimeSpan Start, TimeSpan End, int
     }
 }
 
+/// <summary>Оставшиеся фрагменты и история монтажа, отдельно от границ выделения.</summary>
+internal sealed class VideoMontage
+{
+    private readonly IReadOnlyList<VideoSegment> _source;
+    private readonly Stack<IReadOnlyList<VideoSegment>> _history = new();
+
+    public VideoMontage(VideoSegment source) => Segments = _source = [source];
+
+    public IReadOnlyList<VideoSegment> Segments { get; private set; }
+    public bool HasCuts => !ReferenceEquals(Segments, _source);
+    public bool CanUndo => _history.Count > 0;
+
+    public bool Remove(TimeSpan start, TimeSpan end)
+    {
+        var kept = VideoSegment.Remove(Segments, start, end);
+        if (kept.SequenceEqual(Segments)) return false;
+        Apply(kept);
+        return true;
+    }
+
+    public bool Reset()
+    {
+        if (!HasCuts) return false;
+        Apply(_source);
+        return true;
+    }
+
+    public bool Undo()
+    {
+        if (!_history.TryPop(out var previous)) return false;
+        Segments = previous;
+        return true;
+    }
+
+    private void Apply(IReadOnlyList<VideoSegment> segments)
+    {
+        _history.Push(Segments);
+        Segments = segments;
+    }
+}
+
 public static class VideoFiles
 {
     public const string Filter = "Видео|*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v;*.wmv;*.ts;*.mts;*.m2ts|Все файлы|*.*";

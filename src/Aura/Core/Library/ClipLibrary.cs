@@ -184,8 +184,6 @@ public sealed class ClipGroup(string title, List<ClipItem> items)
 /// <summary>Чтение папки записей: список файлов, группировка по датам, служебные операции.</summary>
 public static class ClipLibrary
 {
-    private static readonly string[] Extensions = [".mp4", ".png", ".jpg", ".jpeg"];
-
     /// <summary>
     /// Все записи и скриншоты в папке (рекурсивно), новые первыми.
     /// Вызывать из фонового потока: на большой коллекции это тысячи FileInfo.
@@ -198,8 +196,7 @@ public static class ClipLibrary
             if (!Directory.Exists(root)) return list;
             foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
             {
-                string ext = Path.GetExtension(file);
-                if (!Extensions.Contains(ext, StringComparer.OrdinalIgnoreCase)) continue;
+                if (!ClipIndex.IsLibraryFile(file)) continue;
                 // Файл может исчезнуть между перечислением и FileInfo (автоочистка) —
                 // это не повод ронять весь список.
                 try { list.Add(new ClipItem(file, root)); } catch { }
@@ -230,14 +227,15 @@ public static class ClipLibrary
         return list;
     }
 
-    private static bool IsInside(string path, string root)
+    internal static bool IsInside(string path, string root)
     {
         try
         {
             string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
             string parent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+            string prefix = Path.EndsInDirectorySeparator(parent) ? parent : parent + Path.DirectorySeparatorChar;
             return full.Equals(parent, StringComparison.OrdinalIgnoreCase)
-                || full.StartsWith(parent + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+                || full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
         }
         catch { return false; }
     }

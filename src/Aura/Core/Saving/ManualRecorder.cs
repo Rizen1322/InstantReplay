@@ -41,6 +41,7 @@ public sealed class ManualRecorder : IDisposable
     private readonly Thread _writerThread;
     private readonly Func<byte[], Mp4VideoFormat> _videoFormat;
     private readonly IReadOnlyList<(AudioTrackKind Kind, Mp4AudioFormat Format)> _audio;
+    private readonly Func<string, FileStream> _openPart;
     private readonly string _filePath;
     private string _publishedPath;
     private readonly long _frameDurationTicks;
@@ -50,6 +51,8 @@ public sealed class ManualRecorder : IDisposable
     // после которой звук больше не нужен: видео уже остановлено (см. SealVideo)
     private long _lastVideoEndTicks = long.MinValue;
     private long _audioLimitTicks = long.MaxValue;
+    private readonly object _videoSync = new();
+    private bool _videoSealed;
 
     /// <summary>Конец показа последнего видеокадра записи; MinValue — кадров не было.</summary>
     public long LastVideoEndTicks => Interlocked.Read(ref _lastVideoEndTicks);
@@ -62,7 +65,14 @@ public sealed class ManualRecorder : IDisposable
     /// не попадали. Теперь видео отключается сразу, звук дожидается конца видео,
     /// а всё, что позже, отбрасывается.
     /// </summary>
-    public void SealVideo() => Interlocked.Exchange(ref _audioLimitTicks, LastVideoEndTicks);
+    public void SealVideo()
+    {
+        lock (_videoSync)
+        {
+            _videoSealed = true;
+            Interlocked.Exchange(ref _audioLimitTicks, LastVideoEndTicks);
+        }
+    }
     private volatile bool _finished;
     private volatile string? _error;
     private long _droppedFrames;
@@ -72,6 +82,8 @@ public sealed class ManualRecorder : IDisposable
     private FragmentedMp4Writer? _writer;
 
     public string FilePath => _publishedPath;
+    internal bool HasFault => _error is not null;
+    private bool _published;
 
     /// <summary>
     /// Запись оборвалась сама (кончилось место, отказ диска). Приходит из потока
@@ -91,7 +103,16 @@ public sealed class ManualRecorder : IDisposable
     /// <param name="audio">Дорожки звука, которые кладём в файл, по порядку.</param>
     public ManualRecorder(string filePath, Func<byte[], Mp4VideoFormat> videoFormat,
         IReadOnlyList<(AudioTrackKind Kind, Mp4AudioFormat Format)> audio, long frameDurationTicks)
+        : this(filePath, videoFormat, audio, frameDurationTicks, path =>
+            new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, 1 << 20))
     {
+    }
+
+    internal ManualRecorder(string filePath, Func<byte[], Mp4VideoFormat> videoFormat,
+        IReadOnlyList<(AudioTrackKind Kind, Mp4AudioFormat Format)> audio, long frameDurationTicks,
+        Func<string, FileStream> openPart)
+    {
+        _openPart = openPart;
         _filePath = filePath;
         _publishedPath = filePath;
         _videoFormat = videoFormat;
@@ -121,7 +142,15 @@ public sealed class ManualRecorder : IDisposable
 
     public void OnFrame(EncodedFrame f)
     {
-        if (_finished || _error is not null) return;
+        lock (_videoSync)
+        {
+            if (_videoSealed || _finished || _error is not null) return;
+            AcceptFrame(f);
+        }
+    }
+
+    private void AcceptFrame(EncodedFrame f)
+    {
 
         if (Volatile.Read(ref _baseTicks) < 0)
         {
@@ -147,14 +176,17 @@ public sealed class ManualRecorder : IDisposable
             _droppingUntilKeyframe = false;
         }
 
-        long end = f.PtsTicks + Math.Max(0, f.DurationTicks);
-        if (end > Interlocked.Read(ref _lastVideoEndTicks)) Interlocked.Exchange(ref _lastVideoEndTicks, end);
-
         // Буфер кадра живёт только на время события энкодера — копируем себе.
         var copy = ArrayPool<byte>.Shared.Rent(f.Length);
         Buffer.BlockCopy(f.Data, f.Offset, copy, 0, f.Length);
         if (!Enqueue(new Item(copy, f.Length, f.PtsTicks - _baseTicks, f.Dts - _baseTicks, -1, f.IsKeyframe)))
+        {
             _droppingUntilKeyframe = true;
+            return;
+        }
+
+        long end = f.PtsTicks + Math.Max(0, f.DurationTicks);
+        if (end > LastVideoEndTicks) Interlocked.Exchange(ref _lastVideoEndTicks, end);
     }
 
     public void OnAudio(AudioTrackKind kind, ReadOnlySpan<byte> frame, long ptsTicks)
@@ -218,7 +250,7 @@ public sealed class ManualRecorder : IDisposable
                 }
                 catch (IOException ex) when (ReplaySaver.DiskFull(ex))
                 {
-                    Fail("на диске закончилось место — запись остановлена, записанное сохранено");
+                    Fail("на диске закончилось место — запись остановлена");
                     Log.Error("Recorder", ex);
                 }
                 catch (Exception ex)
@@ -255,7 +287,7 @@ public sealed class ManualRecorder : IDisposable
         if (DiskSpace.FreeBytes(_filePath) is long free && free < DiskSpace.SafetyMarginBytes)
         {
             Log.Warn("Recorder", $"На диске осталось {free >> 20} МБ, запись остановлена");
-            Fail("на диске почти не осталось места, запись остановлена, записанное сохранено");
+            Fail("на диске почти не осталось места, запись остановлена");
         }
     }
 
@@ -283,8 +315,7 @@ public sealed class ManualRecorder : IDisposable
     {
         Mp4VideoFormat format = _videoFormat(keyframe);
         Directory.CreateDirectory(Path.GetDirectoryName(_filePath)!);
-        _file = new FileStream(_filePath + PartSuffix, FileMode.Create, FileAccess.ReadWrite,
-                               FileShare.Read, 1 << 20);
+        _file = _openPart(_filePath + PartSuffix);
         _writer = new FragmentedMp4Writer(_file, format, _audio.Select(a => a.Format).ToList());
         Log.Info("Recorder", $"Контейнер: фрагментированный MP4, {format.Codec} {format.Width}x{format.Height}, " +
                              $"дорожек звука {_audio.Count}");
@@ -314,7 +345,8 @@ public sealed class ManualRecorder : IDisposable
         long bytes = 0;
         try
         {
-            writer.Finish(_frameDurationTicks);
+            long end = LastVideoEndTicks;
+            writer.Finish(_frameDurationTicks, end == long.MinValue ? null : end - _baseTicks);
             file.Flush(flushToDisk: true);
             bytes = file.Length;
             closed = true;
@@ -330,12 +362,18 @@ public sealed class ManualRecorder : IDisposable
         finally
         {
             writer.Dispose();
-            file.Dispose();
+            try { file.Dispose(); }
+            catch (Exception ex)
+            {
+                closed = false;
+                _partial ??= $"не удалось закрыть запись: {ex.Message}";
+                Log.Error("Recorder", ex);
+            }
         }
 
-        if (bytes < 1024)
+        if (!writer.HasCompleteVideoFragment)
         {
-            Fail("файл записи пуст");
+            Fail("нет ни одного целого видеофрагмента");
             try { File.Delete(_filePath + PartSuffix); } catch { }
             return;
         }
@@ -348,6 +386,7 @@ public sealed class ManualRecorder : IDisposable
                 ? FileNaming.NextAvailablePath(_filePath, candidate => File.Exists(candidate))
                 : _filePath;
             File.Move(_filePath + PartSuffix, _publishedPath);
+            _published = true;
             Log.Info("Recorder", $"Файл закрыт{(closed ? "" : " без хвоста")}: {Path.GetFileName(_publishedPath)}, " +
                                  $"{bytes / (1024 * 1024)} МБ");
         }
@@ -391,24 +430,30 @@ public sealed class ManualRecorder : IDisposable
 
     public Result Finish()
     {
-        if (_finished) return new Result(_error is null, Seconds, _error, [FilePath]);
+        if (_finished) return PublicationResult();
         _finished = true;
 
         _queue.CompleteAdding();
         if (!_writerThread.Join(TimeSpan.FromSeconds(60)))
+        {
             Fail("писатель не закончил за 60 секунд");
+            return new Result(false, Seconds, _error, []);
+        }
 
-        int seconds = Seconds;
-        bool exists = File.Exists(FilePath);
-        if (_error is null)
+        var result = PublicationResult();
+        int seconds = result.Seconds;
+        if (result.Ok)
             Log.Info("Recorder", $"Запись завершена: {FilePath} ({seconds} сек)");
         else
-            Log.Error("Recorder", $"Запись завершилась с ошибкой ({_error}): {FilePath}");
+            Log.Error("Recorder", $"Запись завершилась с ошибкой ({result.Error}): {FilePath}");
+        return result;
+    }
 
-        // Кончилось место посреди записи — записанное всё равно целое и открывается:
-        // отдаём его как сохранённое, но с пояснением.
-        return new Result(exists && (_error is null || _error.StartsWith("на диске", StringComparison.Ordinal)),
-                          seconds, _error ?? _partial, exists ? [FilePath] : []);
+    private Result PublicationResult()
+    {
+        bool published = _published && File.Exists(FilePath);
+        return new Result(published, Seconds, _error ?? _partial ?? (published ? null : "запись не содержит видео"),
+                          published ? [FilePath] : []);
     }
 
     private int Seconds => (int)Math.Round(Elapsed.Elapsed.TotalSeconds);

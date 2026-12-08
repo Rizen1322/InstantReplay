@@ -22,6 +22,7 @@ if (syncOnly)
     MediaFactory.MFShutdown();
     return;
 }
+if (!uiOnly) await CheckClipLibrary(root);
 string? mixedPreviewSource = null;
 async Task<string> Fixture(string name, Color color, int width, int height, double seconds, int frequency)
 {
@@ -276,6 +277,30 @@ Console.WriteLine("Fixtures: " + root);
 await CheckUi();
 MediaFactory.MFShutdown();
 
+static async Task CheckClipLibrary(string root)
+{
+    string folder = Directory.CreateDirectory(Path.Combine(root, "library-check")).FullName;
+    try
+    {
+        string clip = Path.Combine(folder, "clip.mp4");
+        File.WriteAllBytes(clip, [0]);
+        File.WriteAllBytes(Path.Combine(folder, ".aura-edit-test.part.mp4"), [0]);
+        File.WriteAllBytes(Path.Combine(folder, ".aura-assembly-test.part.mp4.cut12.mp4"), [0]);
+        var clips = Aura.Core.Library.ClipLibrary.Scan(folder);
+        Require(clips.Count == 1 && clips[0].FullPath == clip, "Temporary export files appeared in the library");
+
+        var changed = new TaskCompletionSource<IReadOnlyCollection<string>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var watcher = new Aura.Core.Storage.ClipFolderWatcher(paths => changed.TrySetResult(paths));
+        watcher.Watch(folder);
+        Require(watcher.Active, "Recordings watcher could not start");
+        using (var stream = File.Open(clip, FileMode.Append)) stream.WriteByte(0);
+        var paths = await changed.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        Require(paths.Contains(clip, StringComparer.OrdinalIgnoreCase), "File growth did not reach the watcher");
+        Console.WriteLine("PASS: library hides export work files; watcher reports growth of an existing clip");
+    }
+    finally { Directory.Delete(folder, recursive: true); }
+}
+
 async Task CheckUi()
 {
 var uiFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -308,8 +333,16 @@ var uiThread = new Thread(() =>
                 Require(editor.FindName("LimitExportSize") is null && editor.FindName("ExportSizeLimit") is null,
                     "Size limit UI must not exist in ClipEditorWindow");
                 Call("RemoveRange_Click", null, new System.Windows.RoutedEventArgs());
-                var kept = (IReadOnlyList<VideoSegment>)Call("SelectedSegments")!;
+                IReadOnlyList<VideoSegment> Selected() => (IReadOnlyList<VideoSegment>)Call("SelectedSegments")!;
+                var kept = Selected();
                 Require(kept.Count == 2 && kept.Sum(s => s.Duration.TotalSeconds) == 2, "Editor deletion wiring failed");
+                Set("_startSeconds", 0.25); Set("_endSeconds", 2.5);
+                Call("Reset_Click", null, new System.Windows.RoutedEventArgs());
+                Require(Selected().SequenceEqual(kept), "Reset bounds changed the montage or failed to restore the full selection");
+                Call("ResetMontage_Click", null, new System.Windows.RoutedEventArgs());
+                Require(Selected().Count == 1 && Selected()[0].Duration.TotalSeconds == 3, "Reset montage did not restore the source");
+                Call("UndoCut_Click", null, new System.Windows.RoutedEventArgs());
+                Require(Selected().SequenceEqual(kept), "Undo montage reset did not restore the deleted range");
                 Call("UndoCut_Click", null, new System.Windows.RoutedEventArgs());
                 Require(((IReadOnlyList<VideoSegment>)Call("SelectedSegments")!).Count == 1, "Editor undo wiring failed");
                 Set("_startSeconds", 0.5); Set("_endSeconds", 1.5);

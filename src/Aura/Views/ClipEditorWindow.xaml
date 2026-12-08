@@ -220,13 +220,16 @@
                                        FontFamily="{DynamicResource DispFont}" FontSize="13" Foreground="{DynamicResource AccentTxBrush}"
                                        VerticalAlignment="Center"/>
                         </Grid>
-                        <Button Content="Сбросить" Style="{StaticResource BtnPlain}" HorizontalAlignment="Left" Height="30"
-                                Margin="-8,8,0,0" Click="Reset_Click" ToolTip="Сбросить границы: весь клип"
+                        <Button Content="Сбросить границы" Style="{StaticResource BtnPlain}" HorizontalAlignment="Left" Height="30"
+                                Margin="-8,8,0,0" Click="Reset_Click" ToolTip="Вернуть исходные границы выделения, сохранив монтаж"
                                 c:Deco.Icon="{DynamicResource Ico.Undo}"/>
                         <WrapPanel Margin="0,6,0,0">
                             <Button x:Name="RemoveRangeButton" Content="Удалить выделенное" Click="RemoveRange_Click" ToolTip="Убрать выделенный участок, соединив оставшиеся части (Delete)"/>
-                            <Button x:Name="UndoCutButton" Content="Отменить" Click="UndoCut_Click" Margin="0,6,0,0" IsEnabled="False" ToolTip="Отменить последнее удаление (Ctrl+Z)"/>
+                            <Button x:Name="UndoCutButton" Content="Отменить" Click="UndoCut_Click" Margin="0,6,0,0" IsEnabled="False" ToolTip="Отменить последнее изменение монтажа (Ctrl+Z)"/>
                         </WrapPanel>
+                        <Button x:Name="ResetMontageButton" Content="Сбросить монтаж" Style="{StaticResource BtnPlain}"
+                                HorizontalAlignment="Left" Height="30" Margin="-8,6,0,0" IsEnabled="False"
+                                Click="ResetMontage_Click" ToolTip="Вернуть вырезанные участки. Можно отменить (Ctrl+Z)"/>
                         <TextBlock x:Name="CutSummary" Style="{StaticResource AsideNote}" Margin="0,8,0,0"/>
                         <Button x:Name="AssemblyButton" Content="Собрать с другими видео…" Click="Assembly_Click" Margin="0,8,0,0"/>
                     </StackPanel>

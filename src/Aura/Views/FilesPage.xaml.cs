@@ -149,7 +149,6 @@ public partial class FilesPage : PageBase
         if (!TryUseFolder(dialog.FolderName)) return;
         Services.Settings.Update(s => s.ScreenshotFolder = dialog.FolderName, "storage");
         Load();
-        ClipCommands.NotifyLibraryChanged();
     }
 
     /// <summary>

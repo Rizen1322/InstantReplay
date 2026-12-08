@@ -76,7 +76,10 @@ public static class ClipCommands
     public static void NotifyLibraryChanged() => LibraryChanged?.Invoke();
 
     /// <summary>Сообщить страницам про один новый файл.</summary>
-    public static void NotifyClipAdded(string path) => ClipAdded?.Invoke(path);
+    public static void NotifyClipAdded(string path)
+    {
+        if (Core.Storage.ClipIndex.IsLibraryFile(path)) ClipAdded?.Invoke(path);
+    }
 
     internal static void RegisterSavedVideo(string path)
     {
@@ -86,8 +89,21 @@ public static class ClipCommands
         NotifyClipAdded(path);
     }
 
-    /// <summary>Оставлено для совместимости вызова из App: регистрация больше не нужна.</summary>
-    public static void Register() { }
+    /// <summary>Перечитать библиотеку при смене любой из её папок, в том числе при сбросе настроек.</summary>
+    public static void Register()
+    {
+        var settings = Services.Settings;
+        var roots = (settings.Current.SaveRootPath, settings.Current.ScreenshotFolder);
+        settings.Changed += group =>
+        {
+            if (group is not ("" or "storage")) return;
+            var current = settings.Current;
+            var updated = (current.SaveRootPath, current.ScreenshotFolder);
+            if (updated == roots) return;
+            roots = updated;
+            NotifyLibraryChanged();
+        };
+    }
 
     /// <summary>
     /// Выполнить действие ПОСЛЕ того, как контекстное меню закроется.

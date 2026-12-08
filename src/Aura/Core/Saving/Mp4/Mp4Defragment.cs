@@ -28,6 +28,7 @@ public static class Mp4Defragment
         public readonly List<(long Offset, int Count)> Chunks = [];
         public long FirstDts = -1;
         public long MediaDuration;
+        public long PresentationEnd;
 
         public void Add(int size, uint duration, int cts, bool key)
         {
@@ -36,6 +37,7 @@ public static class Mp4Defragment
             Cts.Add(cts);
             if (key) Sync.Add(Sizes.Count);
             MediaDuration += duration;
+            PresentationEnd = Math.Max(PresentationEnd, MediaDuration + cts);
         }
     }
 
@@ -68,29 +70,36 @@ public static class Mp4Defragment
     private static long MovieDuration(Track t)
     {
         if (t.Edits is { Count: > 0 }) return t.Edits.Sum(e => e.EmptyMovie + (long)e.Duration);
-        return t.EditMovie >= 0
-            ? t.EmptyMovie + t.EditMovie
-            : DelayMovie(t) + (long)Mp4Boxes.ToMovie(t.Index.MediaDuration - t.MediaStart, t.Timescale);
+        var (delay, _, duration) = SingleEdit(t);
+        return delay + (long)duration;
     }
 
     /// <summary>Дорожка начинается позже фильма (звук поднялся позже видео): пустой отрезок, мс.</summary>
     private static long DelayMovie(Track t) =>
         t.Audio && t.Index.FirstDts > 0 ? t.Index.FirstDts * Mp4Boxes.MovieTimescale / t.Timescale : 0;
 
+    private static (long Delay, long Start, ulong Duration) SingleEdit(Track t)
+    {
+        bool explicitEdit = t.EditMovie >= 0;
+        long mediaEnd = t.Audio || explicitEdit ? t.Index.MediaDuration : t.Index.PresentationEnd;
+        long mediaStart = Math.Clamp(t.MediaStart, 0, Math.Max(0, mediaEnd - 1));
+        return explicitEdit
+            ? (t.EmptyMovie, mediaStart, (ulong)t.EditMovie)
+            : (DelayMovie(t), mediaStart, Mp4Boxes.ToMovie(mediaEnd - mediaStart, t.Timescale));
+    }
+
     private static void WriteTrak(BoxWriter w, Track t, bool co64)
     {
         var index = t.Index;
-        long mediaStart = Math.Clamp(t.MediaStart, 0, Math.Max(0, index.MediaDuration - 1));
-        bool explicitEdit = t.EditMovie >= 0;
-        ulong mediaMovie = explicitEdit ? (ulong)t.EditMovie : Mp4Boxes.ToMovie(index.MediaDuration - mediaStart, t.Timescale);
-        long delay = explicitEdit ? t.EmptyMovie : DelayMovie(t);
+        var (delay, mediaStart, mediaMovie) = SingleEdit(t);
         bool manyEdits = t.Edits is { Count: > 0 };
         long totalMovie = manyEdits ? t.Edits!.Sum(e => e.EmptyMovie + (long)e.Duration) : (long)(mediaMovie + (ulong)delay);
 
         w.Begin("trak");
         Mp4Boxes.Tkhd(w, t.Id, (ulong)Math.Max(0, totalMovie), t.Audio, t.Width, t.Height);
         if (manyEdits) Mp4Boxes.Edts(w, t.Edits!, always: true);
-        else Mp4Boxes.Edts(w, delay, mediaMovie, mediaStart, always: explicitEdit);
+        else Mp4Boxes.Edts(w, delay, mediaMovie, mediaStart,
+                           always: t.EditMovie >= 0 || (!t.Audio && index.PresentationEnd != index.MediaDuration));
         w.Begin("mdia");
         Mp4Boxes.Mdhd(w, t.Timescale, (ulong)index.MediaDuration);
         Mp4Boxes.Hdlr(w, t.Audio, t.Name);

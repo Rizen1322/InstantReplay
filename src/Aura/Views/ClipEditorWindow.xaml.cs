@@ -517,8 +517,8 @@ public partial class ClipEditorWindow : Window
             return;
         }
         double position = LogicalSeconds;
-        double cutEnd = _cutHistory.Count > 0 && _keptSegments.Count > 0
-            ? _keptSegments[_keptSegments.Count - 1].End.TotalSeconds
+        double cutEnd = HasCuts
+            ? KeptSegments[^1].End.TotalSeconds
             : PlaybackStopSeconds;
         if (position < _startSeconds || position >= Math.Min(PlaybackStopSeconds, cutEnd) - 0.02) Seek(_startSeconds);
         if (_reopenRestore is { Playing: false } pending)
@@ -962,7 +962,7 @@ public partial class ClipEditorWindow : Window
         _mixTrackSearch.TrySetResult();
     }
 
-    private string DefaultHint() => _externalVideo || _cutHistory.Count > 0
+    private string DefaultHint() => _externalVideo || HasCuts
         ? "Результат — MP4 (H.264 и AAC). Монтаж перекодирует видео; исходник сохраняется."
         : !MixAudio
         ? "Видео и звук копируются кадр в кадр без потери качества, это быстро."
@@ -1110,8 +1110,7 @@ public partial class ClipEditorWindow : Window
 
     private void Reset_Click(object sender, RoutedEventArgs e)
     {
-        _cutHistory.Clear();
-        InitializeCuts();
+        ResetSelectionToSource();
         Seek(_startSeconds);
         UpdateTimelineVisuals();
     }
@@ -1152,7 +1151,7 @@ public partial class ClipEditorWindow : Window
     private void UpdateSizeEstimate()
     {
         if (_fileBytes <= 0 || _durationSeconds <= 0) { SizeEstimateText.Text = ""; return; }
-        if (_externalVideo || _cutHistory.Count > 0) { SizeEstimateText.Text = "Размер зависит от перекодирования."; return; }
+        if (_externalVideo || HasCuts) { SizeEstimateText.Text = "Размер зависит от перекодирования."; return; }
         double share = (_endSeconds - _startSeconds) / _durationSeconds;
         SizeEstimateText.Text = $"≈ {Aura.Core.Storage.ByteSize.Format((long)(_fileBytes * share))}";
     }
@@ -1173,7 +1172,7 @@ public partial class ClipEditorWindow : Window
             Close();
             return;
         }
-        if (_externalVideo || _cutHistory.Count > 0) { await ExportAssemblyAsync(); return; }
+        if (_externalVideo || HasCuts) { await ExportAssemblyAsync(); return; }
         await ExportAsync(SmartExportAsync, fast: false);
     }
 
@@ -1277,7 +1276,7 @@ public partial class ClipEditorWindow : Window
         ExportButton.IsEnabled = !value;
         AudioSegment.IsEnabled = !value;
         RemoveRangeButton.IsEnabled = AssemblyButton.IsEnabled = !value;
-        UndoCutButton.IsEnabled = !value && _cutHistory.Count > 0;
+        UpdateCutButtons();
         CancelExportButton.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
         ExportProgress.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
         ExportProgress.IsIndeterminate = value && fast;

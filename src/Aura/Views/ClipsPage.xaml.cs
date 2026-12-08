@@ -18,6 +18,7 @@ public partial class ClipsPage : PageBase
     private List<ClipItem> _all = [];
     private CancellationTokenSource? _thumbs;
     private bool _loaded;
+    private int _reloadVersion;
 
     // Порядок карточек на экране — по нему считается диапазон для Shift-клика.
     private List<ClipItem> _shown = [];
@@ -161,9 +162,12 @@ public partial class ClipsPage : PageBase
 
     private async Task ReloadAsync()
     {
+        int version = ++_reloadVersion;
         var s = Services.Settings.Current;
         string root = s.SaveRootPath, shots = s.ScreenshotFolder;
-        _all = await Task.Run(() => ClipLibrary.ScanAll(root, shots));
+        var clips = await Task.Run(() => ClipLibrary.ScanAll(root, shots));
+        if (version != _reloadVersion) return;
+        _all = clips;
         _loaded = true;
 
         FillGameFilter();
@@ -187,9 +191,10 @@ public partial class ClipsPage : PageBase
         if (_all.Any(c => string.Equals(c.FullPath, path, StringComparison.OrdinalIgnoreCase))) return;
 
         var s = Services.Settings.Current;
-        string root = path.StartsWith(s.ScreenshotFolder, StringComparison.OrdinalIgnoreCase)
-            ? s.ScreenshotFolder
-            : s.SaveRootPath;
+        string root;
+        if (ClipLibrary.IsInside(path, s.ScreenshotFolder)) root = s.ScreenshotFolder;
+        else if (ClipLibrary.IsInside(path, s.SaveRootPath)) root = s.SaveRootPath;
+        else return;
 
         try
         {

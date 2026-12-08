@@ -1580,6 +1580,7 @@ public sealed partial class ReplayEngine : IDisposable
         if (intent is PipelineStopIntent.UserStop or PipelineStopIntent.CaptureBlocked)
         {
             _continuousRecordingRequested = false;
+            RecordingStartedUtc = null;
             CancelDesktopWaitLocked();
             CancelCaptureRecovery();
             _gameCaptureRecovery.Stop();

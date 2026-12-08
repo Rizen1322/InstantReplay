@@ -23,6 +23,7 @@ public partial class OverviewPage : PageBase
     private readonly DispatcherTimer _tick = new() { Interval = TimeSpan.FromMilliseconds(250) };
     private readonly DispatcherTimer _frameTick = new() { Interval = TimeSpan.FromSeconds(2) };
     private bool _loadedClips;
+    private int _recentLoadVersion;
     private bool _grabbing;
     private double _gameDb = LevelMeter.FloorDb, _micDb = LevelMeter.FloorDb;
     private int _recentColumns = 5;
@@ -292,10 +293,12 @@ public partial class OverviewPage : PageBase
 
     private async Task LoadRecentAsync()
     {
+        int version = ++_recentLoadVersion;
         var s = Services.Settings.Current;
         string root = s.SaveRootPath, shots = s.ScreenshotFolder;
         int take = _recentColumns;
         var all = await Task.Run(() => ClipLibrary.ScanAll(root, shots));
+        if (version != _recentLoadVersion) return;
         var items = all.Take(take).ToList();
 
         _loadedClips = true;

@@ -27,6 +27,7 @@ public sealed class WasapiSource : IDisposable
     private readonly string _name;
     private readonly bool _loopback;
     private volatile bool _running = true;
+    private volatile bool _hasFailed;
 
     // Матрица приведения каналов устройства к каналам шкалы
     private readonly float[] _matrix;   // [выходной канал * входных каналов + входной]
@@ -53,6 +54,8 @@ public sealed class WasapiSource : IDisposable
     public string? DeviceId { get; }
 
     public event Action<Exception>? Failed;
+
+    internal bool HasFailed => _hasFailed;
 
     /// <summary>Устройство воспроизводит звук, но loopback отдаёт тишину.</summary>
     public event Action<float>? SilentLoopbackDetected;
@@ -203,6 +206,7 @@ public sealed class WasapiSource : IDisposable
         catch (Exception ex)
         {
             if (!_running) return;
+            _hasFailed = true;
             Log.Error("Audio", $"Источник {_name} остановился: {ex.Message}");
             Failed?.Invoke(ex);
         }

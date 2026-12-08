@@ -54,6 +54,7 @@ public static class Mp4ProgressiveWriter
         public List<(int First, int Count)> Chunks = [];
         public long[] ChunkOffsets = [];
         public long MediaDuration;
+        public long PresentationEnd;
         public long StartTicks;                    // сдвиг начала от видео, 100 нс
         public Mp4VideoFormat? Video;
         public Mp4AudioFormat? AudioFormat;
@@ -183,6 +184,7 @@ public static class Mp4ProgressiveWriter
             vt.MediaDuration += vt.Durations[i];
             int cts = video.CtsUnits(frames.Pts(i) - frames.Dts(i));
             vt.CtsOffsets[i] = cts;
+            vt.PresentationEnd = Math.Max(vt.PresentationEnd, vt.MediaDuration + cts);
             if (cts != 0) vt.HasCts = true;
             if (frames.IsKeyframe(i)) vt.SyncSamples.Add(i + 1);
         }
@@ -278,11 +280,13 @@ public static class Mp4ProgressiveWriter
         var w = new BoxWriter();
         w.Begin("moov");
 
-        long movieDuration = 0;
+        ulong movieDuration = 0;
         foreach (var t in tracks)
-            movieDuration = Math.Max(movieDuration,
-                (long)Mp4Boxes.ToMovie(t.MediaDuration, t.Timescale) + t.StartTicks / 10_000);
-        Mp4Boxes.Mvhd(w, (ulong)movieDuration, tracks.Count + 1);
+        {
+            var (delay, _, duration) = TrackEdit(t);
+            movieDuration = Math.Max(movieDuration, (ulong)delay + duration);
+        }
+        Mp4Boxes.Mvhd(w, movieDuration, tracks.Count + 1);
 
         for (int i = 0; i < tracks.Count; i++)
             WriteTrak(w, tracks[i], i + 1, co64);
@@ -291,15 +295,9 @@ public static class Mp4ProgressiveWriter
         return w.ToArray();
     }
 
-    private static void WriteTrak(BoxWriter w, Track t, int trackId, bool co64)
+    private static (long Delay, long Start, ulong Duration) TrackEdit(Track t)
     {
-        ulong mediaMovie = Mp4Boxes.ToMovie(t.MediaDuration, t.Timescale);
         long delayMovie = t.StartTicks > 0 ? t.StartTicks / 10_000 : 0;
-
-        w.Begin("trak");
-        Mp4Boxes.Tkhd(w, trackId, mediaMovie + (ulong)delayMovie, t.Audio,
-                      t.Video?.Width ?? 0, t.Video?.Height ?? 0);
-
         // Звук начался позже видео (устройство поднялось с опозданием): пустой
         // отрезок в начале, иначе звук уехал бы вперёд на эту разницу. Видео с
         // B-кадрами: первый кадр показывается на свой сдвиг позже, чем декодируется, —
@@ -307,10 +305,21 @@ public static class Mp4ProgressiveWriter
         // Звук, начавшийся чуть раньше видео (снимок берёт кадр AAC, который
         // начинается до первого кадра меньше чем на половину своей длины), тоже
         // срезаем по началу видео — иначе звук опередил бы картинку на эти миллисекунды.
-        long mediaStart = !t.Audio ? (t.CtsOffsets.Length > 0 ? t.CtsOffsets[0] : 0)
+        long mediaStart = !t.Audio ? t.CtsOffsets[0]
                         : t.StartTicks < 0 ? -t.StartTicks * t.Timescale / 10_000_000 : 0;
-        mediaStart = Math.Clamp(mediaStart, 0, Math.Max(0, t.MediaDuration - 1));
-        Mp4Boxes.Edts(w, delayMovie, Mp4Boxes.ToMovie(t.MediaDuration - mediaStart, t.Timescale), mediaStart);
+        long mediaEnd = t.Audio ? t.MediaDuration : t.PresentationEnd;
+        mediaStart = Math.Clamp(mediaStart, 0, Math.Max(0, mediaEnd - 1));
+        return (delayMovie, mediaStart, Mp4Boxes.ToMovie(mediaEnd - mediaStart, t.Timescale));
+    }
+
+    private static void WriteTrak(BoxWriter w, Track t, int trackId, bool co64)
+    {
+        var (delayMovie, mediaStart, mediaMovie) = TrackEdit(t);
+        w.Begin("trak");
+        Mp4Boxes.Tkhd(w, trackId, mediaMovie + (ulong)delayMovie, t.Audio,
+                      t.Video?.Width ?? 0, t.Video?.Height ?? 0);
+        Mp4Boxes.Edts(w, delayMovie, mediaMovie, mediaStart,
+                      always: !t.Audio && t.PresentationEnd != t.MediaDuration);
 
         w.Begin("mdia");
         Mp4Boxes.Mdhd(w, t.Timescale, (ulong)t.MediaDuration);

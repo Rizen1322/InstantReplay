@@ -80,6 +80,9 @@ public sealed class FragmentedMp4Writer : IDisposable
     /// <summary>Сколько байт уже в файле.</summary>
     public long BytesWritten => _out.Position;
 
+    /// <summary>Хотя бы один видеофрагмент целиком записан и сброшен в поток.</summary>
+    internal bool HasCompleteVideoFragment => _videoIndex.Sizes.Count > 0;
+
     /// <summary>Длительность записанного видео, 100-нс тики.</summary>
     public long DurationTicks => _videoEnd * 10_000_000 / _video.Timescale;
 
@@ -386,19 +389,25 @@ public sealed class FragmentedMp4Writer : IDisposable
     /// Дописать хвост и закрыть файл. <paramref name="lastFrameTicks"/> —
     /// длительность последнего кадра видео.
     /// </summary>
-    public void Finish(long lastFrameTicks)
+    public void Finish(long lastFrameTicks) => Finish(lastFrameTicks, null);
+
+    internal void Finish(long lastFrameTicks, long? audioEndTicks)
     {
         if (_finished) return;
         _finished = true;
         if (!_headerWritten) return;   // ни одного кадра — писать нечего
         if (_broken)
         {
-            // Писать хвост после сбоя нельзя: обрезаем файл по последнему целому
-            // фрагменту, и он остаётся рабочим фрагментированным MP4
-            try { _out.SetLength(_lastGoodEnd); _out.Flush(); } catch { }
+            TruncateBrokenFragment();
             return;
         }
-        Flush(_hasVideo ? _lastVideoUnits + _video.ToUnits(lastFrameTicks) : 0);
+        if (audioEndTicks is long endTicks) TrimPendingAudio(endTicks);
+        try { Flush(_hasVideo ? _lastVideoUnits + _video.ToUnits(lastFrameTicks) : 0); }
+        catch when (_broken)
+        {
+            TruncateBrokenFragment();
+            throw;
+        }
 
         // mfra: таблица быстрого перехода по фрагментам — для перемотки.
         if (_randomAccess.Count > 0)
@@ -437,6 +446,28 @@ public sealed class FragmentedMp4Writer : IDisposable
         // редактор, включая Vegas. Фрагментированным он остаётся только пока
         // идёт запись и если она оборвалась.
         ConvertToProgressive();
+    }
+
+    private void TruncateBrokenFragment()
+    {
+        // Писать хвост после сбоя нельзя: оставляем только целые фрагменты.
+        try { _out.SetLength(_lastGoodEnd); _out.Flush(); } catch { }
+    }
+
+    private void TrimPendingAudio(long endTicks)
+    {
+        for (int i = 0; i < _audioPending.Length; i++)
+        {
+            var pending = _audioPending[i];
+            long limit = endTicks * _audio[i].SampleRate / 10_000_000;
+            int keep = pending.Samples.Count;
+            long bytes = pending.Data.Length;
+            while (keep > 0 && pending.Samples[keep - 1].Dts >= limit)
+                bytes -= pending.Samples[--keep].Size;
+            if (keep == pending.Samples.Count) continue;
+            pending.Samples.RemoveRange(keep, pending.Samples.Count - keep);
+            pending.Data.SetLength(bytes);
+        }
     }
 
     /// <summary>

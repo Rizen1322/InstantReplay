@@ -100,12 +100,15 @@ public sealed partial class ReplayEngine
                 // Desktop Duplication теряет дупликацию несколько раз подряд, и каждый
                 // эпизод давал по два уведомления — отсюда спам.
 
+                long restartGeneration;
                 try
                 {
                     lock (_lifecycle)
                     {
                         if (_stopRequested || observedGeneration != Interlocked.Read(ref _captureGeneration)) return;
+                        if (cancellation.IsCancellationRequested) return;
                         StopLocked(PipelineStopIntent.CaptureRestart);
+                        restartGeneration = Interlocked.Read(ref _captureGeneration);
                         if (_state != EngineState.Recovering)
                             throw new InvalidOperationException("Остановка видеоконвейера не завершилась");
                     }
@@ -117,7 +120,6 @@ public sealed partial class ReplayEngine
                     return;
                 }
 
-                long restartGeneration = Interlocked.Read(ref _captureGeneration);
                 CaptureBackend candidate = next;
                 CaptureRecoveryDecision decision = initialDecision;
                 for (int attempt = 1; ; attempt = attempt == int.MaxValue ? attempt : attempt + 1)
@@ -161,9 +163,32 @@ public sealed partial class ReplayEngine
                             : null;
                         lock (_lifecycle)
                         {
-                            if (_stopRequested ||
+                            if (_stopRequested || cancellation.IsCancellationRequested ||
                                 restartGeneration != Interlocked.Read(ref _captureGeneration)) return;
-                            StartLocked(preserveBuffers: true, candidate, candidateTarget);
+                            try
+                            {
+                                StartLocked(preserveBuffers: true, candidate, candidateTarget);
+                            }
+                            catch (CaptureOutputHeldException held)
+                            {
+                                EnterTerminalCaptureBlockedLocked(cancellation,
+                                    $"выход {held.Output.MonitorDeviceId} удерживает незавершившаяся сессия DDA " +
+                                    $"(генерация {held.Output.Generation})");
+                                return;
+                            }
+                            catch (RemoteCaptureHostUnavailableException)
+                            {
+                                EnterTerminalCaptureBlockedLocked(cancellation,
+                                    "воркер изолированного захвата не поднимается");
+                                return;
+                            }
+                            catch
+                            {
+                                // Откат StartLocked меняет поколение. Запоминаем именно
+                                // его, ещё под замком, а не поколение чужого старта.
+                                restartGeneration = Interlocked.Read(ref _captureGeneration);
+                                throw;
+                            }
                             if (_stopRequested)
                             {
                                 StopLocked(PipelineStopIntent.UserStop);
@@ -189,28 +214,11 @@ public sealed partial class ReplayEngine
                     {
                         return;
                     }
-                    catch (CaptureOutputHeldException held)
-                    {
-                        // Выход удерживает незавершившаяся сессия DDA этого же
-                        // процесса: повторять старт бессмысленно и вредно — в логе
-                        // друга так набралось 131 E_INVALIDARG. Переходим в честное
-                        // терминальное состояние, сохраняя накопленный повтор.
-                        Log.Error("Engine", $"Автовосстановление остановлено: {held.Message}");
-                        EnterTerminalCaptureBlocked(held.Output);
-                        return;
-                    }
-                    catch (RemoteCaptureHostUnavailableException unavailable)
-                    {
-                        // Изолированный воркер не поднимается после серии перезапусков:
-                        // дальше плодить процессы и занимать чужие DDA-сессии нельзя.
-                        Log.Error("Engine", $"Изолированный захват не восстановился: {unavailable.Message}");
-                        EnterTerminalCaptureBlocked("воркер изолированного захвата не поднимается");
-                        return;
-                    }
                     catch (Exception ex)
                     {
                         Log.Warn("Engine", $"Восстановление {candidate}, попытка {attempt}: {ex.Message}");
-                        restartGeneration = Interlocked.Read(ref _captureGeneration);
+                        if (cancellation.IsCancellationRequested || _stopRequested ||
+                            restartGeneration != Interlocked.Read(ref _captureGeneration)) return;
                         RefreshCaptureTarget();
                         if (!_gameCaptureRecovery.TryDecide(
                                 candidate,
@@ -232,25 +240,15 @@ public sealed partial class ReplayEngine
     /// Перевести движок в терминальное состояние: захват в этом процессе не
     /// восстановится, но RAM-повтор цел и доступен для сохранения.
     ///
-    /// Конвейер к этому моменту уже остановлен (StopLocked с CaptureRestart или
-    /// CaptureBlocked), поэтому здесь только состояние и однократное сообщение.
-    /// Самоперезапуск приложения не запускаем: RAM-буфер между процессами не
-    /// переживёт, и человек должен сначала сохранить клип.
+    /// Вызывается под _lifecycle сразу после отката StartLocked. Откат оставил
+    /// звук и файл живыми для следующей попытки; её уже не будет, их надо закрыть.
     /// </summary>
-    private void EnterTerminalCaptureBlocked(in HeldCaptureOutput output) =>
-        EnterTerminalCaptureBlocked($"выход {output.MonitorDeviceId} удерживает незавершившаяся сессия DDA " +
-                                    $"(генерация {output.Generation})");
-
-    /// <summary>
-    /// Терминальное состояние по произвольной причине: изолированный воркер не
-    /// поднимается, нативный вызов завис и т. п. Конвейер к этому моменту уже
-    /// остановлен с сохранением буферов.
-    /// </summary>
-    private void EnterTerminalCaptureBlocked(string reason)
+    private void EnterTerminalCaptureBlockedLocked(CancellationTokenSource cancellation, string reason)
     {
+        if (_stopRequested || cancellation.IsCancellationRequested || _state != EngineState.Recovering) return;
         Interlocked.Exchange(ref _captureBlockRequested, 1);
         _captureBlockedReason = reason;
-        SetState(EngineState.CaptureBlocked);
+        StopLocked(PipelineStopIntent.CaptureBlocked);
         NotifyCaptureBlockedOnce();
     }
 

@@ -6,6 +6,11 @@ using Aura.Core.Engine;
 static void Require(bool ok, string message) { if (!ok) throw new Exception(message); }
 const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
 var engineType = typeof(ReplayEngine);
+if (args.Contains("--nvenc-shutdown"))
+{
+    NvencShutdownCheck.Check();
+    return;
+}
 if (args.Contains("--dda-lifetime"))
 {
     DdaLifetimeCheck.CheckLifetime();
@@ -406,6 +411,8 @@ using (var releaseOldEncoder = new ManualResetEventSlim())
     }
 }
 Console.WriteLine("PASS: real StopLocked detaches a continuing recorder from an abandoned encoder before recovery");
+
+RecordingStopCheck.Check();
 
 var runCommand = typeof(Aura.App).GetMethod("RunEngineCommandAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
 using (var commandEntered = new ManualResetEventSlim())

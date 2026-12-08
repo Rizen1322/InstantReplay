@@ -76,6 +76,7 @@ public sealed class ClipFolderWatcher : IDisposable
                     // меняется от одного лишь просмотра папки и только шумит.
                     NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.Size
                 };
+                watcher.Changed += OnChanged;
                 watcher.Created += OnChanged;
                 watcher.Deleted += OnChanged;
                 watcher.Renamed += OnChanged;
@@ -96,6 +97,10 @@ public sealed class ClipFolderWatcher : IDisposable
 
     private void OnChanged(object sender, FileSystemEventArgs e)
     {
+        // Рост черновиков не меняет статистику. События имён не фильтруем:
+        // переименование или удаление подпапки может затронуть сразу много записей.
+        if (e.ChangeType == WatcherChangeTypes.Changed && !ClipIndex.IsLibraryFile(e.FullPath)) return;
+
         lock (_sync)
         {
             // Полный обход уже заказан: он увидит и этот файл, а копить пути
@@ -177,6 +182,7 @@ public sealed class ClipFolderWatcher : IDisposable
     {
         if (_watcher is not null)
         {
+            _watcher.Changed -= OnChanged;
             _watcher.Created -= OnChanged;
             _watcher.Deleted -= OnChanged;
             _watcher.Renamed -= OnChanged;
