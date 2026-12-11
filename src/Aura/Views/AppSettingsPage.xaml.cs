@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using Aura.Core.Notifications;
 using Aura.Core.Settings;
+using Aura.Core.SystemIntegration;
 
 namespace Aura.Views;
 
@@ -322,10 +323,10 @@ public partial class AppSettingsPage : PageBase
         UpdateStatus.Text = "Проверяю…";
         try
         {
-            var info = await Services.Updates.CheckAsync();
+            var info = await Services.Updates.CheckAsync(manual: true);
             if (info is null)
             {
-                UpdateStatus.Text = "Установлена последняя версия";
+                UpdateStatus.Text = $"Установлена последняя версия {UpdateService.CurrentVersion.ToString(3)} · {DateTime.Now:HH:mm:ss}";
                 InstallButton.Visibility = Visibility.Collapsed;
             }
             else

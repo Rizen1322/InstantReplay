@@ -123,22 +123,28 @@ public sealed class UpdateService
     /// </summary>
     public UpdateInfo? Available { get; private set; }
 
-    public async Task<UpdateInfo?> CheckAsync(string repo = Repo)
+    private readonly object _checkSync = new();
+    private long _checkId;
+    private long _lastCompleted;
+
+    public async Task<UpdateInfo?> CheckAsync(string repo = Repo, bool manual = false)
     {
         if (repo != Repo) throw new ArgumentException("Источник обновлений должен быть официальным репозиторием.", nameof(repo));
         try
         {
-            ResolvedRelease? release = await _resolver.ResolveLatestAsync(repo, CurrentVersion).ConfigureAwait(false);
-            if (release is null) { Available = null; return null; }
-
-            Available = new UpdateInfo(
-                release.Version.ToString(),
-                release.DownloadUrl,
-                release.ReleaseUrl,
-                release.DigestUrl,
-                release.SignatureUrl,
-                release.VersionSignatureUrl);
-            return Available;
+            long id = Interlocked.Increment(ref _checkId);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            var release = await _resolver.ResolveLatestAsync(repo, CurrentVersion, timeout.Token, manual).ConfigureAwait(false);
+            var found = release == null ? null : new UpdateInfo(release.Version.ToString(), release.DownloadUrl,
+                release.ReleaseUrl, release.DigestUrl, release.SignatureUrl, release.VersionSignatureUrl);
+            lock (_checkSync)
+            {
+                // Запоздалый ответ при старте не должен скрыть результат нажатия.
+                if (id < _lastCompleted) return Available;
+                _lastCompleted = id;
+                Available = found;
+                return found;
+            }
         }
         catch (Exception ex)
         {

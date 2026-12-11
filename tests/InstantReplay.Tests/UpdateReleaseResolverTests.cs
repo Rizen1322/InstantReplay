@@ -58,6 +58,41 @@ public class UpdateReleaseResolverTests
     }
 
     [Theory]
+    [InlineData("v2.0.100", "v3.0.0")]
+    [InlineData("v2.0.99", "v3.0.0")]
+    [InlineData("v3.0.0", "v2.0.100")]
+    [InlineData("v2.0.101", "v3.0.0")]
+    public async Task Manual_check_selects_newest_release_even_if_one_endpoint_lags(string web, string api)
+    {
+        using var redirect = new StubHttpHandler(r => r.RequestUri!.AbsolutePath.EndsWith("/latest")
+            ? RedirectResponse(new Uri($"https://github.com/{Repo}/releases/tag/{web}"))
+            : new HttpResponseMessage(HttpStatusCode.OK));
+        using var github = new StubHttpHandler(_ => JsonRelease(api));
+        using var webClient = new HttpClient(redirect);
+        using var apiClient = new HttpClient(github);
+        var resolver = new UpdateReleaseResolver(webClient, apiClient);
+        for (int i = 0; i < 2; i++)
+        {
+            var found = await resolver.ResolveLatestAsync(Repo, new Version(2, 0, 100, 0), manual: true);
+            Assert.Equal("v3.0.0", found?.TagName);
+            Assert.EndsWith(".sig2", found!.VersionSignatureUrl);
+        }
+        Assert.NotEqual(github.Calls[0].Uri, github.Calls[1].Uri);
+        Assert.All(github.Calls, c => Assert.Null(c.IfNoneMatch));
+        Assert.Equal(2, redirect.Calls.Where(c => c.Uri.AbsolutePath.EndsWith("/latest")).Select(c => c.Uri).Distinct().Count());
+    }
+
+    [Fact]
+    public async Task Manual_check_does_not_report_up_to_date_when_API_rate_limited()
+    {
+        using var web = new HttpClient(new StubHttpHandler(_ => RedirectResponse(new Uri($"https://github.com/{Repo}/releases/tag/v2.0.100"))));
+        using var api = new HttpClient(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.TooManyRequests)));
+        var resolver = new UpdateReleaseResolver(web, api);
+        await Assert.ThrowsAsync<HttpRequestException>(() => resolver.ResolveLatestAsync(Repo, new Version(2,0,100,0), manual:true));
+        Assert.NotNull(await resolver.ResolveLatestAsync(Repo, new Version(2,0,99,0), manual:true));
+    }
+
+    [Theory]
     [InlineData($"https://github.com/{Repo}/releases/tag/v2.0.89", true, "v2.0.89")]
     [InlineData($"https://github.com/{Repo}/releases/tag/v2.0.89/", true, "v2.0.89")]
     [InlineData($"https://github.com/{Repo}/releases/tag/v2.0.89%2Bfix", true, "v2.0.89+fix")]

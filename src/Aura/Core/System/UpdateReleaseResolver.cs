@@ -24,7 +24,8 @@ internal sealed record ResolvedRelease(
 /// (<c>HEAD</c>, без JSON API): на него не действует лимит 60 неавторизованных запросов
 /// в час с одного IP, который часто выбивает <c>403 (rate limit exceeded)</c> на
 /// общем или домашнем NAT. Резервный путь <c>api.github.com</c> с <c>ETag</c>
-/// (<c>If-None-Match</c>) вызывается только если веб-редирект недоступен.
+/// (<c>If-None-Match</c>) используется при сбое редиректа. Ручная проверка
+/// дополнительно сверяет результат с актуальным ответом API.
 /// </summary>
 internal sealed class UpdateReleaseResolver(HttpClient noRedirectHttp, HttpClient apiHttp)
 {
@@ -66,19 +67,35 @@ internal sealed class UpdateReleaseResolver(HttpClient noRedirectHttp, HttpClien
         return true;
     }
 
-    internal async Task<ResolvedRelease?> ResolveLatestAsync(string repo, Version currentVersion, CancellationToken ct = default)
+    internal async Task<ResolvedRelease?> ResolveLatestAsync(string repo, Version currentVersion, CancellationToken ct = default, bool manual = false)
     {
-        RedirectProbe probe = await TryResolveViaRedirectAsync(repo, currentVersion, ct).ConfigureAwait(false);
+        RedirectProbe probe = await TryResolveViaRedirectAsync(repo, currentVersion, ct, manual).ConfigureAwait(false);
+        if (manual)
+        {
+            // Сразу после публикации разные узлы GitHub могут видеть разные теги.
+            // Не подменяем ошибку второй проверки сообщением «последняя версия».
+            try
+            {
+                var api = await ResolveViaApiAsync(repo, currentVersion, ct, fresh: true).ConfigureAwait(false);
+                return probe.Release is { } web && (api == null || web.Version > api.Version) ? web : api;
+            }
+            catch (Exception ex) when (probe.Release != null && !ct.IsCancellationRequested &&
+                ex is HttpRequestException or OperationCanceledException or InvalidDataException or System.Text.Json.JsonException)
+            {
+                Log.Warn("Update", $"API недоступен, релиз найден через веб: {ex.Message}");
+                return probe.Release;
+            }
+        }
         if (probe.Succeeded) return probe.Release;
 
         return await ResolveViaApiAsync(repo, currentVersion, ct).ConfigureAwait(false);
     }
 
-    private async Task<RedirectProbe> TryResolveViaRedirectAsync(string repo, Version currentVersion, CancellationToken ct)
+    private async Task<RedirectProbe> TryResolveViaRedirectAsync(string repo, Version currentVersion, CancellationToken ct, bool manual)
     {
         try
         {
-            Uri latestUri = new($"https://github.com/{repo}/releases/latest");
+            Uri latestUri = new($"https://github.com/{repo}/releases/latest?check={Guid.NewGuid():N}");
             using HttpResponseMessage response = await SendHeadOrGetAsync(latestUri, rangeOnGetFallback: false, ct)
                 .ConfigureAwait(false);
 
@@ -101,6 +118,7 @@ internal sealed class UpdateReleaseResolver(HttpClient noRedirectHttp, HttpClien
                 return RedirectProbe.Fallback;
             }
 
+            Log.Info("Update", $"Веб: {tag}, установлена {currentVersion}, ручная проверка: {manual}");
             if (remote <= currentVersion)
                 return RedirectProbe.UpToDate;
 
@@ -154,7 +172,7 @@ internal sealed class UpdateReleaseResolver(HttpClient noRedirectHttp, HttpClien
         {
             throw;
         }
-        catch (InvalidDataException)
+        catch (InvalidDataException) when (!manual)
         {
             throw;
         }
@@ -165,7 +183,7 @@ internal sealed class UpdateReleaseResolver(HttpClient noRedirectHttp, HttpClien
         }
     }
 
-    private async Task<ResolvedRelease?> ResolveViaApiAsync(string repo, Version currentVersion, CancellationToken ct)
+    private async Task<ResolvedRelease?> ResolveViaApiAsync(string repo, Version currentVersion, CancellationToken ct, bool fresh = false)
     {
         CachedApiEntry? cached;
         lock (_cacheSync)
@@ -175,9 +193,11 @@ internal sealed class UpdateReleaseResolver(HttpClient noRedirectHttp, HttpClien
                 : null;
         }
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.github.com/repos/{repo}/releases/latest");
+        string suffix = fresh ? $"?check={Guid.NewGuid():N}" : "";
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.github.com/repos/{repo}/releases/latest{suffix}");
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
         request.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json");
-        if (cached is { ETag.Length: > 0 })
+        if (!fresh && cached is { ETag.Length: > 0 })
             request.Headers.TryAddWithoutValidation("If-None-Match", cached.ETag);
 
         using HttpResponseMessage response = await apiHttp
@@ -185,7 +205,7 @@ internal sealed class UpdateReleaseResolver(HttpClient noRedirectHttp, HttpClien
             .ConfigureAwait(false);
 
         GithubRelease? release;
-        if (response.StatusCode == HttpStatusCode.NotModified && cached is not null)
+        if (!fresh && response.StatusCode == HttpStatusCode.NotModified && cached is not null)
         {
             release = cached.Release;
         }
@@ -202,7 +222,7 @@ internal sealed class UpdateReleaseResolver(HttpClient noRedirectHttp, HttpClien
             response.EnsureSuccessStatusCode();
             release = await response.Content.ReadFromJsonAsync<GithubRelease>(ct).ConfigureAwait(false);
 
-            if (release is not null && response.Headers.ETag?.Tag is { Length: > 0 } etag)
+            if (!fresh && release is not null && response.Headers.ETag?.Tag is { Length: > 0 } etag)
             {
                 lock (_cacheSync)
                     _cachedApiRelease = new CachedApiEntry(repo, etag, release);
@@ -214,6 +234,7 @@ internal sealed class UpdateReleaseResolver(HttpClient noRedirectHttp, HttpClien
 
         Version remote = ParseVersion(release.TagName)
             ?? throw new InvalidDataException("Не удалось разобрать версию релиза.");
+        Log.Info("Update", $"API: {release.TagName}, установлена {currentVersion}");
         if (remote <= currentVersion) return null;
 
         string? asset = AssetUrl(release, n => n.Equals(InstallerName, StringComparison.OrdinalIgnoreCase))
@@ -235,6 +256,7 @@ internal sealed class UpdateReleaseResolver(HttpClient noRedirectHttp, HttpClien
     private async Task<HttpResponseMessage> SendHeadOrGetAsync(Uri uri, bool rangeOnGetFallback, CancellationToken ct)
     {
         using var headRequest = new HttpRequestMessage(HttpMethod.Head, uri);
+        headRequest.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
         HttpResponseMessage headResponse = await noRedirectHttp
             .SendAsync(headRequest, HttpCompletionOption.ResponseHeadersRead, ct)
             .ConfigureAwait(false);
@@ -243,6 +265,7 @@ internal sealed class UpdateReleaseResolver(HttpClient noRedirectHttp, HttpClien
 
         headResponse.Dispose();
         using var getRequest = new HttpRequestMessage(HttpMethod.Get, uri);
+        getRequest.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
         if (rangeOnGetFallback)
             getRequest.Headers.Range = new RangeHeaderValue(0, 0);
         return await noRedirectHttp
