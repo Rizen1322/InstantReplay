@@ -127,7 +127,9 @@ public sealed partial class ReplayEngine : IDisposable
 
     /// <summary>Идущее сохранение — Stop() обязан его дождаться, а не сносить буферы под ним.</summary>
     private Task? _saveTask;
-    private int? _saveTaskId;
+    // После await у Task.CurrentId может не быть значения. Не ждём сами
+    // себя, если обработчик публикации синхронно инициирует остановку.
+    [ThreadStatic] private static ReplayEngine? _saveWorker;
     private readonly object _writerTasksSync = new();
     private readonly HashSet<Task> _writerTasks = [];
     private readonly object _pathSync = new();
@@ -1128,7 +1130,6 @@ public sealed partial class ReplayEngine : IDisposable
                 (_recorder is not null || _continuousRecordingRequested))
             {
                 _recordingOnly = true;
-                Interlocked.Exchange(ref _pendingSave, 0);
                 // Запись без повтора держит буфер на диске, а не в памяти
                 try { ApplyBufferSize(PipelineConfig.From(_settings.Current)); }
                 catch (Exception ex) { Log.Warn("Engine", $"Буфер не перенесён на диск: {ex.Message}"); }
@@ -1143,7 +1144,6 @@ public sealed partial class ReplayEngine : IDisposable
     public void Stop()
     {
         _stopRequested = true;
-        Interlocked.Exchange(ref _pendingSave, 0);
         CancelCaptureRecovery();
         lock (_lifecycle)
         {
@@ -1874,7 +1874,7 @@ public sealed partial class ReplayEngine : IDisposable
     {
         var pending = new List<Task>();
         if (_saveTask is { IsCompleted: false } replay &&
-            !(Task.CurrentId is int current && current == _saveTaskId))
+            !ReferenceEquals(_saveWorker, this))
             pending.Add(replay);
         lock (_writerTasksSync)
             pending.AddRange(_writerTasks.Where(t => !t.IsCompleted && t.Id != Task.CurrentId));
@@ -1931,7 +1931,7 @@ public sealed partial class ReplayEngine : IDisposable
         EngineState next;
         lock (_stateSync)
         {
-            if (_state != EngineState.Saving) return;
+            if (_state != EngineState.Saving || Volatile.Read(ref _saveCount) != 0) return;
             next = _pipelineOpen ? EngineState.Running : EngineState.Stopped;
             _state = next;
         }

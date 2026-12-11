@@ -77,6 +77,8 @@ public sealed class StorageManager : IDisposable
         _watcher.Watch(Root);
     }
 
+    internal ClipFile[] LibrarySnapshot(string root) => _index.SnapshotFor(root);
+
     private string Root => _settings.Current.SaveRootPath;
 
     /// <summary>

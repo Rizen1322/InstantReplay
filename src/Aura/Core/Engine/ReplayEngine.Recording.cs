@@ -390,11 +390,12 @@ public sealed partial class ReplayEngine
                 if (result.Ok)
                 {
                     foreach (var file in result.Files) _storage.RegisterSaved(file);
+                    VerifyPublished(result.Files[0], result.Seconds, null);
                     if (part) RecordingPartSaved?.Invoke(result.Files[0]);
                     else RecordingSaved?.Invoke(result.Files[0], Math.Max(result.Seconds, 1));
                     // Записанное целое, но запись оборвалась раньше (кончилось место) —
                     // человек должен узнать, почему файл короче.
-                    if (result.Error is { } error) Warning?.Invoke($"Запись остановилась раньше: {error}");
+                    if (result.Error is { } error) Warning?.Invoke(error);
                 }
                 else SaveFailed?.Invoke(result.Error ?? "запись не закрылась");
             }

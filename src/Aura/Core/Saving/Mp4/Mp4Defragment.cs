@@ -487,31 +487,53 @@ public static class Mp4Defragment
     public static string? RecoverPart(string partPath)
     {
         if (!partPath.EndsWith(".part", StringComparison.OrdinalIgnoreCase)) return null;
-        if (IsFragmented(partPath))
-        {
-            using (var file = new FileStream(partPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-            {
-                var (end, fragments) = CompletePrefix(file);
-                if (fragments == 0) return null;
-                if (end < file.Length) file.SetLength(end);
-                file.Flush(flushToDisk: true);
-            }
-            // Как у закрытой записи: гибридный файл становится обычным MP4. Не вышло —
-            // остаётся фрагментированным, он тоже играется.
-            try { ConvertFile(partPath); }
-            catch (Exception ex) { Aura.Core.Logging.Log.Warn("Recorder", $"Восстановленная запись осталась фрагментированной: {ex.Message}"); }
-        }
-        else if (!IsCompleteProgressive(partPath))
-        {
-            return null;
-        }
-
         string final = partPath[..^".part".Length];
         string stem = Path.Combine(Path.GetDirectoryName(final)!, Path.GetFileNameWithoutExtension(final) + " (восстановлено)");
         string target = stem + ".mp4";
         for (int n = 2; File.Exists(target); n++) target = $"{stem} {n}.mp4";
-        File.Move(partPath, target);
-        return target;
+        if (!IsFragmented(partPath))
+        {
+            if (!IsCompleteProgressive(partPath)) return null;
+            Mp4Trim.Verify(partPath);
+            File.Move(partPath, target);
+            return target;
+        }
+
+        // Ремонт не должен изменять единственную уцелевшую копию. Держим
+        // исходник недоступным для записи до проверки и публикации результата.
+        string work = target + "." + Guid.NewGuid().ToString("N") + ".recovering";
+        bool created = false;
+        try
+        {
+            using (var original = File.Open(partPath, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                var (end, fragments) = CompletePrefix(original);
+                if (fragments == 0) return null;
+                original.Position = 0;
+                using (var copy = new FileStream(work, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    created = true;
+                    byte[] buffer = new byte[128 * 1024];
+                    for (long left = end; left > 0;)
+                    {
+                        int n = (int)Math.Min(left, buffer.Length);
+                        original.ReadExactly(buffer, 0, n);
+                        copy.Write(buffer, 0, n);
+                        left -= n;
+                    }
+                    copy.Flush(flushToDisk: true);
+                }
+                try { ConvertFile(work); }
+                catch (Exception ex) { Aura.Core.Logging.Log.Warn("Recorder", $"Оставлены фрагменты: {ex.Message}"); }
+                Mp4Trim.Verify(work);
+                File.Move(work, target);
+                created = false;
+            }
+            try { File.Delete(partPath); }
+            catch (Exception ex) { Aura.Core.Logging.Log.Warn("Recorder", $"Оригинал сохранён: {ex.Message}"); }
+            return target;
+        }
+        finally { if (created) try { File.Delete(work); } catch (IOException) { } }
     }
 
     /// <summary>

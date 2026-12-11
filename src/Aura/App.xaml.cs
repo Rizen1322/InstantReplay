@@ -512,82 +512,25 @@ public partial class App : Application
     {
         try
         {
-            Thread.CurrentThread.Priority = ThreadPriority.Lowest;
             var s = Services.Settings.Current;
-            Core.Library.ClipThumbnails.PruneOrphans(
-                Core.Library.ClipLibrary.ScanAll(s.SaveRootPath, s.ScreenshotFolder));
+            var library = Core.Library.ClipLibrary.ScanAll(s.SaveRootPath, s.ScreenshotFolder, out bool complete);
+            if (complete) Core.Library.ClipThumbnails.PruneOrphans(library);
             Core.Storage.UserFileAccess.Run(() => PruneUnfinishedFiles(s.SaveRootPath));
         }
         catch (Exception ex) { Log.Warn("App", $"Уборка кэша: {ex.Message}"); }
     });
 
-    /// <summary>
-    /// Разобрать недописанные файлы, оставшиеся от прерванных сохранений.
-    ///
-    /// Клип и части обычной записи пишутся как «.mp4.part» и переименовываются
-    /// только после успешной финализации. Недописанный клип повтора без оглавления
-    /// не открывается ничем, его удаляем. А запись в файл идёт фрагментами и после
-    /// падения или отключения питания играется до последнего целого фрагмента:
-    /// раньше её тоже удаляли, и терялось ровно то, ради чего фрагменты и нужны.
-    /// Теперь такая запись восстанавливается как «… (восстановлено).mp4».
-    /// </summary>
+    // После сбоя у пользователя остаётся выбор: восстановить сейчас или
+    // вернуться в библиотеку позже. Не удаляем чужие/нечитаемые .part.
     private static void PruneUnfinishedFiles(string root)
     {
         if (!Directory.Exists(root)) return;
 
-        int removed = 0;
-        long freed = 0;
-        var recovered = new List<string>();
-        // Папку выбирает человек, и в ней могут лежать чужие «.mp4.part» (недокачанный
-        // файл браузера). Всё подряд разбираем только в своей папке «Aura»; в любой
-        // другой трогаем лишь файлы с меткой записи Aura, остальные не наши.
-        bool ownFolder = Path.GetFileName(Path.TrimEndingDirectorySeparator(root))
-            .Equals("Aura", StringComparison.OrdinalIgnoreCase);
-        foreach (string file in Directory.EnumerateFiles(root, "*.mp4.part", SearchOption.AllDirectories))
-            try
-            {
-                if (!ownFolder && !Core.Saving.Mp4.Mp4Defragment.HasRecordingStub(file)) continue;
-                // Свежий .part может принадлежать идущему прямо сейчас сохранению
-                var info = new FileInfo(file);
-                if (DateTime.UtcNow - info.LastWriteTimeUtc < TimeSpan.FromMinutes(10)) continue;
-
-                string? saved = null;
-                try { saved = Core.Saving.Mp4.Mp4Defragment.RecoverPart(file); }
-                catch (Exception ex)
-                {
-                    // Ошибка чтения не доказывает, что файл бесполезен: не удаляем,
-                    // попробуем при следующем запуске
-                    Log.Warn("App", $"Запись «{info.Name}» не восстановлена, файл оставлен: {ex.Message}");
-                    continue;
-                }
-                if (saved is not null)
-                {
-                    Services.Storage.RegisterSaved(saved);
-                    recovered.Add(saved);
-                    Log.Info("App", $"Восстановлена запись после сбоя: {saved}");
-                    continue;
-                }
-                if (!File.Exists(file)) continue;
-                if (!Core.Saving.Mp4.Mp4Defragment.IsUnrecoverablePart(file))
-                {
-                    Log.Warn("App", $"Незавершённый файл «{info.Name}» не опознан, оставлен как есть");
-                    continue;
-                }
-                freed += info.Length;
-                File.Delete(file);
-                removed++;
-            }
-            catch { /* занят или недоступен — попробуем в следующий раз */ }
-
-        if (removed > 0)
-            Log.Info("App", $"Убрано незавершённых файлов: {removed} ({freed / (1024 * 1024)} МБ)");
-        if (recovered.Count > 0)
-        {
-            Services.Notifications.Show(NotificationKind.Info,
-                recovered.Count == 1 ? "Восстановлена запись после сбоя" : $"Восстановлено записей после сбоя: {recovered.Count}",
-                Path.GetFileName(recovered[0]));
-            Views.ClipCommands.NotifyLibraryChanged();
-        }
+        var pending = Core.Library.ClipRecovery.Find(root);
+        if (pending.Count > 0)
+            Current.Dispatcher.BeginInvoke(() => Services.Notifications.Show(
+                Core.Notifications.NotificationKind.Warning, "Незавершённые записи: " + pending.Count,
+                "Откройте «Клипы» → «Восстановить», чтобы проверить файлы."));
     }
 
     /// <summary>
@@ -813,7 +756,7 @@ public partial class App : Application
 
         // Сохранение показывается в два этапа: снимок буфера — уже гарантия клипа,
         // диск догоняет в фоне, и карточка дорисовывается по факту записи файла.
-        engine.ReplayCaptured += _ => n.ShowSaving("Сохраняю повтор…");
+        engine.ReplayCaptured += _ => n.ShowSaving("Момент зафиксирован · сохраняю…");
         engine.ReplaySaved += (file, seconds) =>
         {
             n.CompleteSaving("Повтор сохранён", $"{Loc.Duration(seconds)} · {Describe(file)}");

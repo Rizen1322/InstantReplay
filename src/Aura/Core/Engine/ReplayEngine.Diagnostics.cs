@@ -324,10 +324,13 @@ public sealed partial class ReplayEngine
                 $"запас сверх длины {Mb(v.PayloadBytes - v.NeededBytes)}), с довесками кольца {Mb(v.UsedBytes)}, " +
                 $"у сохраняемого снимка {Mb(v.SnapshotBytes)}; " +
                 $"{(v.OnDisk ? "на диске" : "в RAM")} выдано {Mb(v.ResidentBytes)} ({v.ResidentChunks} блоков по 16 МБ), " +
-                $"накладные {Mb(v.ResidentBytes - v.PayloadBytes - v.SnapshotBytes)}, резерв адресов {Mb(v.ReservedAddressBytes)}; " +
+                $"накладные {Mb(Math.Max(0, v.ResidentBytes - v.UsedBytes))}, резерв адресов {Mb(v.ReservedAddressBytes)}; " +
                 $"пакетов {v.Packets}, ключевых {v.Keyframes}, мест в кольце записей {v.RingSlots}. " +
                 $"Звук: занято {Mb(_audioBuffer.TotalBytes)} из выделенных {Mb(_audioBuffer.CapacityBytes)}");
 
+            Log.Info("Memory", $"Медиаданные: все RAM-арены {Mb(NativeArenaStorage.AllBytes)}, " +
+                $"очередь записи {Mb(_recorder?.QueuedBytes ?? 0)}, снимки AAC {Mb(Interlocked.Read(ref _queuedAudioBytes))}, " +
+                $"клипов в работе {Volatile.Read(ref _saveCount)}");
             var gc = GC.GetGCMemoryInfo();
             var gens = gc.GenerationInfo;
             long loh = gens.Length > 3 ? gens[3].SizeAfterBytes : 0;

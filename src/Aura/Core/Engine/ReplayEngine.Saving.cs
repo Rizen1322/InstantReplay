@@ -12,15 +12,14 @@ namespace Aura.Core.Engine;
 /// </summary>
 public sealed partial class ReplayEngine
 {
-    /// <summary>
-    /// Нажатие сохранения, пришедшее во время записи прошлого клипа. Без замка
-    /// жизненного цикла: его читает продолжение задачи сохранения, а Stop() держит
-    /// этот замок, дожидаясь той же задачи.
-    /// </summary>
-    private readonly object _saveQueueSync = new();
-    private bool _savingActive;
-    private int _pendingSave;
-    private volatile int _pendingSaveSeconds; // 0 — длина из настроек
+    // Видеоданные общие; лимит ограничивает массивы метаданных и снимки AAC.
+    private const int MaxPendingSaves = 4;
+    private int _saveCount;
+    private long _queuedAudioBytes;
+
+    private bool UnderMediaPressure() =>
+        NativeArenaStorage.AllBytes + _audioBuffer.CapacityBytes + (_recorder?.QueuedBytes ?? 0) +
+        Interlocked.Read(ref _queuedAudioBytes) > ReplayVideoBuffer.MaximumCapacityBytes;
 
     /// <summary>
     /// Описание звуковых дорожек, снятое ДО остановки микшера. В терминальной
@@ -59,9 +58,11 @@ public sealed partial class ReplayEngine
         // Зовётся с потока интерфейса (хоткей, трей). Пока конвейер пересобирается,
         // замок жизненного цикла может быть занят надолго, и ждать его здесь значило
         // бы заморозить всё приложение. Тогда сохранение уходит в фон и ждёт там.
-        if (Monitor.TryEnter(_lifecycle, 200))
+        DateTime capturedAt = DateTime.Now;
+        long throughDts = _videoBuffer.LatestDts ?? long.MinValue;
+        if (Monitor.TryEnter(_lifecycle))
         {
-            try { SaveReplayLocked(secondsOverride); }
+            try { SaveReplayLocked(secondsOverride, capturedAt, throughDts); }
             finally { Monitor.Exit(_lifecycle); }
             return;
         }
@@ -75,7 +76,7 @@ public sealed partial class ReplayEngine
                 SaveFailed?.Invoke("Захват перезапускается и не отвечает — клип не сохранён. Попробуйте ещё раз.");
                 return;
             }
-            try { SaveReplayLocked(secondsOverride); }
+            try { SaveReplayLocked(secondsOverride, capturedAt, throughDts); }
             catch (Exception ex)
             {
                 Log.Error("Engine", ex);
@@ -85,7 +86,7 @@ public sealed partial class ReplayEngine
         });
     }
 
-    private void SaveReplayLocked(int? secondsOverride)
+    private void SaveReplayLocked(int? secondsOverride, DateTime capturedAt, long throughDts)
     {
         var saveClock = System.Diagnostics.Stopwatch.StartNew();
         if (_state == EngineState.Stopped)
@@ -103,19 +104,11 @@ public sealed partial class ReplayEngine
             return;
         }
 
-        // Прошлый клип ещё пишется. Раньше нажатие здесь молча терялось, и человек
-        // думал, что хоткей не сработал. Теперь оно ставится в очередь и выполнится
-        // сразу после текущей записи.
-        lock (_saveQueueSync)
+        int pending = Volatile.Read(ref _saveCount);
+        if (pending >= MaxPendingSaves || pending > 0 && UnderMediaPressure())
         {
-            if (_savingActive || _state == EngineState.Saving || _saveTask is { IsCompleted: false })
-            {
-                _pendingSaveSeconds = secondsOverride ?? 0;
-                bool firstQueued = Interlocked.Exchange(ref _pendingSave, 1) == 0;
-                if (firstQueued)
-                    Warning?.Invoke("Предыдущий клип ещё сохраняется — этот сохранится сразу после него");
-                return;
-            }
+            SaveFailed?.Invoke("Очередь сохранения или лимит памяти исчерпаны. Новый момент не принят.");
+            return;
         }
 
         // Состояние Recovering сохранению не мешает: захват пересобирается, но буфер
@@ -132,35 +125,7 @@ public sealed partial class ReplayEngine
         {
             // Новый энкодер ещё ничего не накопил, но часть до сбоя лежит в памяти.
             // Запись файла в фоне: здесь держится замок жизненного цикла.
-            long rescueWindow = TimeSpan.FromSeconds(secondsOverride ?? _settings.Current.ReplayLengthSeconds).Ticks;
-            if (HasRescued(rescueWindow))
-            {
-                lock (_saveQueueSync) _savingActive = true;
-                if (_state == EngineState.Running) SetState(EngineState.Saving);
-                var rescueTask = Task.Run(() =>
-                {
-                    _saveTaskId = Task.CurrentId;
-                    try
-                    {
-                        if (PublishRescued(rescueWindow) is { } rescuedOnly)
-                            ReplaySaved?.Invoke(rescuedOnly.Path, rescuedOnly.Seconds);
-                        else
-                            SaveFailed?.Invoke("Буфер ещё пуст");
-                    }
-                    finally
-                    {
-                        CompleteSavingState();
-                    }
-                });
-                _saveTask = rescueTask;
-                lock (_writerTasksSync) _writerTasks.Add(rescueTask);
-                _ = rescueTask.ContinueWith(completed =>
-                {
-                    lock (_writerTasksSync) _writerTasks.Remove(completed);
-                    RunPendingSave();
-                }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
-                return;
-            }
+            if (TryQueueRescued(secondsOverride)) return;
             SaveFailed?.Invoke(_state switch
             {
                 EngineState.Recovering => "Запись восстанавливается — в буфере пока нет кадров",
@@ -170,25 +135,7 @@ public sealed partial class ReplayEngine
             return;
         }
 
-        DumpStats("к моменту сохранения"); // короткий сеанс тоже должен оставить следы в логе
-
         var s = _settings.Current;
-
-        // Место проверяем ДО снимка: снимок очищает буфер, и если файл потом не
-        // поместится, клип пропадёт. При нехватке буфер остаётся нетронутым.
-        // По длине, которую сохраняем: «последние 30 секунд» из пятиминутного
-        // буфера раньше требовали места под все пять минут и отказывали зря.
-        int clipSeconds = secondsOverride ?? s.ReplayLengthSeconds;
-        long estimate = Math.Min(_videoBuffer.TotalBytes + _audioBuffer.TotalBytes,
-                                 (long)(DiskSpace.ReplayClipBytes(s.BitrateBps, clipSeconds) * ReplayVideoBuffer.PeakFactor));
-        try { DiskSpace.Require(s.SaveRootPath, estimate, "клипа"); }
-        catch (InsufficientDiskSpaceException ex)
-        {
-            Log.Warn("Engine", ex.Message);
-            SaveFailed?.Invoke(ex.Message);
-            return;
-        }
-
         long wanted = TimeSpan.FromSeconds(secondsOverride ?? s.ReplayLengthSeconds).Ticks;
         long snapshotStart = saveClock.ElapsedMilliseconds;
         VideoSnapshot video;
@@ -197,7 +144,7 @@ public sealed partial class ReplayEngine
         int bufferWidth, bufferHeight, bufferFps;
         lock (_rescueSync)
         {
-            video = _videoBuffer.TakeSnapshot(wanted, out snapshotToken);
+            video = _videoBuffer.PinReplay(wanted, throughDts, out snapshotToken);
             sequenceHeaderSnapshot = _bufferSequenceHeader;
             bufferCodec = _bufferCodec;
             bufferWidth = _bufferWidth;
@@ -209,6 +156,9 @@ public sealed partial class ReplayEngine
         if (video.Count == 0)
         {
             lease.Dispose();
+            // Пока хоткей ждал _lifecycle, в новой арене уже могли появиться
+            // кадры, но все они ПОСЛЕ нажатия. Ищем старый снимок.
+            if (TryQueueRescued(secondsOverride)) return;
             SaveFailed?.Invoke("Буфер ещё пуст");
             return;
         }
@@ -235,8 +185,9 @@ public sealed partial class ReplayEngine
         // Игра — по тому, что было на экране, пока копился буфер (см. GameForClip).
         // Имя файла подбирает уже фоновая задача: подбор упирается в диск, а этот
         // метод держит замок всего жизненного цикла конвейера.
-        string game = GameForClip();
-        DateTime capturedAt = DateTime.Now;
+        string game;
+        try { game = GameForClip(); }
+        catch (Exception ex) { Log.Warn("Saver", ex.Message); game = "Desktop"; }
         // Конец клипа — самое позднее время ПОКАЗА. С B-кадрами последний кадр в
         // порядке декодирования показывается раньше предыдущих, и по нему звук
         // обрезался бы на пару кадров раньше картинки.
@@ -247,37 +198,103 @@ public sealed partial class ReplayEngine
         long clipStart = video[0].PtsTicks;
         long clipEnd = lastPts + Math.Max(0, video[video.Count - 1].DurationTicks);
 
-        // Данные уже вырезаны из кольцевого буфера и никуда не денутся — говорим об
-        // этом сразу, не дожидаясь диска.
-        SaveProgress = 0;
-        ReplayCaptured?.Invoke(Math.Max(seconds, 1));
-
-        // Терминальную блокировку сохранение не переводит в Saving: CompleteSavingState
-        // тогда мог бы вернуть Running/Stopped и сбить честный статус блокировки.
-        // В Recovering состояние и так ведёт восстановление.
-        if (_state == EngineState.Running) SetState(EngineState.Saving);
-        lock (_saveQueueSync) _savingActive = true;
-        _saveTask = Task.Run(() =>
+        var partBeforeGap = ClaimRescued(wanted);
+        QueueSave(Math.Max(seconds, 1), account =>
         {
-            _saveTaskId = Task.CurrentId;
-            string? file = null;
+            long audioStart = saveClock.ElapsedMilliseconds;
+            var audio = WaitAndSnapshotAudio(clipStart, clipEnd);
+            account(audio.PayloadBytes);
+            long audioMs = saveClock.ElapsedMilliseconds - audioStart;
+            return () =>
+            {
+                string? file = null;
+                try
+                {
+                    file = ReserveFilePath(game, "replay", capturedAt);
+                    Log.Info("Saver", $"До записи: {saveClock.ElapsedMilliseconds} мс с начала обработки сохранения, " +
+                                      $"снимок видео {snapshotMs} мс, ожидание/снимок AAC {audioMs} мс; файл {file}");
+                    string published = SaveWithRescue(file, video, videoFormat, audio, audioTracks);
+                    _storage.RegisterSaved(published);
+                    VerifyPublished(published, (clipEnd - clipStart) / (double)TimeSpan.TicksPerSecond, audioTracks.Count);
+                    // ГРУППА ОБЯЗАНА ОСТАВАТЬСЯ "stats": обработчик групп video/audio/replay
+                    // берёт _lifecycle, а Stop() в это время ждёт ЭТУ задачу под тем же замком.
+                    _settings.Update(x => x.TotalReplaysSaved++, "stats");
+                    ReplaySaved?.Invoke(published, Math.Max(seconds, 1));
+                    Log.Info("Saver", $"До уведомления включительно: {saveClock.ElapsedMilliseconds} мс с начала обработки сохранения; файл {published}");
+                }
+                finally { if (file is not null) ReleaseFilePath(file); }
+            };
+        }, lease, partBeforeGap);
+    }
+
+    private void VerifyPublished(string path, double? seconds, int? tracks)
+    {
+        try { Mp4Trim.Verify(path, seconds, tracks); }
+        catch (Exception ex)
+        {
+            Log.Warn("Saver", $"Проверка {path}: {ex.Message}");
+            Warning?.Invoke($"Проверьте «{Path.GetFileName(path)}»: {ex.Message}. Файл оставлен на диске.");
+        }
+    }
+
+    private bool TryQueueRescued(int? secondsOverride)
+    {
+        long window = TimeSpan.FromSeconds(secondsOverride ?? _settings.Current.ReplayLengthSeconds).Ticks;
+        if (ClaimRescued(window) is not { } part) return false;
+        QueueSave(part.Seconds, null, part: part);
+        return true;
+    }
+
+    private void PublishClaimed(RescuedPart part, AudioSnapshot audio, bool only)
+    {
+        if (PublishRescued(part, audio) is { } saved)
+        {
+            if (only) ReplaySaved?.Invoke(saved.Path, saved.Seconds);
+            else RecordingPartSaved?.Invoke(saved.Path);
+        }
+        else SaveFailed?.Invoke("Не удалось записать часть повтора до сбоя");
+    }
+
+    // Снимки AAC обеих частей готовим ДО ожидания диска. Пишем последовательно;
+    // ожидание последней задачи при Stop покрывает всю цепочку.
+    private void QueueSave(int seconds, Func<Action<long>, Action>? prepare, SnapshotLease? lease = null, RescuedPart? part = null)
+    {
+        Task previous = _saveTask ?? Task.CompletedTask;
+        Interlocked.Increment(ref _saveCount);
+        if (_state == EngineState.Running) SetState(EngineState.Saving);
+        _saveTask = Task.Run(async () =>
+        {
+            long held = 0;
+            void Account(long bytes)
+            {
+                held += bytes;
+                Interlocked.Add(ref _queuedAudioBytes, bytes);
+            }
+
+            Action? write = null;
+            AudioSnapshot earlier = AudioSnapshot.Empty;
             try
             {
-                long audioStart = saveClock.ElapsedMilliseconds;
-                var audio = WaitAndSnapshotAudio(clipStart, clipEnd);
-                long audioMs = saveClock.ElapsedMilliseconds - audioStart;
-                file = ReserveFilePath(game, "replay", capturedAt);
-                Log.Info("Saver", $"До записи: {saveClock.ElapsedMilliseconds} мс с начала обработки сохранения, " +
-                                  $"снимок видео {snapshotMs} мс, ожидание/снимок AAC {audioMs} мс; файл {file}");
-                string published = SaveWithRescue(file, video, videoFormat, audio, audioTracks);
-                _storage.RegisterSaved(published);
-                // ГРУППА ОБЯЗАНА ОСТАВАТЬСЯ "stats": обработчик групп video/audio/replay
-                // берёт _lifecycle, а Stop() в это время ждёт ЭТУ задачу под тем же замком.
-                _settings.Update(x => x.TotalReplaysSaved++, "stats");
-                ReplaySaved?.Invoke(published, Math.Max(seconds, 1));
-                Log.Info("Saver", $"До уведомления включительно: {saveClock.ElapsedMilliseconds} мс с начала обработки сохранения; файл {published}");
-                // Часть повтора до смены энкодера, если она ещё в окне: отдельным клипом
-                if (PublishRescued(wanted) is { } rescued) RecordingPartSaved?.Invoke(rescued.Path);
+                try
+                {
+                    if (part != null)
+                    {
+                        try
+                        {
+                            earlier = WaitAndSnapshotAudio(part.StartTicks, part.EndTicks);
+                            Account(earlier.PayloadBytes);
+                        }
+                        catch (Exception ex) { Log.Warn("Saver", $"Звук части до сбоя недоступен: {ex.Message}"); }
+                    }
+                    write = prepare?.Invoke(Account);
+                }
+                finally
+                {
+                    await previous.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    _saveWorker = this;
+                }
+                SaveProgress = 0;
+                write?.Invoke();
             }
             catch (Exception ex)
             {
@@ -286,29 +303,22 @@ public sealed partial class ReplayEngine
             }
             finally
             {
-                // Файл записан — возвращаем буферу место, которое занимали кадры клипа.
-                lease.Dispose();
-                if (file is not null) ReleaseFilePath(file);
-                CompleteSavingState();
+                try
+                {
+                    lease?.Dispose();
+                    if (part != null) PublishClaimed(part, earlier, prepare == null);
+                }
+                finally
+                {
+                    part?.Lease.Dispose();
+                    Interlocked.Add(ref _queuedAudioBytes, -held);
+                    try { if (Interlocked.Decrement(ref _saveCount) == 0) CompleteSavingState(); }
+                    finally { _saveWorker = null; }
+                }
             }
         });
-        // Очередное нажатие — строго ПОСЛЕ завершения этой задачи: внутри неё
-        // _saveTask ещё не завершён, и новое сохранение снова встало бы в очередь.
-        _saveTask.ContinueWith(_ => RunPendingSave(), TaskScheduler.Default);
-    }
-
-    /// <summary>Выполнить сохранение, которое ждало в очереди.</summary>
-    private void RunPendingSave()
-    {
-        int seconds;
-        lock (_saveQueueSync)
-        {
-            _savingActive = false;
-            if (Interlocked.Exchange(ref _pendingSave, 0) == 0) return;
-            seconds = _pendingSaveSeconds;
-        }
-        try { SaveReplay(seconds > 0 ? seconds : null); }
-        catch (Exception ex) { Log.Error("Engine", ex); }
+        try { ReplayCaptured?.Invoke(seconds); }
+        catch (Exception ex) { Log.Warn("Saver", $"Уведомление о фиксации: {ex.Message}"); }
     }
 
     /// <summary>
@@ -332,7 +342,7 @@ public sealed partial class ReplayEngine
     /// <summary>
     /// Записать клип; если не вышло — попробовать запасную папку на другом диске.
     ///
-    /// Буфер к этому моменту уже очищен снимком, поэтому неудача записи раньше
+    /// Даже если пользователь закрыл захват, неудача записи раньше
     /// означала потерянный клип. Кончилось место, отвалился внешний диск, папку
     /// заблокировал антивирус — клип всё равно должен где-то оказаться.
     /// </summary>
@@ -341,6 +351,7 @@ public sealed partial class ReplayEngine
     {
         try
         {
+            DiskSpace.Require(file, video.TotalBytes, "клипа");
             return ReplaySaver.Save(file, video, videoFormat, audio, audioTracks,
                                     p => SaveProgress = p);
         }
@@ -410,8 +421,8 @@ public sealed partial class ReplayEngine
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            owner.ReleaseSnapshot(token);
-            snapshot.Dispose();
+            try { owner.ReleaseSnapshot(token); }
+            finally { snapshot.Dispose(); }
         }
     }
 
@@ -422,7 +433,7 @@ public sealed partial class ReplayEngine
         {
             string path = FileNaming.BuildPath(s.SaveRootPath, s.GroupByGame, s.FileNameTemplate, game,
                 capturedAt, $"{s.VerticalResolution}p{s.Fps}", fallbackPrefix,
-                candidate => File.Exists(candidate) || _reservedPaths.Contains(candidate));
+                candidate => File.Exists(candidate) || File.Exists(candidate + ".part") || _reservedPaths.Contains(candidate));
             _reservedPaths.Add(path);
             return path;
         }

@@ -17,7 +17,6 @@ internal sealed class GpuCaptureFrameBroker : IDisposable
     private readonly object _publishSync = new();
     private readonly int _width;
     private readonly int _height;
-    private ID3D11Texture2D? _windowCursorClean;
     private ID3D11Texture2D? _windowCursorComposed;
     private ID3D11RenderTargetView? _windowCursorComposedView;
     private bool _disposed;
@@ -183,8 +182,8 @@ internal sealed class GpuCaptureFrameBroker : IDisposable
         in DdaCursorSnapshot cursor)
     {
         EnsureWindowCursorTextures(source.Description);
-        _context.CopyResource(_windowCursorClean!, source);
-        _cursorOverlay!.Compose(_windowCursorClean!, _windowCursorComposed!,
+        // Compose уже копирует source в RTV перед отрисовкой курсора.
+        _cursorOverlay!.Compose(source, _windowCursorComposed!,
                                 _windowCursorComposedView!, cursor);
         (_windowNormalizer ?? throw new InvalidOperationException(
             "Оконный normalizer не создан"))
@@ -193,16 +192,15 @@ internal sealed class GpuCaptureFrameBroker : IDisposable
 
     private void EnsureWindowCursorTextures(in Texture2DDescription source)
     {
-        if (_windowCursorClean is not null &&
-            _windowCursorClean.Description.Width == source.Width &&
-            _windowCursorClean.Description.Height == source.Height)
+        if (_windowCursorComposed is not null &&
+            _windowCursorComposed.Description.Width == source.Width &&
+            _windowCursorComposed.Description.Height == source.Height)
         {
             return;
         }
 
         _windowCursorComposedView?.Dispose();
         _windowCursorComposed?.Dispose();
-        _windowCursorClean?.Dispose();
         var description = new Texture2DDescription
         {
             Width = source.Width,
@@ -216,7 +214,6 @@ internal sealed class GpuCaptureFrameBroker : IDisposable
             MiscFlags = ResourceOptionFlags.None,
             BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget
         };
-        _windowCursorClean = Aura.Core.Diagnostics.GpuResourceLedger.Track(_device.CreateTexture2D(description), "курсор окна");
         _windowCursorComposed = Aura.Core.Diagnostics.GpuResourceLedger.Track(_device.CreateTexture2D(description), "курсор окна");
         _windowCursorComposedView = _device.CreateRenderTargetView(_windowCursorComposed);
     }
@@ -340,7 +337,6 @@ internal sealed class GpuCaptureFrameBroker : IDisposable
             _cursorOverlay?.Dispose();
             _windowCursorComposedView?.Dispose();
             _windowCursorComposed?.Dispose();
-            _windowCursorClean?.Dispose();
             _windowNormalizer?.Dispose();
             _broker.Dispose();
         }

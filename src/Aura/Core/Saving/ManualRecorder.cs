@@ -75,7 +75,11 @@ public sealed class ManualRecorder : IDisposable
     }
     private volatile bool _finished;
     private volatile string? _error;
-    private long _droppedFrames;
+    private long _droppedFrames, _droppedAudio, _queuedBytes;
+    // Ограничиваем именно арендованные массивы, в том числе кадр у писателя.
+    private static readonly long QueueBudget = Math.Clamp(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / 128,
+        32L << 20, 128L << 20);
+    internal long QueuedBytes => Interlocked.Read(ref _queuedBytes);
     private volatile bool _droppingUntilKeyframe;
 
     private FileStream? _file;
@@ -104,7 +108,7 @@ public sealed class ManualRecorder : IDisposable
     public ManualRecorder(string filePath, Func<byte[], Mp4VideoFormat> videoFormat,
         IReadOnlyList<(AudioTrackKind Kind, Mp4AudioFormat Format)> audio, long frameDurationTicks)
         : this(filePath, videoFormat, audio, frameDurationTicks, path =>
-            new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, 1 << 20))
+            new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read, 1 << 20))
     {
     }
 
@@ -214,9 +218,10 @@ public sealed class ManualRecorder : IDisposable
         // TryAdd ОБЯЗАН быть под try: между проверкой IsAddingCompleted и самим
         // вызовом писатель успевает выполнить CompleteAdding, и тогда TryAdd бросает.
         bool queued = false;
+        long bytes = Interlocked.Add(ref _queuedBytes, item.Buffer.Length);
         try
         {
-            queued = !_queue.IsAddingCompleted && _queue.TryAdd(item, timeoutMs);
+            queued = bytes <= QueueBudget && !_queue.IsAddingCompleted && _queue.TryAdd(item, timeoutMs);
         }
         catch (InvalidOperationException)
         {
@@ -225,11 +230,21 @@ public sealed class ManualRecorder : IDisposable
 
         if (queued) return true;
 
-        ArrayPool<byte>.Shared.Return(item.Buffer);
-        if (Interlocked.Increment(ref _droppedFrames) is 1 or 100 or 1000)
-            Log.Warn("Recorder", $"Диск не успевает: очередь писателя переполнена, " +
-                                 $"потеряно {Interlocked.Read(ref _droppedFrames)} сэмплов");
+        Return(item);
+        if (_finished) return false;
+        long lost = item.Stream < 0 ? Interlocked.Increment(ref _droppedFrames) : Interlocked.Increment(ref _droppedAudio);
+        if (lost is 1 or 100 or 1000)
+            Log.Warn("Recorder", $"Очередь заполнена ({bytes >> 20} МиБ), пропущено: {LossReport}");
         return false;
+    }
+
+    private string? LossReport => _droppedFrames == 0 && _droppedAudio == 0 ? null :
+        $"Потери при записи: видеокадров — {Interlocked.Read(ref _droppedFrames)}, пакетов AAC — {Interlocked.Read(ref _droppedAudio)}";
+
+    private void Return(Item item)
+    {
+        Interlocked.Add(ref _queuedBytes, -item.Buffer.Length);
+        ArrayPool<byte>.Shared.Return(item.Buffer);
     }
 
     // ---------------- Поток писателя ----------------
@@ -258,7 +273,7 @@ public sealed class ManualRecorder : IDisposable
                     Fail(ex.Message);
                     Log.Error("Recorder", ex);
                 }
-                finally { ArrayPool<byte>.Shared.Return(item.Buffer); }
+                finally { Return(item); }
             }
         }
         catch (Exception ex)
@@ -328,7 +343,8 @@ public sealed class ManualRecorder : IDisposable
         var file = _file;
         _writer = null;
         _file = null;
-        if (writer is null || file is null) return;
+        if (file is null) return;
+        if (writer is null) { file.Dispose(); return; }
 
         if (_discard)
         {
@@ -346,8 +362,11 @@ public sealed class ManualRecorder : IDisposable
         try
         {
             long end = LastVideoEndTicks;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             writer.Finish(_frameDurationTicks, end == long.MinValue ? null : end - _baseTicks);
+            long finishMs = clock.ElapsedMilliseconds;
             file.Flush(flushToDisk: true);
+            Log.Info("Recorder", $"Завершение MP4 {finishMs} мс, сброс {clock.ElapsedMilliseconds - finishMs} мс");
             bytes = file.Length;
             closed = true;
         }
@@ -381,7 +400,7 @@ public sealed class ManualRecorder : IDisposable
         try
         {
             string part = _filePath + PartSuffix;
-            if (!closed && !HasPlayableLayout(part))
+            if (!HasPlayableLayout(part))
             {
                 Fail($"не удалось восстановить структуру MP4; временный файл оставлен: «{part}»");
                 return;
@@ -474,11 +493,12 @@ public sealed class ManualRecorder : IDisposable
     private Result PublicationResult()
     {
         bool published = _published && File.Exists(FilePath);
-        return new Result(published, Seconds, _error ?? _partial ?? (published ? null : "запись не содержит видео"),
+        return new Result(published, Seconds, _error ?? _partial ?? LossReport ?? (published ? null : "запись не содержит видео"),
                           published ? [FilePath] : []);
     }
 
-    private int Seconds => (int)Math.Round(Elapsed.Elapsed.TotalSeconds);
+    private int Seconds => _baseTicks < 0 || LastVideoEndTicks == long.MinValue ? 0 :
+        (int)Math.Round(TimeSpan.FromTicks(Math.Max(0, LastVideoEndTicks - _baseTicks)).TotalSeconds);
 
     public void Dispose()
     {

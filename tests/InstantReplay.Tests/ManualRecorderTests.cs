@@ -100,13 +100,32 @@ public sealed class ManualRecorderTests : IDisposable
         }
         finally { release.Set(); }
 
-        Assert.True(recorder.Finish().Ok);
+        var result = recorder.Finish();
+        Assert.True(result.Ok);
+        Assert.Contains("видеокадров — 1", result.Error);
+        Assert.Contains("пакетов AAC", result.Error);
+        Assert.Equal(0, recorder.QueuedBytes);
         Assert.True(Mp4Defragment.IsCompleteProgressive(file));
         // В итоговом MP4 только первые 2 байта AAC должны остаться в таблице сэмплов.
         byte[] bytes = File.ReadAllBytes(file);
         int audioStsz = bytes.AsSpan().LastIndexOf("stsz"u8);
         Assert.True(audioStsz >= 0);
         Assert.Equal(1u, System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(audioStsz + 12)));
+    }
+
+    [Fact]
+    public void Duration_is_media_time_and_verifier_rejects_missing_track_and_truncation()
+    {
+        string path = Path.Combine(_dir, "duration.mp4");
+        using var recorder = new ManualRecorder(path, Format, [], FrameTicks);
+        for (int i = 0; i < 50; i++) Frame(recorder, (50 + i) * FrameTicks);
+        recorder.SealVideo();
+        Assert.Equal(5, recorder.Finish().Seconds);
+        Mp4Trim.Verify(path, 5, 0);
+        Assert.Throws<InvalidDataException>(() => Mp4Trim.Verify(path, 5, 1));
+        Assert.Throws<InvalidDataException>(() => Mp4Trim.Verify(path, 15, 0));
+        using (var file = File.OpenWrite(path)) file.SetLength(file.Length / 2);
+        Assert.Throws<InvalidDataException>(() => Mp4Trim.Verify(path));
     }
 
     public void Dispose() => Directory.Delete(_dir, recursive: true);

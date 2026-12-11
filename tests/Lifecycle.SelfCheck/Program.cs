@@ -31,6 +31,43 @@ if (args.Contains("--desktop-session"))
     await DesktopSessionCheck.CheckAsync();
     return;
 }
+// Замедляем именно диск. Подготовка второго снимка должна начаться
+// немедленно, а публикация и ожидание последней задачи остаются FIFO.
+{
+    var queue = (ReplayEngine)RuntimeHelpers.GetUninitializedObject(engineType);
+    engineType.GetField("_stateSync", Private)!.SetValue(queue, new object());
+    var enqueue = engineType.GetMethod("QueueSave", Private)!;
+    int captures = 0;
+    queue.ReplayCaptured += _ => Interlocked.Increment(ref captures);
+    using var releaseDisk = new ManualResetEventSlim();
+    using var prepared = new ManualResetEventSlim();
+    var writes = new System.Collections.Concurrent.ConcurrentQueue<int>();
+    void Submit(Func<Action<long>, Action> prepare) => enqueue.Invoke(queue, [10, prepare, null, null]);
+    Submit(account => { account(10); return () => { releaseDisk.Wait(5000); writes.Enqueue(1); }; });
+    Submit(account => { account(20); prepared.Set(); return () => writes.Enqueue(2); });
+    var last = (Task)engineType.GetField("_saveTask", Private)!.GetValue(queue)!;
+    try
+    {
+        Require(prepared.Wait(3000) && captures == 2, "Second clip waited for the disk before capture");
+        Require(!last.IsCompleted && writes.IsEmpty, "Second publication bypassed the first");
+    }
+    finally { releaseDisk.Set(); }
+    await last.WaitAsync(TimeSpan.FromSeconds(5));
+    Require(writes.SequenceEqual([1, 2]), "Publication order or tail wait broken");
+    Require((long)engineType.GetField("_queuedAudioBytes", Private)!.GetValue(queue)! == 0 &&
+            (int)engineType.GetField("_saveCount", Private)!.GetValue(queue)! == 0, "Save queue leaked resources");
+    int failures = 0;
+    queue.SaveFailed += _ => Interlocked.Increment(ref failures);
+    Submit(account => { account(10); account(20); throw new System.IO.IOException("Simulated preparation failure"); });
+    Submit(account => () => throw new System.IO.IOException("Simulated disk failure"));
+    Submit(account => () => writes.Enqueue(3));
+    var tail = (Task)engineType.GetField("_saveTask", Private)!.GetValue(queue)!;
+    await tail.WaitAsync(TimeSpan.FromSeconds(5));
+    Require(failures == 2 && writes.SequenceEqual([1, 2, 3]), "A failed clip blocked the queue");
+    Require((long)engineType.GetField("_queuedAudioBytes", Private)!.GetValue(queue)! == 0,
+        "Failed preparation leaked audio accounting");
+    Console.WriteLine("PASS: independent capture, FIFO writes, tail wait and queued audio accounting");
+}
 var encoderType = typeof(VideoEncoder);
 var engine = (ReplayEngine)RuntimeHelpers.GetUninitializedObject(engineType);
 

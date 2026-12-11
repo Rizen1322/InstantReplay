@@ -96,6 +96,8 @@
                                     Foreground="{DynamicResource Tx2Brush}"/>
                         </MenuItem.Icon>
                     </MenuItem>
+                    <MenuItem Header="{Binding ProtectionLabel}" Style="{DynamicResource TrayMenuItem}"
+                              Command="{x:Static v:ClipCommands.Protect}" CommandParameter="{Binding}"/>
                     <MenuItem Header="Удалить в корзину" Style="{DynamicResource TrayMenuItem}"
                               Command="{x:Static v:ClipCommands.Delete}" CommandParameter="{Binding}">
                         <MenuItem.Icon>

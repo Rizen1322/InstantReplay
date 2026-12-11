@@ -22,6 +22,12 @@ public static class ClipCommands
     public static ICommand Reveal { get; } = new ClipAction(item => RevealFile(item.FullPath));
     /// <summary>Копировать сам снимок в буфер обмена. Есть только у скриншотов.</summary>
     public static ICommand CopyImage { get; } = new ClipAction(CopyImageToClipboard, item => item.IsScreenshot);
+    public static ICommand Protect { get; } = new ClipAction(item =>
+    {
+        try { item.ToggleProtection(); ProtectionChanged?.Invoke(); }
+        catch (Exception ex) { Dialogs.Say("Не удалось изменить защиту", ex.Message); }
+    });
+    public static event Action? ProtectionChanged;
     public static ICommand Rename { get; } = new ClipAction(RenameAsync);
     public static ICommand Delete { get; } = new ClipAction(DeleteAsync);
 
@@ -217,7 +223,10 @@ public static class ClipCommands
                 Dialogs.Say("Файл уже есть", "В этой папке уже лежит файл с таким именем.");
                 return;
             }
+            bool protect = item.IsProtected;
+            if (protect) ClipItem.Protected.Set(target, true);
             await Task.Run(() => File.Move(item.FullPath, target));
+            if (protect) ClipItem.Protected.Set(item.FullPath, false);
             ClipThumbnails.Forget(item);                 // ключ кэша построен на старом пути
             Services.Storage.Rename(item.FullPath, target);
             LibraryChanged?.Invoke();
@@ -330,6 +339,7 @@ public static class ClipCommands
 
     private static async void DeleteAsync(ClipItem item)
     {
+        if (item.IsProtected) { Dialogs.Say("Запись защищена", "Сначала снимите защиту в меню записи."); return; }
         bool ok = Dialogs.Ask("Удалить запись?",
             $"«{item.FileName}» ({item.SizeText}) уедет в корзину. Оттуда её можно вернуть.", "Удалить");
         if (!ok) return;
@@ -356,9 +366,15 @@ public static class ClipCommands
     /// </summary>
     private static async void DeleteManyAsync(IReadOnlyList<ClipItem> items)
     {
+        int skipped = items.Count(i => i.IsProtected);
+        items = items.Where(i => !i.IsProtected).ToArray();
+        if (items.Count == 0) { Dialogs.Say("Записи защищены", "Сначала снимите защиту в меню записи."); return; }
+        string preview = string.Join("\n", items.Take(6).Select(i => "• " + i.FileName));
+        if (items.Count > 6) preview += $"\n… и ещё {items.Count - 6}";
+        if (skipped > 0) preview += $"\nОстанутся защищённые записи: {skipped}";
         long bytes = items.Sum(i => i.SizeBytes);
         bool ok = Dialogs.Ask($"Удалить {Plural(items.Count)}?",
-            $"{Core.Storage.ByteSize.Format(bytes)} уедут в корзину. Оттуда их можно вернуть.", "Удалить");
+            $"{Core.Storage.ByteSize.Format(bytes)} будут отправлены в корзину.\n{preview}", "Удалить");
         if (!ok) return;
 
         string root = Services.Settings.Current.SaveRootPath;
@@ -367,6 +383,7 @@ public static class ClipCommands
         {
             try
             {
+                if (item.IsProtected) continue;
                 var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(item.FullPath);
                 await file.DeleteAsync(Windows.Storage.StorageDeleteOption.Default);
                 ClipCleanup.RemoveTraces(item, root);

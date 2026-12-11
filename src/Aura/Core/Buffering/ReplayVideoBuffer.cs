@@ -137,6 +137,10 @@ public sealed class ReplayVideoBuffer
     private long _reserved;
     private long _reservedStart;
     private long _reservedToken;
+    // Перекрывающиеся клипы делят байты одной арены. До возврата последнего
+    // токена не вытесняем голову; новая арена не наследует старые токены.
+    private readonly HashSet<long> _sharedTokens = [];
+    public long? LatestDts { get { lock (_sync) return _ringCount > 0 ? At(_ringCount - 1).DtsTicks : null; } }
     private long _nextToken = 1;
 
     /// <summary>
@@ -682,7 +686,13 @@ public sealed class ReplayVideoBuffer
     /// арены (под это заложен SaveHeadroomBytes). Сам снимок держит арену живой до
     /// своего Dispose.
     /// </summary>
-    public VideoSnapshot TakeSnapshot(long wantedTicks, out long token)
+    public VideoSnapshot TakeSnapshot(long wantedTicks, out long token) =>
+        Snapshot(wantedTicks, out token, false, long.MaxValue);
+
+    public VideoSnapshot PinReplay(long wantedTicks, long throughDts, out long token) =>
+        Snapshot(wantedTicks, out token, true, throughDts);
+
+    private VideoSnapshot Snapshot(long wantedTicks, out long token, bool shared, long throughDts)
     {
         bool askKeyframe = false;
         VideoSnapshot result;
@@ -691,27 +701,32 @@ public sealed class ReplayVideoBuffer
             token = 0;
             if (_ringCount == 0 || _storage is null) return VideoSnapshot.Empty;
 
-            long newest = At(_ringCount - 1).DtsTicks;
+            if (_reservedToken != 0 || !shared && _sharedTokens.Count != 0)
+                throw new InvalidOperationException("Арена занята несовместимым снимком");
+            int end = _ringCount;
+            while (end > 0 && At(end - 1).DtsTicks > throughDts) end--;
+            if (end == 0) return VideoSnapshot.Empty;
+            long newest = At(end - 1).DtsTicks;
             long from = newest - wantedTicks;
 
             // Последний keyframe с dts <= from
             int start = -1;
-            for (int i = 0; i < _ringCount && At(i).DtsTicks <= from; i++)
+            for (int i = 0; i < end && At(i).DtsTicks <= from; i++)
                 if (At(i).IsKeyframe) start = i;
 
             // Такого нет — берём САМЫЙ РАННИЙ keyframe, даже если клип выйдет короче.
             // Начинать с P-кадра нельзя: он ссылается на уже выброшенный ключевой.
             if (start < 0) start = FirstKeyframeIndex();
-            if (start < 0)
+            if (start < 0 || start >= end)
             {
                 Log.Warn("Buffer", "В буфере нет ни одного ключевого кадра — сохранять нечего");
                 return VideoSnapshot.Empty;
             }
 
-            var frames = new BufferedFrame[_ringCount - start];
+            var frames = new BufferedFrame[end - start];
             long reserved = 0;
             IntPtr baseAddress = _storage.Base;
-            for (int i = start; i < _ringCount; i++)
+            for (int i = start; i < end; i++)
             {
                 ref Entry e = ref At(i);
                 reserved += e.Total;
@@ -720,6 +735,14 @@ public sealed class ReplayVideoBuffer
             }
             _storage.AddRef();
             result = new VideoSnapshot(_storage, frames);
+
+            if (shared)
+            {
+                _sharedTokens.Add(token = _nextToken++);
+                _reservedStart = At(0).Offset;
+                _reserved = _used;
+                return result;
+            }
 
             // Сохранение завершает текущий replay: шкала сразу начинается с нуля.
             // Байты снимка остаются зарезервированы в той же арене.
@@ -746,9 +769,16 @@ public sealed class ReplayVideoBuffer
     {
         lock (_sync)
         {
-            if (token == 0 || token != _reservedToken) return;
-
-            _used = Math.Max(0, _used - _reserved);
+            if (_sharedTokens.Remove(token))
+            {
+                if (_sharedTokens.Count != 0) return;
+                // Эти кадры по-прежнему в кольце и уже учтены в _used.
+            }
+            else
+            {
+                if (token == 0 || token != _reservedToken) return;
+                _used = Math.Max(0, _used - _reserved);
+            }
             _reserved = 0;
             _reservedStart = 0;
             _reservedToken = 0;
@@ -772,6 +802,8 @@ public sealed class ReplayVideoBuffer
             _storage = old.OnDisk
                 ? CreateSameDisk(old)
                 : new NativeArenaStorage(_capacity);
+            // При отказе диска запасная RAM-арена может быть меньше файла.
+            _capacity = _storage.Capacity;
             ResetLocked();
         }
         old.Release();
@@ -818,6 +850,7 @@ public sealed class ReplayVideoBuffer
         _reserved = 0;
         _reservedStart = 0;
         _reservedToken = 0;
+        _sharedTokens.Clear();
         _lastHeadChunk = -1;
         _lastTailChunk = -1;
         _awaitKeyframe = false;

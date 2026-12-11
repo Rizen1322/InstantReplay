@@ -49,10 +49,11 @@ public sealed partial class ReplayEngine
     /// </summary>
     private void RescueBufferBeforeFormatChange(byte[]? sequenceHeader, VideoCodec codec, int width, int height, int fps)
     {
-        VideoSnapshot video = _videoBuffer.TakeSnapshot(long.MaxValue, out long token);
+        VideoSnapshot video = _videoBuffer.PinReplay(long.MaxValue, long.MaxValue, out long token);
         var lease = new SnapshotLease(_videoBuffer, token, video);
         // Новая арена под новый поток; старая живёт, пока её держит снимок
-        _videoBuffer.Clear();
+        try { _videoBuffer.Clear(); }
+        catch { lease.Dispose(); throw; }
         if (video.Count == 0) { lease.Dispose(); return; }
 
         Mp4VideoFormat format;
@@ -89,40 +90,31 @@ public sealed partial class ReplayEngine
                            $"({video.TotalBytes / (1024 * 1024)} МБ)");
     }
 
-    /// <summary>Есть ли часть до сбоя, ещё входящая в окно повтора.</summary>
-    private bool HasRescued(long windowTicks)
+    // Забираем часть при нажатии, не после ожидания диска: иначе она может
+    // истечь или замениться фрагментом от совершенно другого сбоя.
+    private RescuedPart? ClaimRescued(long windowTicks)
     {
-        lock (_rescueSync) return _rescued is { } part && NowTicks() - part.EndTicks <= windowTicks;
-    }
-
-    /// <summary>
-    /// Человек сохраняет повтор: часть до сбоя, если она ещё в окне
-    /// <paramref name="windowTicks"/>, записывается отдельным клипом. Зовётся из
-    /// фоновой задачи сохранения: запись файла идёт здесь же.
-    /// </summary>
-    private (string Path, int Seconds)? PublishRescued(long windowTicks)
-    {
-        RescuedPart? part;
         lock (_rescueSync)
         {
-            part = _rescued;
+            if (_rescued is not { } part || NowTicks() - part.EndTicks > windowTicks) return null;
             _rescued = null;
+            return part;
         }
-        if (part is null) return null;
+    }
 
+    private (string Path, int Seconds)? PublishRescued(RescuedPart part, AudioSnapshot audio)
+    {
         string? reserved = null;
         try
         {
-            if (NowTicks() - part.EndTicks > windowTicks) return null;
-
             reserved = ReserveFilePath(part.Game, "replay", part.CapturedAt);
             string named = Storage.FileNaming.NextAvailablePath(
                 Path.Combine(Path.GetDirectoryName(reserved)!,
                              Path.GetFileNameWithoutExtension(reserved) + " (до сбоя)" + Path.GetExtension(reserved)),
-                File.Exists);
-            var audio = WaitAndSnapshotAudio(part.StartTicks, part.EndTicks);
+                candidate => File.Exists(candidate) || File.Exists(candidate + ".part"));
             string published = SaveWithRescue(named, part.Video, part.Format, audio, part.AudioTracks);
             _storage.RegisterSaved(published);
+            VerifyPublished(published, part.Seconds, part.AudioTracks.Count);
             Log.Info("Engine", $"Повтор до сбоя сохранён: {published}");
             return (published, part.Seconds);
         }
@@ -133,7 +125,6 @@ public sealed partial class ReplayEngine
         }
         finally
         {
-            part.Lease.Dispose();
             if (reserved is not null) ReleaseFilePath(reserved);
         }
     }

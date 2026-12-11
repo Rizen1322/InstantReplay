@@ -140,6 +140,11 @@ public sealed class ClipIndex
         }
     }
 
+    internal ClipFile[] SnapshotFor(string root)
+    {
+        lock (_sync) return MatchesRoot(root) ? _files.Values.ToArray() : [];
+    }
+
     internal bool HasSize(string path, long? size)
     {
         string key = Normalize(path);

@@ -16,6 +16,7 @@
         <StackPanel Orientation="Horizontal" Margin="2,0,0,12">
             <TextBlock Text="Клипы" Style="{StaticResource PageTitle}" Margin="0"/>
             <Button Content="Открыть видео…" Click="OpenVideo_Click" Margin="14,0,0,0" ToolTip="Открыть стороннее видео для обрезки или несколько видео для сборки"/>
+            <Button Content="Восстановить…" Click="Recover_Click" Margin="8,0,0,0" ToolTip="Проверить незавершённые записи после сбоя"/>
             <TextBlock x:Name="Summary" Style="{StaticResource Lede}" Text="Считаю записи…"
                        Margin="12,0,0,5" VerticalAlignment="Bottom"/>
         </StackPanel>
@@ -31,6 +32,7 @@
                     <ListBoxItem Content="Всё" IsSelected="True"/>
                     <ListBoxItem Content="Клипы"/>
                     <ListBoxItem Content="Скриншоты"/>
+                    <ListBoxItem Content="Защищённые"/>
                 </c:Segmented>
 
                 <Grid Width="230" Height="32" Margin="0,0,9,6">
@@ -60,12 +62,38 @@
             </StackPanel>
         </Grid>
 
-        <ScrollViewer x:Name="ListScroll" Grid.Row="2" VerticalScrollBarVisibility="Auto"
-                      HorizontalScrollBarVisibility="Disabled">
-            <StackPanel Margin="0,0,0,80">
-                <!-- Группы по датам -->
-                <StackPanel x:Name="Groups"/>
-
+        <Grid Grid.Row="2">
+            <ItemsControl x:Name="Groups" VirtualizingPanel.IsVirtualizing="True"
+                          VirtualizingPanel.VirtualizationMode="Recycling" VirtualizingPanel.ScrollUnit="Pixel"
+                          VirtualizingPanel.CacheLength="0.5" VirtualizingPanel.CacheLengthUnit="Page">
+                <ItemsControl.Template>
+                    <ControlTemplate TargetType="ItemsControl">
+                        <ScrollViewer CanContentScroll="True" VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled" Padding="0,0,0,80">
+                            <ItemsPresenter/>
+                        </ScrollViewer>
+                    </ControlTemplate>
+                </ItemsControl.Template>
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate><VirtualizingStackPanel/></ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="2,6,0,10" Visibility="{Binding HeaderVisibility}">
+                                <TextBlock Text="{Binding Title}" FontFamily="{DynamicResource DispFont}" FontSize="14.5" FontWeight="SemiBold"/>
+                                <TextBlock Text="{Binding Subtitle}" Style="{StaticResource Caption3}" Margin="9,0,0,0" VerticalAlignment="Bottom"/>
+                            </StackPanel>
+                            <ItemsControl ItemsSource="{Binding Items}" ItemTemplate="{StaticResource ClipCard}"
+                                          Loaded="Row_Loaded" Unloaded="Row_Unloaded" DataContextChanged="Row_Changed">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate><WrapPanel Orientation="Horizontal" ItemWidth="222"/></ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                            </ItemsControl>
+                        </StackPanel>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
                 <!-- Пусто -->
                 <StackPanel x:Name="EmptyState" Visibility="Collapsed" Margin="0,60,0,0" HorizontalAlignment="Center">
                     <c:Icon Data="{DynamicResource Ico.Clips}" Size="40" Opacity="0.35"
@@ -75,8 +103,7 @@
                     <TextBlock x:Name="EmptyHint" Style="{StaticResource RowSub}" TextAlignment="Center" MaxWidth="360"
                                Text="Включи мгновенный повтор и сохрани момент: запись появится здесь."/>
                 </StackPanel>
-            </StackPanel>
-        </ScrollViewer>
+        </Grid>
 
         <!-- Панель выделения: плавает внизу поверх карточек -->
         <Border x:Name="SelectionBar" Grid.Row="2" Visibility="Collapsed" Margin="0,0,12,18" Panel.ZIndex="10"

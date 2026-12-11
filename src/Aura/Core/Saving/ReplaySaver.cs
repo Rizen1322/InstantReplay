@@ -77,20 +77,33 @@ public static class ReplaySaver
         string partPath = filePath + ".part";
         long fileBytes;
         long openMs, writeMs, bufferedFlushMs;
-        bool written = false;
+        bool opened = false, written = false;
         try
         {
             long openStart = sw.ElapsedMilliseconds;
             using (var file = OpenPartFile(partPath, prepared.TotalBytes))
             {
+                opened = true;
                 openMs = sw.ElapsedMilliseconds - openStart;
                 long writeStart = sw.ElapsedMilliseconds;
-                fileBytes = prepared.WriteTo(file, progress);
+                long last = writeStart, longest = 0;
+                double slowAt = 0;
+                fileBytes = prepared.WriteTo(file, fraction =>
+                {
+                    long now = sw.ElapsedMilliseconds;
+                    if (now - last > longest) { longest = now - last; slowAt = fraction; }
+                    last = now;
+                    progress?.Invoke(fraction);
+                });
+                if (longest >= 250)
+                    Log.Warn("Saver", $"Долгий участок записи: {longest} мс около {slowAt:P0} файла");
                 writeMs = sw.ElapsedMilliseconds - writeStart;
                 long bufferedFlushStart = sw.ElapsedMilliseconds;
                 file.Flush();
                 bufferedFlushMs = sw.ElapsedMilliseconds - bufferedFlushStart;
             }
+            if (fileBytes != new FileInfo(partPath).Length)
+                throw new InvalidDataException("Размер записанного клипа не соответствует таблицам MP4");
             written = true;
         }
         catch (IOException ex) when (DiskFull(ex))
@@ -101,7 +114,7 @@ public static class ReplaySaver
         }
         finally
         {
-            if (!written)
+            if (opened && !written)
             {
                 try { File.Delete(partPath); }
                 catch (Exception ex) { Log.Warn("Saver", $"Не удалось убрать незавершённый файл: {ex.Message}"); }
@@ -128,7 +141,7 @@ public static class ReplaySaver
         {
             return new FileStream(partPath, new FileStreamOptions
             {
-                Mode = FileMode.Create,
+                Mode = FileMode.CreateNew,
                 Access = FileAccess.Write,
                 Share = FileShare.Read,
                 BufferSize = 1 << 20,
@@ -138,7 +151,7 @@ public static class ReplaySaver
         }
         catch (IOException ex) when ((ex.HResult & 0xFFFF) == 0x32 /* ERROR_NOT_SUPPORTED */)
         {
-            return new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.Read,
+            return new FileStream(partPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read,
                                   1 << 20, FileOptions.SequentialScan);
         }
     }

@@ -52,6 +52,44 @@ public class ReplaySaverTests
     }
 
     [Fact]
+    public void Publication_never_overwrites_or_deletes_an_existing_recovery_file()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        string path = Path.Combine(root.FullName, "test.mp4");
+        var frames = MakeClip(60);
+        var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 1920, 1080, [], frames[0].Data);
+        var arena = new ReplayVideoBuffer { MaxDurationTicks = 100_000_000 };
+        arena.Allocate(1_000_000, 10);
+        for (int i = 0; i < frames.Count; i++)
+            arena.Add(new EncodedFrame(frames[i].Data, 0, frames[i].Data.Length, i * FrameTicks, FrameTicks, frames[i].Key));
+        using var video = arena.TakeSnapshot(long.MaxValue, out long token);
+        arena.Release(); // записываем уже после закрытия конвейера
+        File.WriteAllText(path + ".part", "previous recording");
+        Assert.ThrowsAny<IOException>(() => ReplaySaver.Save(path, video, format, AudioSnapshot.Empty, []));
+        Assert.Equal("previous recording", File.ReadAllText(path + ".part"));
+        File.Delete(path + ".part");
+        ReplaySaver.Save(path, video, format, AudioSnapshot.Empty, []);
+        Mp4Trim.Verify(path, 1, 0);
+        root.Delete(true);
+    }
+
+    [Fact]
+    public void Protection_survives_restart_and_is_case_insensitive()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var path = Path.Combine(root.FullName, "protected.txt");
+            var protection = new Aura.Core.Storage.ClipProtection(path);
+            protection.Set("Видео.mp4", true);
+            Assert.True(new Aura.Core.Storage.ClipProtection(path).Contains("видео.MP4"));
+            protection.Set("Видео.mp4", false);
+            Assert.False(new Aura.Core.Storage.ClipProtection(path).Contains("Видео.mp4"));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
     public void Prepared_mp4_matches_write_byte_for_byte_and_predicts_exact_total_bytes()
     {
         var frames = MakeClip(60);

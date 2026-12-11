@@ -130,6 +130,36 @@ public static class Mp4Trim
         WriteSelection(source, output, selected, 0, end, 0, fragmented ? null : Mp4Keyframes.ReadTopLevel(source, "ftyp"), progress, ct);
     }
 
+    // Только таблицы, без декодирования. Доверяем размеру файла, а не
+    // объявленному размеру mdat: оборванный файл может иметь целый moov.
+    internal static void Verify(string path, double? seconds = null, int? audioCount = null)
+    {
+        using var source = File.OpenRead(path);
+        var moov = Mp4Keyframes.ReadTopLevel(source, "moov") ?? throw new InvalidDataException("Нет moov");
+        var tracks = Mp4Defragment.IsFragmented(path)
+            ? FromFragments(Mp4Defragment.ReadFragmented(source) ?? throw new InvalidDataException("Нет фрагментов"))
+            : ReadTracks(moov);
+        var video = tracks.FirstOrDefault(t => !t.Audio && t.Sizes.Length > 0);
+        if (video == null || !video.Key.Contains(true)) throw new InvalidDataException("Нет ключевых кадров");
+        if (audioCount.HasValue && tracks.Count(t => t.Audio && t.Sizes.Length > 0) != audioCount.Value)
+            throw new InvalidDataException("Число аудиодорожек не соответствует записи");
+        long length = source.Length;
+        double end = 0;
+        foreach (var t in tracks)
+        {
+            if (t.Timescale <= 0) throw new InvalidDataException("Неверная шкала времени");
+            for (int i = 0; i < t.Sizes.Length; i++)
+            {
+                if (t.Sizes[i] <= 0 || t.Offsets[i] < 8 || t.Offsets[i] > length - t.Sizes[i])
+                    throw new InvalidDataException("Данные дорожки выходят за границы файла");
+                if (i > 0 && t.Dts[i] < t.Dts[i - 1]) throw new InvalidDataException("Нарушен порядок DTS");
+                if (t == video) end = Math.Max(end, t.Pts(i) + (double)t.Duration(i) / t.Timescale);
+            }
+        }
+        if (seconds.HasValue && Math.Abs(end - seconds.Value) > 1)
+            throw new InvalidDataException($"Ожидалось {seconds:F1} с видео, получено {end:F1} с");
+    }
+
     internal sealed class SourceTrack
     {
         public int Id;

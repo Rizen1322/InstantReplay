@@ -257,6 +257,12 @@
                         <TextBlock x:Name="SizeEstimateText" Style="{StaticResource AsideNote}" Margin="0,2,0,0"
                                    Foreground="{DynamicResource Tx2Brush}"/>
                         <ProgressBar x:Name="ExportProgress" Height="4" Margin="0,10,0,0" Minimum="0" Maximum="1" Visibility="Collapsed"/>
+                        <ComboBox x:Name="CutMode" SelectedIndex="0" Margin="0,0,0,6"
+                                  ToolTip="Без потерь: копия от ключевого кадра, начало скрывает MP4. Точный: перекодирование выбранного видео.">
+                            <ComboBoxItem Content="Авто"/>
+                            <ComboBoxItem Content="Без потерь · копия видео"/>
+                            <ComboBoxItem Content="Точный · перекодировать"/>
+                        </ComboBox>
                         <Button x:Name="ExportButton" Content="Сохранить фрагмент" Height="40" Margin="0,8,0,0"
                                 HorizontalAlignment="Stretch" Style="{StaticResource BtnPri}" c:Deco.Icon="{DynamicResource Ico.Scissors}"
                                 Click="Export_Click" ToolTip="Сохранить выбранный фрагмент (Ctrl+E)"/>

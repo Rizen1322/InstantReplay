@@ -18,14 +18,34 @@ namespace Aura.Core.Library;
 /// </summary>
 public sealed class ClipItem : INotifyPropertyChanged
 {
-    public ClipItem(string path, string root)
+    internal static readonly ClipProtection Protected = new(Path.Combine(SettingsManager.Dir, "protected-clips.txt"));
+    public bool IsProtected
     {
-        FullPath = path;
-        var info = new FileInfo(path);
-        SizeBytes = info.Length;
-        // Время ЗАПИСИ файла, а не создания: при копировании коллекции на другой диск
-        // CreationTime становится датой копирования, LastWriteTime остаётся исходным.
-        Created = info.LastWriteTime;
+        get
+        {
+            try { return Protected.Contains(FullPath); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
+        }
+    }
+    public string ProtectionLabel => IsProtected ? "Снять защиту" : "Защитить от удаления";
+    public void ToggleProtection()
+    {
+        Protected.Set(FullPath, !IsProtected);
+        Raise(nameof(IsProtected));
+        Raise(nameof(ProtectionLabel));
+    }
+
+    public ClipItem(string path, string root) : this(new FileInfo(path), root) { }
+
+    internal ClipItem(FileInfo file, string root)
+        : this(new ClipFile(file.FullName, file.Length, file.LastWriteTimeUtc,
+            file.Extension.Equals(".mp4", StringComparison.OrdinalIgnoreCase)), root) { }
+
+    internal ClipItem(ClipFile file, string root)
+    {
+        string path = FullPath = file.Path;
+        SizeBytes = file.SizeBytes;
+        Created = file.CreatedUtc.ToLocalTime();
         Title = Path.GetFileNameWithoutExtension(path);
         IsScreenshot = Path.GetExtension(path).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg";
 
@@ -188,21 +208,24 @@ public static class ClipLibrary
     /// Все записи и скриншоты в папке (рекурсивно), новые первыми.
     /// Вызывать из фонового потока: на большой коллекции это тысячи FileInfo.
     /// </summary>
-    public static List<ClipItem> Scan(string root)
+    public static List<ClipItem> Scan(string root) => Scan(root, out _);
+
+    private static List<ClipItem> Scan(string root, out bool complete)
     {
+        complete = true;
         var list = new List<ClipItem>();
         try
         {
-            if (!Directory.Exists(root)) return list;
-            foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+            if (!Directory.Exists(root)) { complete = false; return list; }
+            foreach (var file in new DirectoryInfo(root).EnumerateFiles("*", SearchOption.AllDirectories))
             {
-                if (!ClipIndex.IsLibraryFile(file)) continue;
+                if (!ClipIndex.IsLibraryFile(file.FullName)) continue;
                 // Файл может исчезнуть между перечислением и FileInfo (автоочистка) —
                 // это не повод ронять весь список.
-                try { list.Add(new ClipItem(file, root)); } catch { }
+                try { list.Add(new ClipItem(file, root)); } catch { complete = false; }
             }
         }
-        catch (Exception ex) { Log.Warn("Library", $"Сканирование {root}: {ex.Message}"); }
+        catch (Exception ex) { complete = false; Log.Warn("Library", $"Сканирование {root}: {ex.Message}"); }
 
         list.Sort((a, b) => b.Created.CompareTo(a.Created));
         return list;
@@ -215,13 +238,16 @@ public static class ClipLibrary
     /// Вложенную папку скриншотов вторым проходом не обходим: иначе каждый снимок
     /// попал бы в список дважды.
     /// </summary>
-    public static List<ClipItem> ScanAll(string videoRoot, string? screenshotRoot)
+    public static List<ClipItem> ScanAll(string videoRoot, string? screenshotRoot) => ScanAll(videoRoot, screenshotRoot, out _);
+
+    public static List<ClipItem> ScanAll(string videoRoot, string? screenshotRoot, out bool complete)
     {
-        var list = Scan(videoRoot);
+        var list = Scan(videoRoot, out complete);
 
         if (!string.IsNullOrWhiteSpace(screenshotRoot) && !IsInside(screenshotRoot!, videoRoot))
         {
-            list.AddRange(Scan(screenshotRoot!));
+            list.AddRange(Scan(screenshotRoot!, out bool shotsComplete));
+            complete &= shotsComplete;
             list.Sort((a, b) => b.Created.CompareTo(a.Created));
         }
         return list;

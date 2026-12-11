@@ -137,6 +137,10 @@ public sealed class NativeArenaStorage : ArenaStorage
     private readonly object _gate = new();
     private readonly int[] _state;
     private int _resident;
+    // Включает старые арены, уже отсоединённые от захвата, но ещё живые
+    // из-за фоновой записи. Перекрывающиеся снимки не умножают счётчик.
+    private static long _allBytes;
+    internal static long AllBytes => Interlocked.Read(ref _allBytes);
 
     public NativeArenaStorage(long capacity) : base(capacity)
     {
@@ -200,6 +204,7 @@ public sealed class NativeArenaStorage : ArenaStorage
                     $"Система не выдала {ChunkBytes >> 20} МБ под буфер повтора " +
                     $"(ошибка {Marshal.GetLastWin32Error()})");
             _state[index] = preparing ? StateCommitting : StateReady;
+            Interlocked.Add(ref _allBytes, ChunkBytes);
             Interlocked.Increment(ref _resident);
             return at;
         }
@@ -223,6 +228,7 @@ public sealed class NativeArenaStorage : ArenaStorage
         if (_state[index] == StateFree) return;
         VirtualFree(_base + index * (nint)ChunkBytes, ChunkBytes, MemDecommit);
         _state[index] = StateFree;
+        Interlocked.Add(ref _allBytes, -ChunkBytes);
         Interlocked.Decrement(ref _resident);
     }
 
@@ -237,6 +243,7 @@ public sealed class NativeArenaStorage : ArenaStorage
                 Monitor.Wait(_gate, 100);
             if (at != IntPtr.Zero) VirtualFree(at, 0, MemRelease);
             Array.Clear(_state);
+            Interlocked.Add(ref _allBytes, -(long)_resident * ChunkBytes);
             Volatile.Write(ref _resident, 0);
         }
     }

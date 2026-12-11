@@ -111,7 +111,7 @@ public static class VideoEditor
             Math.Clamp(audioTrackIndex, 0, info.AudioTracks - 1);
         Log.Info("Editor", $"Точный экспорт {Path.GetFileName(input)}: {start} — {end}");
         return await VideoAssembly.RenderAsync([new VideoSegment(input, start, end, track)],
-            CreateOutputPath(input), ffmpeg, progress: progress, ct: ct);
+            CreateOutputPath(input), ffmpeg, progress: progress, ct: ct, forceRender: true);
     }
 
     internal static void ValidateRange(TimeSpan start, TimeSpan end)

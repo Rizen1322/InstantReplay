@@ -1173,7 +1173,20 @@ public partial class ClipEditorWindow : Window
             return;
         }
         if (_externalVideo || HasCuts) { await ExportAssemblyAsync(); return; }
-        await ExportAsync(SmartExportAsync, fast: false);
+        switch (CutMode.SelectedIndex)
+        {
+            case 1:
+                await ExportAsync((start, end, progress, ct) => VideoEditor.TrimLosslessAsync(
+                    _item.FullPath, start, end, _audioSelection, progress, ct, mixAudio: MixAudio), fast: true);
+                break;
+            case 2:
+                await ExportAsync((start, end, progress, ct) => VideoEditor.TrimPreciseAsync(
+                    _item.FullPath, start, end, _audioSelection, progress, ct, _ffmpeg), fast: false);
+                break;
+            default:
+                await ExportAsync(SmartExportAsync, fast: false);
+                break;
+        }
     }
 
     /// <summary>Сохранить игру и микрофон сведёнными: это требует нового звука.</summary>
@@ -1233,6 +1246,7 @@ public partial class ClipEditorWindow : Window
         ExportStatus.Text = "Сохраняю фрагмент…";
         ExportHint.Text = fast
             ? "Видео копируется без потери качества; исходный клип не меняется."
+            : CutMode.SelectedIndex == 2 ? "Перекодирую выбранные кадры. Это может занять время."
             : "Сохраняю кадр в кадр; исходный клип не меняется.";
         _exportCancellation = new CancellationTokenSource();
         SetExporting(true, fast);
@@ -1273,6 +1287,7 @@ public partial class ClipEditorWindow : Window
 
     private void SetExporting(bool value, bool fast)
     {
+        CutMode.IsEnabled = !value;
         ExportButton.IsEnabled = !value;
         AudioSegment.IsEnabled = !value;
         RemoveRangeButton.IsEnabled = AssemblyButton.IsEnabled = !value;

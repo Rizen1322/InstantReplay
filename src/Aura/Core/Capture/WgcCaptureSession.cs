@@ -119,7 +119,7 @@ internal sealed class WgcCaptureSession : IScreenCapture
             _framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
                 _winrtDevice,
                 DirectXPixelFormat.B8G8R8A8UIntNormalized,
-                PoolSizeFor(Height),
+                _poolSize = PoolSizeFor(Height),
                 _item.Size);
             _framePool.FrameArrived += OnFrameArrived;
 
@@ -278,6 +278,8 @@ internal sealed class WgcCaptureSession : IScreenCapture
         return true;
     }
 
+    private int _poolSize;
+
     private int PoolSizeFor(int height)
     {
         // Под тяжёлой игрой (RE4, 3D 87%) наша копия из буфера выполняется через
@@ -335,11 +337,35 @@ internal sealed class WgcCaptureSession : IScreenCapture
         }
     }
 
+    // В pull-режиме потребитель забирает только последнее изображение. Если
+    // WGC уже накопил очередь, не копируем её устаревшую часть на GPU.
+    // Ограничиваем цикл размером пула, чтобы не голодал потребитель.
+    private Direct3D11CaptureFrame? NextFrame(Direct3D11CaptureFramePool sender)
+    {
+        var current = sender.TryGetNextFrame();
+        if (current is null || !Encoding.PullPacing.Enabled) return current;
+        try
+        {
+            for (int i = 1; i < _poolSize; i++)
+            {
+                if (current.ContentSize.Width != Width || current.ContentSize.Height != Height) break;
+                var newer = sender.TryGetNextFrame();
+                if (newer is null) break;
+                var older = current;
+                current = newer;
+                older.Dispose();
+                Interlocked.Increment(ref _framesReceived);
+            }
+            return current;
+        }
+        catch { current.Dispose(); throw; }
+    }
+
     private void DrainFrames(Direct3D11CaptureFramePool sender)
     {
         while (true)
         {
-            using Direct3D11CaptureFrame? frame = sender.TryGetNextFrame();
+            using Direct3D11CaptureFrame? frame = NextFrame(sender);
             if (frame is null) return;
 
             if (frame.ContentSize.Width != Width || frame.ContentSize.Height != Height)
@@ -357,7 +383,7 @@ internal sealed class WgcCaptureSession : IScreenCapture
                 sender.Recreate(
                     _winrtDevice,
                     DirectXPixelFormat.B8G8R8A8UIntNormalized,
-                    PoolSizeFor(Height),
+                    _poolSize = PoolSizeFor(Height),
                     new SizeInt32 { Width = Width, Height = Height });
                 ReportFormatChange(previousWidth, previousHeight);
                 return;

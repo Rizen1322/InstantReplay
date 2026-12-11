@@ -37,6 +37,36 @@ public class AuraArenaBufferTests
         return buffer;
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Overlapping_replays_keep_press_time_and_survive_arena_change(bool reverse)
+    {
+        var buffer = Make(10, Megabit);
+        buffer.Add(Frame(Second, true, 256, 1));
+        var pressed = buffer.LatestDts!.Value;
+        buffer.Add(Frame(2 * Second, false, 256, 2));
+        using var first = buffer.PinReplay(10 * Second, pressed, out long a);
+        using var next = buffer.PinReplay(10 * Second, long.MaxValue, out long b);
+        Assert.Single(first);
+        Assert.Equal(2, next.Count);
+        Assert.Equal(first[0].Data, next[0].Data);
+        buffer.ReleaseSnapshot(reverse ? b : a);
+        Assert.True(buffer.GetMemoryStats().SnapshotBytes > 0);
+        buffer.ReleaseSnapshot(reverse ? a : b);
+        Assert.Equal(0, buffer.GetMemoryStats().SnapshotBytes);
+        Assert.Equal(512, buffer.TotalBytes);
+        using var old = buffer.PinReplay(Second, long.MaxValue, out long c);
+        buffer.Clear();
+        buffer.Add(Frame(3 * Second, true, 100, 3));
+        using var current = buffer.PinReplay(Second, long.MaxValue, out long d);
+        buffer.ReleaseSnapshot(c);
+        AssertPattern(old[0], 1);
+        Assert.Equal(100, buffer.GetMemoryStats().SnapshotBytes);
+        buffer.ReleaseSnapshot(d);
+        buffer.Release();
+    }
+
     [Fact]
     public void РасчётДлиныНеОбещаетБольшеЧемВмещаетАрена()
     {

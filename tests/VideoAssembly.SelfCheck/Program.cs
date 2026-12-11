@@ -55,6 +55,14 @@ string blueHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(blue)));
 var redInfo = await VideoAssembly.ReadInfoAsync(red);
 Require(redInfo.Width == 320 && redInfo.Height == 180 && Math.Abs(redInfo.Duration.TotalSeconds - 3) < 0.1, "Input probe wrong");
 VideoSegment[] parts = [new(red, TimeSpan.FromSeconds(0.5), TimeSpan.FromSeconds(1.5)), new(blue, TimeSpan.Zero, TimeSpan.FromSeconds(1.5)), new(red, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2.5))];
+foreach (bool copyOnly in new[] { true, false })
+{
+    string modeFile = await VideoAssembly.RenderAsync([parts[0]], Path.Combine(root, copyOnly ? "copy.mp4" : "precise.mp4"),
+        copyOnly: copyOnly, forceRender: !copyOnly);
+    var info = await VideoAssembly.ReadInfoAsync(modeFile);
+    Require(Math.Abs(info.Duration.TotalSeconds - 1) < 0.15 && info.AudioTracks > 0, $"Export mode {copyOnly}: {info}");
+    Console.WriteLine($"PASS: explicit {(copyOnly ? "copy" : "precise")} export with audio, duration {info.Duration}");
+}
 string rendered = await VideoAssembly.RenderAsync(parts, Path.Combine(root, "assembled.mp4"));
 var result = await VideoAssembly.ReadInfoAsync(rendered);
 Require(Math.Abs(result.Duration.TotalSeconds - 3) < 0.15, "Output duration differs from sum of selected ranges: " + result.Duration);

@@ -36,6 +36,7 @@
     <Compile Include="..\..\src\Aura\Core\Hotkeys\HotkeyParser.cs" Link="App\HotkeyParser.cs" />
     <Compile Include="..\..\src\Aura\Core\Hotkeys\HotkeyConflicts.cs" Link="App\HotkeyConflicts.cs" />
     <Compile Include="..\..\src\Aura\Core\Settings\AppSettings.cs" Link="App\AppSettings.cs" />
+    <Compile Include="..\..\src\Aura\Core\Storage\ClipProtection.cs" Link="App\ClipProtection.cs" />
     <Compile Include="..\..\src\Aura\Core\Storage\ByteSize.cs" Link="App\ByteSize.cs" />
     <Compile Include="..\..\src\Aura\Core\Storage\ClipIndex.cs" Link="App\ClipIndex.cs" />
     <Compile Include="..\..\src\Aura\Core\Storage\FileNaming.cs" Link="App\FileNaming.cs" />

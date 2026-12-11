@@ -16,7 +16,16 @@ namespace Aura.Views;
 public partial class ClipsPage : PageBase
 {
     private List<ClipItem> _all = [];
-    private CancellationTokenSource? _thumbs;
+    private sealed record ClipRow(string? Title, string? Subtitle, ClipItem[] Items)
+    {
+        public Visibility HeaderVisibility => Title == null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private int _columns;
+    private bool _changingFilter, _loadingThumbs, _reloadInProgress;
+    private readonly HashSet<ItemsControl> _rows = [];
+    private readonly Queue<ClipItem> _decoded = new();
+    private readonly System.Windows.Threading.DispatcherTimer _searchDelay = new() { Interval = TimeSpan.FromMilliseconds(120) };
     private bool _loaded;
     private int _reloadVersion;
 
@@ -49,31 +58,38 @@ public partial class ClipsPage : PageBase
     public ClipsPage()
     {
         InitializeComponent();
+        Groups.AddHandler(ButtonBase.ClickEvent, new RoutedEventHandler(Card_Click));
+        Groups.AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler(Card_ContextMenuOpening));
+        Groups.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler((_, _) => ScheduleThumbs()));
+        Groups.SizeChanged += (_, _) => { if (_loaded && ColumnCount != _columns) BuildRows(); };
+        _searchDelay.Tick += (_, _) => { _searchDelay.Stop(); Render(); };
         SearchBox.IsKeyboardFocusWithinChanged += (_, _) => UpdateSearchHint();
         // Прокрутку ищем именно в Loaded: OnShown зовётся сразу после присвоения
         // содержимого окну, когда визуального дерева над страницей ещё нет и
         // подниматься к ScrollViewer просто не по чему.
+        Action onProtection = () => { if (_loaded) Render(); };
         Action onLibraryChanged = () => Dispatcher.BeginInvoke(() => _ = ReloadAsync());
         Action<string> onClipAdded = path => Dispatcher.BeginInvoke(() => InsertClip(path));
         Action<ClipItem> onSelectRequested = clip => Dispatcher.BeginInvoke(() => ToggleSelection(clip));
         bool hookedWindowClose = false;
         Loaded += (_, _) =>
         {
-            if (!_loaded) _ = ReloadAsync();
+            if (!_loaded && !_reloadInProgress) _ = ReloadAsync();
             HookScroll();
             if (!hookedWindowClose && Window.GetWindow(this) is { } window)
             {
                 hookedWindowClose = true;
                 window.Closed += (_, _) =>
                 {
-                    _thumbs?.Cancel();
                     ClipCommands.LibraryChanged -= onLibraryChanged;
+                    ClipCommands.ProtectionChanged -= onProtection;
                     ClipCommands.ClipAdded -= onClipAdded;
                     ClipCommands.SelectRequested -= onSelectRequested;
                 };
             }
         };
         ClipCommands.LibraryChanged += onLibraryChanged;
+        ClipCommands.ProtectionChanged += onProtection;
         ClipCommands.ClipAdded += onClipAdded;
         ClipCommands.SelectRequested += onSelectRequested;
         SizeChanged += (_, _) => { UpdateBarLayout(); UpdateSelectionBarOffset(); };
@@ -81,7 +97,7 @@ public partial class ClipsPage : PageBase
 
     public override void OnShown()
     {
-        if (!_loaded) _ = ReloadAsync();
+        if (!_loaded && !_reloadInProgress) _ = ReloadAsync();
         HookScroll();
 
         // Клавиши вешаем на окно и снимаем при уходе: у страницы своего фокуса нет,
@@ -154,7 +170,6 @@ public partial class ClipsPage : PageBase
 
     public override void OnHidden()
     {
-        _thumbs?.Cancel();
         if (Window.GetWindow(this) is Window window) window.PreviewKeyDown -= Keys_Down;
     }
 
@@ -165,8 +180,34 @@ public partial class ClipsPage : PageBase
         int version = ++_reloadVersion;
         var s = Services.Settings.Current;
         string root = s.SaveRootPath, shots = s.ScreenshotFolder;
-        var clips = await Task.Run(() => ClipLibrary.ScanAll(root, shots));
+        _reloadInProgress = true;
+        // Быстрый первый показ из готового индекса. Его нельзя считать
+        // полным (отдельная папка скриншотов, сетевое хранилище), ниже сверка.
+        if (!_loaded)
+        {
+            var cached = await Task.Run(() => Services.Storage.LibrarySnapshot(root)
+                .OrderByDescending(f => f.CreatedUtc).Select(f => new ClipItem(f, root)).ToList());
+            if (version != _reloadVersion) return;
+            if (cached.Count != 0)
+            {
+                _all = cached;
+                _loaded = true;
+                FillGameFilter();
+                Render();
+            }
+        }
+        bool complete = false;
+        var clips = await Task.Run(() => ClipLibrary.ScanAll(root, shots, out complete));
         if (version != _reloadVersion) return;
+        _reloadInProgress = false;
+        var existing = new Dictionary<string, ClipItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in _all) existing[item.FullPath] = item;
+        for (int i = 0; i < clips.Count; i++)
+        {
+            var clip = clips[i];
+            if (existing.TryGetValue(clip.FullPath, out var old) && old.Created == clip.Created &&
+                old.SizeBytes == clip.SizeBytes && old.Game == clip.Game) clips[i] = old;
+        }
         _all = clips;
         _loaded = true;
 
@@ -175,6 +216,7 @@ public partial class ClipsPage : PageBase
 
         // Свежий список — лучший момент для уборки кэша: всё, чего в нём нет,
         // осталось от записей, удалённых автоочисткой или мимо приложения.
+        if (!complete) return;
         var snapshot = _all.ToList();
         _ = Task.Run(() => ClipThumbnails.PruneOrphans(snapshot));
     }
@@ -238,6 +280,13 @@ public partial class ClipsPage : PageBase
 
     private void FillGameFilter()
     {
+        _changingFilter = true;
+        try { RebuildFilter(); }
+        finally { _changingFilter = false; }
+    }
+
+    private void RebuildFilter()
+    {
         string? previous = (GameFilter.SelectedItem as ComboBoxItem)?.Content?.ToString();
         GameFilter.Items.Clear();
         GameFilter.Items.Add(new ComboBoxItem { Content = "Все игры" });
@@ -252,8 +301,7 @@ public partial class ClipsPage : PageBase
 
     private void Render()
     {
-        _thumbs?.Cancel();
-        Groups.Children.Clear();
+
 
         var items = Filtered();
         _shown = items;
@@ -266,6 +314,7 @@ public partial class ClipsPage : PageBase
         EmptyState.Visibility = items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         if (items.Count == 0)
         {
+            Groups.ItemsSource = null;
             bool filtered = _all.Count > 0;
             EmptyTitle.Text = filtered ? "Ничего не найдено" : "Здесь пока пусто";
             EmptyHint.Text = filtered
@@ -274,53 +323,71 @@ public partial class ClipsPage : PageBase
             return;
         }
 
-        foreach (var group in ClipLibrary.GroupByDate(items))
-        {
-            var header = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(2, 6, 0, 10) };
-            header.Children.Add(new TextBlock
-            {
-                Text = group.Title,
-                FontFamily = (FontFamily)FindResource("DispFont"),
-                FontSize = 14.5,
-                FontWeight = FontWeights.SemiBold
-            });
-            header.Children.Add(new TextBlock
-            {
-                Text = group.Subtitle,
-                Style = (Style)FindResource("Caption3"),
-                Margin = new Thickness(9, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Bottom
-            });
-            Groups.Children.Add(header);
-
-            var grid = new ItemsControl
-            {
-                ItemsSource = group.Items,
-                ItemTemplate = (DataTemplate)FindResource("ClipCard"),
-                ItemsPanel = (ItemsPanelTemplate)FindResource("ClipGridPanel")
-            };
-            grid.AddHandler(ButtonBase_ClickEvent, new RoutedEventHandler(Card_Click));
-            grid.AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler(Card_ContextMenuOpening));
-            Groups.Children.Add(grid);
-        }
-
-        _thumbs = new CancellationTokenSource();
-        _ = LoadThumbnailsAsync(items, _thumbs.Token);
+        BuildRows();
     }
 
-    private static readonly RoutedEvent ButtonBase_ClickEvent = System.Windows.Controls.Primitives.ButtonBase.ClickEvent;
+    private int ColumnCount => Math.Max(1, (int)((Groups.ActualWidth - SystemParameters.VerticalScrollBarWidth) / 222));
 
-    /// <summary>
-    /// Кадры грузятся по очереди: у поставщика миниатюр своя очередь на два
-    /// запроса, и залп из сотни заявок он просто отбросил бы.
-    /// </summary>
-    private static async Task LoadThumbnailsAsync(List<ClipItem> items, CancellationToken token)
+    // Виртуализируем строки, а не даты: даже тысяча клипов за один день
+    // не должна порождать тысячу WPF-карточек. Выделение хранится в ClipItem.
+    private void BuildRows()
     {
-        foreach (var item in items)
+        _columns = ColumnCount;
+        var rows = new List<ClipRow>();
+        foreach (var group in ClipLibrary.GroupByDate(_shown))
         {
-            if (token.IsCancellationRequested) return;
-            try { await ClipThumbnails.LoadAsync(item); } catch { }
+            bool first = true;
+            foreach (var items in group.Items.Chunk(_columns))
+            {
+                rows.Add(new ClipRow(first ? group.Title : null, first ? group.Subtitle : null, items));
+                first = false;
+            }
         }
+        Groups.ItemsSource = rows;
+    }
+
+    private void Row_Loaded(object sender, RoutedEventArgs e)
+    {
+        _rows.Add((ItemsControl)sender);
+        ScheduleThumbs();
+    }
+
+    private void Row_Unloaded(object sender, RoutedEventArgs e) => _rows.Remove((ItemsControl)sender);
+    private void Row_Changed(object sender, DependencyPropertyChangedEventArgs e) => ScheduleThumbs();
+
+    // После каждого await снова выбираем ближайшую к центру строку. При
+    // прокрутке не остаётся очереди запросов от давно исчезнувших карточек.
+    private async void ScheduleThumbs()
+    {
+        if (_loadingThumbs) return;
+        _loadingThumbs = true;
+        try
+        {
+            await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
+            while (IsVisible)
+            {
+                var item = _rows.Where(r => r.IsVisible && r.DataContext is ClipRow && Groups.IsAncestorOf(r))
+                    .OrderBy(r => Math.Abs(r.TranslatePoint(new Point(0, r.ActualHeight / 2), Groups).Y - Groups.ActualHeight / 2))
+                    .SelectMany(r => ((ClipRow)r.DataContext).Items).FirstOrDefault(i => !i.ThumbRequested);
+                if (item == null) break;
+                await ClipThumbnails.LoadAsync(item);
+                if (!item.ThumbRequested) { await Task.Delay(100); continue; }
+                if (item.Thumbnail == null) continue;
+                _decoded.Enqueue(item);
+                var gc = GC.GetGCMemoryInfo();
+                int limit = gc.MemoryLoadBytes > gc.HighMemoryLoadThresholdBytes * 0.9 ? 64 : 160;
+                // На большом окне нельзя вытеснять видимую строку по кругу.
+                limit = Math.Max(limit, _rows.Count * _columns);
+                while (_decoded.Count > limit)
+                {
+                    var old = _decoded.Dequeue();
+                    old.Thumbnail = null;
+                    old.ThumbRequested = false;
+                }
+            }
+        }
+        catch (Exception ex) { Core.Logging.Log.Warn("Library", $"Миниатюры: {ex.Message}"); }
+        finally { _loadingThumbs = false; }
     }
 
     private List<ClipItem> Filtered()
@@ -330,6 +397,7 @@ public partial class ClipsPage : PageBase
         int type = TypeFilter.SelectedIndex;
         if (type == 1) items = items.Where(i => !i.IsScreenshot);
         else if (type == 2) items = items.Where(i => i.IsScreenshot);
+        else if (type == 3) items = items.Where(i => i.IsProtected);
 
         if (GameFilter.SelectedIndex > 0 && GameFilter.SelectedItem is ComboBoxItem game)
             items = items.Where(i => i.Game == (string?)game.Content);
@@ -352,9 +420,38 @@ public partial class ClipsPage : PageBase
 
     // ---------------- Действия ----------------
 
+    private async void Recover_Click(object sender, RoutedEventArgs e)
+    {
+        var button = (Button)sender;
+        button.IsEnabled = false;
+        string root = Services.Settings.Current.SaveRootPath;
+        try
+        {
+            var pending = await Task.Run(() => ClipRecovery.AsUser(() => ClipRecovery.Find(root)));
+            if (pending.Count == 0) Dialogs.Say("Восстановление", "Незавершённых записей не найдено.");
+            foreach (var file in pending)
+            {
+                var times = await Task.Run(() => ClipRecovery.AsUser(() => Core.Saving.Mp4.Mp4Trim.ReadTrackTimings(file.Path)));
+                double seconds = times.FirstOrDefault(t => !t.Audio)?.MediaDurationSeconds ?? 0;
+                string duration = seconds is > 0 and < 8640000 ? $" · около {TimeSpan.FromSeconds(seconds):g}" : "";
+                if (!Dialogs.Ask("Незавершённая запись", $"{Path.GetFileName(file.Path)}\n{ByteSize.Format(file.Bytes)}{duration}\n" +
+                    "Восстановить целые кадры? Для ремонта нужна свободная память на диске. Отмена оставит файл на потом.", "Восстановить")) continue;
+                string? result = await Task.Run(() => ClipRecovery.AsUser(() => ClipRecovery.Restore(file)));
+                if (result == null) Dialogs.Say("Не удалось восстановить", "Нет целых фрагментов. Исходный файл оставлен на диске.");
+                else
+                {
+                    ClipCommands.RegisterSavedVideo(result);
+                    Dialogs.Say("Запись восстановлена", result);
+                }
+            }
+        }
+        catch (Exception ex) { Dialogs.Say("Восстановление", ex.Message); }
+        finally { button.IsEnabled = true; }
+    }
+
     private void Filter_Changed(object sender, SelectionChangedEventArgs e)
     {
-        if (!_loaded) return;
+        if (!_loaded || _changingFilter) return;
         Render();
     }
 
@@ -369,8 +466,9 @@ public partial class ClipsPage : PageBase
     private void Search_Changed(object sender, TextChangedEventArgs e)
     {
         UpdateSearchHint();
-        if (!_loaded) return;
-        Render();
+        if (!_loaded || _changingFilter) return;
+        _searchDelay.Stop();
+        _searchDelay.Start();
     }
 
     private void Refresh_Click(object sender, RoutedEventArgs e) => _ = ReloadAsync();

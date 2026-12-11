@@ -87,7 +87,7 @@ public static partial class VideoAssembly
 
     public static async Task<string> RenderAsync(IReadOnlyList<VideoSegment> segments, string output,
         string? ffmpeg = null, int? targetMegabytes = null, IProgress<double>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, bool forceRender = false, bool copyOnly = false)
     {
         if (segments.Count == 0) throw new ArgumentException("Добавьте хотя бы один фрагмент.");
         foreach (var segment in segments) segment.Validate();
@@ -100,7 +100,7 @@ public static partial class VideoAssembly
         string temp = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(output)!, $".aura-assembly-{Guid.NewGuid():N}.part.mp4");
         try
         {
-            bool tryRemux = segments.Count == 1;
+            bool tryRemux = !forceRender && segments.Count == 1;
             if (tryRemux && targetMegabytes is int estLimit)
             {
                 var info = await ReadInfoAsync(segments[0].Path, ct);
@@ -114,7 +114,7 @@ public static partial class VideoAssembly
                 try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
                 copied = false;
             }
-            if (!copied && segments.Count > 1 && await CanTryFastConcatAsync(segments, targetMegabytes, ct))
+            if (!forceRender && !copied && segments.Count > 1 && await CanTryFastConcatAsync(segments, targetMegabytes, ct))
             {
                 copied = await TryConcatAsync(segments, temp, progress, ct);
                 if (copied && targetMegabytes is int concatLimit && new FileInfo(temp).Length > concatLimit * 1024L * 1024L)
@@ -123,6 +123,8 @@ public static partial class VideoAssembly
                     copied = false;
                 }
             }
+            if (!copied && copyOnly)
+                throw new NotSupportedException("Эти отрезки нельзя скопировать без потерь. Выберите «Авто» или «Точный».");
             if (!copied && ffmpeg is not null && await UndecodableCodecAsync(segments, ffmpeg, ct) is string codec)
             {
                 // Минимальный ffmpeg не умеет, например, AV1 (запись Aura на RTX 40):

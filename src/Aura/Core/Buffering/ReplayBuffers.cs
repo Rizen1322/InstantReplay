@@ -40,6 +40,7 @@ public sealed class AudioSnapshot
     public bool IsEmpty => _tracks.Values.All(t => t.Frames.Count == 0);
 
     public int FrameCount => _tracks.Values.Sum(t => t.Frames.Count);
+    internal long PayloadBytes => _tracks.Values.Sum(t => t.Frames.Sum(f => (long)f.Length));
 }
 
 /// <summary>

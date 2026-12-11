@@ -162,6 +162,7 @@ public partial class ClipEditorWindow
         };
         if (picker.ShowDialog(this) != true) return;
         await ExportAsync((_, _, progress, ct) => VideoAssembly.RenderAsync(segments, picker.FileName, _ffmpeg,
-            progress: progress, ct: ct), fast: false);
+            progress: progress, ct: ct, forceRender: CutMode.SelectedIndex == 2, copyOnly: CutMode.SelectedIndex == 1),
+            fast: CutMode.SelectedIndex == 1);
     }
 }

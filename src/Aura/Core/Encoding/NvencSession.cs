@@ -219,6 +219,11 @@ internal sealed partial class NvencSession : INvencSession
         return new NvencSession(session, applied);
     }
 
+    // Обновляется потоком выдачи без контекстного замка D3D11. Watchdog
+    // различает зависший вызов Get и отсутствие новых попыток чтения.
+    private long _lastPoll, _lastReturn, _timeouts;
+    private int _pollThread, _pollResult;
+
     public int FreeSlotCount => _session == IntPtr.Zero ? 0 : FreeSlots(_session);
 
     /// <summary>Сколько кадров отправлено и ещё не забрано.</summary>
@@ -234,7 +239,12 @@ internal sealed partial class NvencSession : INvencSession
             var buffer = new byte[8192];
             int n;
             fixed (byte* p = buffer) n = TraceNative(session, p, buffer.Length);
-            return System.Text.Encoding.UTF8.GetString(buffer, 0, Math.Clamp(n, 0, buffer.Length)).TrimEnd();
+            long now = Environment.TickCount64;
+            long poll = Interlocked.Read(ref _lastPoll), returned = Interlocked.Read(ref _lastReturn);
+            string Age(long tick) => tick == 0 ? "нет" : $"{now - tick} мс назад";
+            return $"Get: поток CLR {Volatile.Read(ref _pollThread)}, вход {Age(poll)}, выход {Age(returned)}, " +
+                $"код {Volatile.Read(ref _pollResult)}, подряд без данных {Interlocked.Read(ref _timeouts)}\n" +
+                System.Text.Encoding.UTF8.GetString(buffer, 0, Math.Clamp(n, 0, buffer.Length)).TrimEnd();
         }
     }
 
@@ -314,7 +324,13 @@ internal sealed partial class NvencSession : INvencSession
 
     public (ArraySegment<byte> Data, long Pts, int PictureType)? TryGet(uint timeoutMs)
     {
+        Volatile.Write(ref _pollThread, Environment.CurrentManagedThreadId);
+        Interlocked.Exchange(ref _lastPoll, Environment.TickCount64);
         int result = Get(_session, timeoutMs, out IntPtr data, out int size, out long pts, out int type);
+        Volatile.Write(ref _pollResult, result);
+        Interlocked.Exchange(ref _lastReturn, Environment.TickCount64);
+        if (result == 0) Interlocked.Increment(ref _timeouts);
+        else Interlocked.Exchange(ref _timeouts, 0);
         if (result == 2)
         {
             // Кадр цел, но NVENC не отпустил буфер выхода или вход: слот больше
