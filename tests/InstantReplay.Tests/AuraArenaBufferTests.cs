@@ -37,6 +37,54 @@ public class AuraArenaBufferTests
         return buffer;
     }
 
+    [Fact]
+    public void Published_short_clip_resets_entire_replay_but_failed_save_keeps_it()
+    {
+        var buffer = Make(10, Megabit);
+        buffer.Add(Frame(Second, true, 100, 1));
+        buffer.Add(Frame(3 * Second, true, 100, 2));
+        buffer.Add(Frame(4 * Second, false, 100, 3));
+        using var failed = buffer.PinReplay(Second, long.MaxValue, out long a);
+        buffer.ReleaseSnapshot(a);
+        Assert.Equal(3 * Second, buffer.BufferedDurationTicks);
+        using var saved = buffer.PinReplay(Second, long.MaxValue, out long b);
+        Assert.Equal(2, saved.Count);
+        buffer.CommitReplay(b);
+        Assert.Equal(0, buffer.BufferedDurationTicks);
+        Assert.Null(buffer.LatestDts);
+        buffer.ReleaseSnapshot(b);
+        Assert.Equal(0, buffer.TotalBytes);
+        buffer.Add(Frame(5 * Second, false, 100, 4));
+        Assert.Null(buffer.LatestDts);
+        buffer.Release();
+    }
+
+    [Fact]
+    public void Published_clip_keeps_new_GOP_and_protects_queued_snapshots()
+    {
+        var buffer = Make(10, Megabit);
+        buffer.Add(Frame(Second, true, 100, 1));
+        using var first = buffer.PinReplay(10 * Second, long.MaxValue, out long a);
+        buffer.Add(Frame(2 * Second, false, 100, 2));
+        buffer.Add(Frame(3 * Second, true, 100, 3));
+        using var queued = buffer.PinReplay(10 * Second, long.MaxValue, out long b);
+        buffer.Add(Frame(4 * Second, false, 100, 4));
+        buffer.CommitReplay(a);
+        buffer.ReleaseSnapshot(a);
+        Assert.Equal(Second, buffer.BufferedDurationTicks);
+        using var next = buffer.PinReplay(10 * Second, long.MaxValue, out long c);
+        Assert.Equal(2, next.Count);
+        AssertPattern(next[0], 3);
+        AssertPattern(queued[0], 1);
+        buffer.Add(Frame(5 * Second, true, 100, 5));
+        buffer.CommitReplay(b);
+        buffer.ReleaseSnapshot(b);
+        buffer.ReleaseSnapshot(c);
+        Assert.Equal(100, buffer.TotalBytes);
+        Assert.Equal(5 * Second, buffer.LatestDts);
+        buffer.Release();
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -60,7 +108,9 @@ public class AuraArenaBufferTests
         buffer.Clear();
         buffer.Add(Frame(3 * Second, true, 100, 3));
         using var current = buffer.PinReplay(Second, long.MaxValue, out long d);
+        buffer.CommitReplay(c);
         buffer.ReleaseSnapshot(c);
+        Assert.Equal(3 * Second, buffer.LatestDts);
         AssertPattern(old[0], 1);
         Assert.Equal(100, buffer.GetMemoryStats().SnapshotBytes);
         buffer.ReleaseSnapshot(d);

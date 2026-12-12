@@ -198,6 +198,9 @@ public sealed partial class ReplayEngine
         long clipStart = video[0].PtsTicks;
         long clipEnd = lastPts + Math.Max(0, video[video.Count - 1].DurationTicks);
 
+        // Начинаем новый GOP сразу, не теряя время ожидания AAC и диска.
+        // До успешной публикации старый повтор остаётся доступен для повтора попытки.
+        _pipeline.Encoder?.RequestKeyframe();
         var partBeforeGap = ClaimRescued(wanted);
         QueueSave(Math.Max(seconds, 1), account =>
         {
@@ -214,6 +217,7 @@ public sealed partial class ReplayEngine
                     Log.Info("Saver", $"До записи: {saveClock.ElapsedMilliseconds} мс с начала обработки сохранения, " +
                                       $"снимок видео {snapshotMs} мс, ожидание/снимок AAC {audioMs} мс; файл {file}");
                     string published = SaveWithRescue(file, video, videoFormat, audio, audioTracks);
+                    _videoBuffer.CommitReplay(snapshotToken);
                     _storage.RegisterSaved(published);
                     VerifyPublished(published, (clipEnd - clipStart) / (double)TimeSpan.TicksPerSecond, audioTracks.Count);
                     // ГРУППА ОБЯЗАНА ОСТАВАТЬСЯ "stats": обработчик групп video/audio/replay

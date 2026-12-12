@@ -139,7 +139,8 @@ public sealed class ReplayVideoBuffer
     private long _reservedToken;
     // Перекрывающиеся клипы делят байты одной арены. До возврата последнего
     // токена не вытесняем голову; новая арена не наследует старые токены.
-    private readonly HashSet<long> _sharedTokens = [];
+    private readonly Dictionary<long, long> _sharedTokens = []; // токен → последний DTS снимка
+    private long _retiredBytes; // вне шкалы, но ещё нужны параллельным сохранениям
     public long? LatestDts { get { lock (_sync) return _ringCount > 0 ? At(_ringCount - 1).DtsTicks : null; } }
     private long _nextToken = 1;
 
@@ -738,8 +739,8 @@ public sealed class ReplayVideoBuffer
 
             if (shared)
             {
-                _sharedTokens.Add(token = _nextToken++);
-                _reservedStart = At(0).Offset;
+                if (_sharedTokens.Count == 0) _reservedStart = At(0).Offset;
+                _sharedTokens.Add(token = _nextToken++, newest);
                 _reserved = _used;
                 return result;
             }
@@ -762,6 +763,25 @@ public sealed class ReplayVideoBuffer
     }
 
     /// <summary>
+    /// Только после публикации файла убираем из повтора всё до конца снимка.
+    /// Пока диск писал, в кольцо могли поступить уже новые независимые GOP.
+    /// Снимки в очереди продолжают читать свои байты до возврата токенов.
+    /// </summary>
+    public void CommitReplay(long token)
+    {
+        lock (_sync)
+        {
+            if (!_sharedTokens.TryGetValue(token, out long throughDts)) return;
+            while (_ringCount > 0 && (At(0).DtsTicks <= throughDts || !At(0).IsKeyframe))
+            {
+                _retiredBytes += At(0).Total;
+                _ringHead = (_ringHead + 1) & (_ring.Length - 1);
+                _ringCount--;
+            }
+        }
+    }
+
+    /// <summary>
     /// Вернуть буферу место, занятое снимком: файл записан, кадры больше не нужны.
     /// Чужой или повторный токен игнорируется.
     /// </summary>
@@ -772,7 +792,8 @@ public sealed class ReplayVideoBuffer
             if (_sharedTokens.Remove(token))
             {
                 if (_sharedTokens.Count != 0) return;
-                // Эти кадры по-прежнему в кольце и уже учтены в _used.
+                _used -= _retiredBytes;
+                _retiredBytes = 0;
             }
             else
             {
@@ -851,6 +872,7 @@ public sealed class ReplayVideoBuffer
         _reservedStart = 0;
         _reservedToken = 0;
         _sharedTokens.Clear();
+        _retiredBytes = 0;
         _lastHeadChunk = -1;
         _lastTailChunk = -1;
         _awaitKeyframe = false;
