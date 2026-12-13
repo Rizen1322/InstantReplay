@@ -69,7 +69,7 @@
                 <ItemsControl.Template>
                     <ControlTemplate TargetType="ItemsControl">
                         <ScrollViewer CanContentScroll="True" VerticalScrollBarVisibility="Auto"
-                                      HorizontalScrollBarVisibility="Disabled" Padding="0,0,0,80">
+                                      HorizontalScrollBarVisibility="Disabled">
                             <ItemsPresenter/>
                         </ScrollViewer>
                     </ControlTemplate>
@@ -90,6 +90,22 @@
                                     <ItemsPanelTemplate><WrapPanel Orientation="Horizontal" ItemWidth="222"/></ItemsPanelTemplate>
                                 </ItemsControl.ItemsPanel>
                             </ItemsControl>
+                            <!-- Запас под панель прокручивается вместе с последним рядом. -->
+                            <Grid MinHeight="80">
+                                <Grid.Style>
+                                    <Style TargetType="Grid">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsLast}" Value="True">
+                                                <Setter Property="Visibility" Value="Visible"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Grid.Style>
+                                <Border Height="{Binding ActualHeight, ElementName=SelectionBar, Mode=OneWay}"
+                                        Visibility="{Binding Visibility, ElementName=SelectionBar}"
+                                        Margin="0,8,0,18"/>
+                            </Grid>
                         </StackPanel>
                     </DataTemplate>
                 </ItemsControl.ItemTemplate>

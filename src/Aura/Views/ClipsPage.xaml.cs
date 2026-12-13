@@ -19,6 +19,7 @@ public partial class ClipsPage : PageBase
     private sealed record ClipRow(string? Title, string? Subtitle, ClipItem[] Items)
     {
         public Visibility HeaderVisibility => Title == null ? Visibility.Collapsed : Visibility.Visible;
+        public bool IsLast { get; init; }
     }
 
     private int _columns;
@@ -343,6 +344,7 @@ public partial class ClipsPage : PageBase
                 first = false;
             }
         }
+        if (rows.Count > 0) rows[^1] = rows[^1] with { IsLast = true };
         Groups.ItemsSource = rows;
     }
 
