@@ -168,7 +168,7 @@ public sealed partial class ReplayEngine
         if (cap is not null && GpuInfo.Usage(cap.D3DDevice) is { } vram)
         {
             string verdict = vram.UsedMb > vram.BudgetMb ? " — БЮДЖЕТ ПРЕВЫШЕН" : "";
-            Log.Info("Engine", $"Видеопамять: занято {vram.UsedMb} из {vram.BudgetMb} МБ бюджета{verdict}");
+            Log.Info("Engine", $"Видеопамять процесса Aura: занято {vram.UsedMb} из {vram.BudgetMb} МБ бюджета{verdict}");
 
         }
 
@@ -425,8 +425,57 @@ public sealed partial class ReplayEngine
     /// </summary>
     private const double ProbeMinWindowSeconds = 0.25;
 
+    // Игра может дёргаться даже при ровных 60 кадрах/с в файле. Снимаем
+    // короткие окна независимо от провалов записи, включая хвост перед выключением.
+    private Hardware.GpuEngineLoad? _adapterLoad;
+    private long _performanceStart, _performanceEncoded;
+
+    private void LogPerformance(long now)
+    {
+        var pipeline = _pipeline;
+        if (_performanceStart == 0 || pipeline.Capture is not { } cap || pipeline.Encoder is not { } enc) return;
+        double seconds = System.Diagnostics.Stopwatch.GetElapsedTime(_performanceStart, now).TotalSeconds;
+        if (seconds <= 0) return;
+        long encoded = Interlocked.Read(ref enc.FramesEncoded);
+        double fps = (encoded - _performanceEncoded) / seconds;
+        _performanceStart = now;
+        _performanceEncoded = encoded;
+        var publish = pipeline.CapturePublishTime.Take();
+        var pool = pipeline.GpuTimer?.TakePoolCopyTime() ?? default;
+        var queue = enc.TakeQueuePerformance();
+        string memory = GpuInfo.Usage(cap.D3DDevice) is { } v ? $"{v.UsedMb}/{v.BudgetMb} МБ" : "н/д";
+        string gpu = _adapterLoad?.SampleAdapter() ?? "GPU нет данных";
+        static string Timing(LatencyStats.Summary s) => s.Count == 0 ? "н/д" : $"{s.P95:F2}/{s.Max:F2}";
+        Log.Info("Performance", $"{_captureBackend} #{pipeline.Id}, {seconds:F1} с, " +
+            $"копий/с {publish.Count / seconds:F1}, запись {fps:F1} к/с | {gpu}, Aura/бюджет {memory} | " +
+            $"p95/макс мс: публикация CPU {Timing(publish)}, копия после NV12/P010 GPU {Timing(pool)} ({pool.Count}), " +
+            $"ожидание в очереди {Timing(queue.Wait)} | очередь {queue.Depth}/{enc.MaxQueue}, старейший {queue.OldestMs:F1} мс");
+    }
+
+    private void TryLogPerformance(long now)
+    {
+        try { LogPerformance(now); }
+        catch (Exception ex) { Log.Warn("Performance", ex.Message); }
+    }
+
+    private void FinishPerformanceProbe()
+    {
+        TryLogPerformance(System.Diagnostics.Stopwatch.GetTimestamp());
+        _performanceStart = 0;
+        _adapterLoad?.Dispose();
+        _adapterLoad = null;
+    }
+
     private void StartCaptureProbe()
     {
+        if (_pipeline.Capture is { } capture && GpuInfo.Of(capture.D3DDevice) is { } adapter)
+            _adapterLoad = new Hardware.GpuEngineLoad(adapter.Luid);
+        // Пока запускались звук и счётчики PDH, видеопоток уже мог выдать кадры.
+        _pipeline.CapturePublishTime.Take();
+        _pipeline.GpuTimer?.TakePoolCopyTime();
+        _pipeline.Encoder?.TakeQueuePerformance();
+        _performanceEncoded = _pipeline.Encoder is { } encoder ? Interlocked.Read(ref encoder.FramesEncoded) : 0;
+        _performanceStart = System.Diagnostics.Stopwatch.GetTimestamp();
         _probeEpisode = false;
         _probeQuiet = 0;
         _probeRecv = _probeEnc = _probeReq = _probeDrop = _probeDup = 0;
@@ -479,6 +528,9 @@ public sealed partial class ReplayEngine
             long fpsReq = PerSecond(dReq, sampleSeconds);
             long fpsDrop = PerSecond(dDrop, sampleSeconds);
             long fpsDup = PerSecond(dDup, sampleSeconds);
+
+            if (System.Diagnostics.Stopwatch.GetElapsedTime(_performanceStart, sampleTimestamp).TotalSeconds >= 4.9)
+                TryLogPerformance(sampleTimestamp);
 
             bool gameForeground = _gameCaptureRecovery.Target is not null &&
                                   SystemIntegration.DesktopSession.IsDefaultInputDesktop();

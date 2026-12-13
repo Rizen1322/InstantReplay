@@ -83,7 +83,7 @@ public sealed partial class ReplayEngine
                 // Уход с WGC ради OpenGL-игры. С этого момента и до выключения повтора
                 // восстановление WGC не выбирает (AvoidWgc): пересборки по кругу
                 // «дупликация не поднялась → WGC → снова дупликация» быть не может.
-                bool moveOffWgc = _captureBackend == CaptureBackend.Wgc &&
+                bool moveOffWgc = !_captureBackendForced && _captureBackend == CaptureBackend.Wgc &&
                                   OpenGlProcessProbe.UsesOpenGl(foregroundTarget);
                 if (moveOffWgc && foregroundTarget is GameCaptureTarget openGlGame)
                     AvoidWgcFor(openGlGame);

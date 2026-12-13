@@ -2427,8 +2427,19 @@ public sealed class VideoEncoder : IDisposable
 
     private long _nextAdapterCheck = NvencLoadAdapter.WindowMs;
 
+    private readonly LatencyStats _queueWait = new();
+
+    internal (LatencyStats.Summary Wait, int Depth, double OldestMs) TakeQueuePerformance()
+    {
+        var wait = _queueWait.Take();
+        lock (_queueLock)
+            return (wait, _inputQueue.Count, OldestQueuedAgeMillisecondsLocked());
+    }
+
     private void NoteDequeued(EncoderInputFrame item)
     {
+        if (item.EnqueuedQpc > 0)
+            _queueWait.Add(System.Diagnostics.Stopwatch.GetElapsedTime(item.EnqueuedQpc).TotalMilliseconds);
         var (gapMs, pipeline) = _freezeMinute.Add(item.Ticks, item.IsDuplicate,
             Interlocked.Read(ref FramesDroppedRealQueue) + Interlocked.Read(ref FramesDroppedLate),
             1000.0 / Math.Max(1, Fps));

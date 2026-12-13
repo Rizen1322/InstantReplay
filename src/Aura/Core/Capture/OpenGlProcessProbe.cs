@@ -1,17 +1,19 @@
 using System.Diagnostics;
+using Aura.Core.Interop;
+using Aura.Core.Logging;
 
 namespace Aura.Core.Capture;
 
 /// <summary>
-/// Рисует ли игра на переднем плане через OpenGL (см. CaptureBackendPolicy.SelectForForeground).
+/// Нужен ли обход WGC для игры на переднем плане (см. CaptureBackendPolicy.OpenGlEvidence).
 /// Список модулей чужого процесса читается долго, а спрашивают раз в две секунды,
-/// поэтому ответ запоминается на процесс; «нет» перепроверяется раз в 10 секунд —
+/// поэтому ответ запоминается на окно и перепроверяется раз в 10 секунд —
 /// opengl32.dll может загрузиться уже после появления окна.
 /// </summary>
 internal static class OpenGlProcessProbe
 {
     private static readonly object Sync = new();
-    private static (int Pid, long Start, bool OpenGl, long CheckedMs) _last;
+    private static (GameCaptureTarget Target, bool OpenGl, long CheckedMs)? _last;
 
     /// <summary>Жив ли тот самый процесс: PID мог достаться другому, поэтому сверяем и время запуска.</summary>
     public static bool IsAlive(int processId, long startTicks)
@@ -31,20 +33,26 @@ internal static class OpenGlProcessProbe
         lock (Sync)
         {
             long now = Environment.TickCount64;
-            if (_last.Pid == game.ProcessId && _last.Start == game.ProcessStartTicks &&
-                (_last.OpenGl || now - _last.CheckedMs < 10_000))
-                return _last.OpenGl;
+            bool sameWindow = _last is { } previous && previous.Target.HasSameIdentity(game);
+            if (sameWindow && _last is { } cached && now - cached.CheckedMs < 10_000)
+                return cached.OpenGl;
 
             bool openGl = false;
             try
             {
                 using Process process = Process.GetProcessById(game.ProcessId);
-                openGl = CaptureBackendPolicy.UsesOpenGl(
-                    process.Modules.Cast<ProcessModule>().Select(m => m.ModuleName ?? ""));
+                if (process.StartTime.ToUniversalTime().Ticks != game.ProcessStartTicks) return false;
+                NativeMethods.GetWindowThreadProcessId(game.Hwnd, out uint pid);
+                if (pid != game.ProcessId) return false;
+                var modules = process.Modules.Cast<ProcessModule>().Select(m => m.ModuleName ?? "");
+                var evidence = CaptureBackendPolicy.OpenGlEvidence(game.ExecutableName, modules);
+                openGl = evidence is not null;
+                if (!sameWindow || _last?.OpenGl != openGl)
+                    Log.Info("Capture", $"{game.ExecutableName}, PID {pid}: обход WGC для OpenGL — {evidence ?? "нет оснований"}");
             }
             catch { /* защищённый или уже закрытый процесс: считаем, что не OpenGL */ }
 
-            _last = (game.ProcessId, game.ProcessStartTicks, openGl, now);
+            _last = (game, openGl, now);
             return openGl;
         }
     }

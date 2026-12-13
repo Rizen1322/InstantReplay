@@ -29,6 +29,7 @@ internal sealed class PipelineSession(long id)
     public Diagnostics.GpuStageTimer? GpuTimer;
     public VideoEncoder? Encoder;
     public GpuCaptureFrameBroker? FrameBroker;
+    public readonly LatencyStats CapturePublishTime = new();
     public long FramesProcessed;
 
     /// <summary>

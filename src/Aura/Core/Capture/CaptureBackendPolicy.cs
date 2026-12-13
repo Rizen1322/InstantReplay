@@ -98,9 +98,31 @@ internal static class CaptureBackendPolicy
         avoidingWgc && !forcedBackend && !gameAlive && !foregroundUsesOpenGl &&
         active == CaptureBackend.DesktopDuplication && preferred == CaptureBackend.Wgc;
 
-    /// <summary>Игра рисует через OpenGL: по списку загруженных в её процесс модулей.</summary>
-    public static bool UsesOpenGl(IEnumerable<string> loadedModules) =>
-        loadedModules.Any(name => name.Equals("opengl32.dll", StringComparison.OrdinalIgnoreCase));
+    // Из другого процесса нельзя проверить текущий WGL-контекст игры.
+    // Держим WGC при неоднозначных признаках: системную DLL грузят и оверлеи,
+    // а драйвер OpenGL у некоторых производителей обслуживает также Vulkan.
+    public static string? OpenGlEvidence(string executable, IEnumerable<string> loadedModules)
+    {
+        // При запуске TF2 оверлей может загрузиться раньше рендера Source.
+        string name = Path.GetFileNameWithoutExtension(executable);
+        if (name.Equals("tf_win64", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("tf_win32", StringComparison.OrdinalIgnoreCase)) return null;
+
+        var modules = new HashSet<string>(loadedModules, StringComparer.OrdinalIgnoreCase);
+        if (!modules.Contains("opengl32.dll")) return null;
+        if (modules.Contains("shaderapidx9.dll") || modules.Contains("shaderapivk.dll")) return null;
+
+        if (name.Equals("ProjectZomboid64", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("ProjectZomboid32", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("ProjectZomboid", StringComparison.OrdinalIgnoreCase))
+            return "Project Zomboid + OpenGL";
+
+        if (modules.Contains("lwjgl_opengl.dll") || modules.Contains("lwjgl_opengl32.dll"))
+            return "LWJGL OpenGL";
+        if (modules.Contains("glew32.dll") || modules.Contains("glew64.dll"))
+            return "GLEW + OpenGL";
+        return null;
+    }
 
     public static bool IsMinecraftOpenGlTarget(in GameCaptureTarget target)
     {

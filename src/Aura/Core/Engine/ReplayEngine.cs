@@ -431,7 +431,8 @@ public sealed partial class ReplayEngine : IDisposable
                 activeTarget: null,
                 desiredTarget,
                 _captureBackendForced,
-                foregroundUsesOpenGl: desired == CaptureBackend.Wgc && OpenGlProcessProbe.UsesOpenGl(desiredTarget));
+                foregroundUsesOpenGl: !_captureBackendForced && desired == CaptureBackend.Wgc &&
+                                      OpenGlProcessProbe.UsesOpenGl(desiredTarget));
             // Стартуем сразу на дупликации ради OpenGL-игры — и дальше WGC не берём
             if (desired == CaptureBackend.Wgc && proactive.Backend == CaptureBackend.DesktopDuplication &&
                 desiredTarget is GameCaptureTarget openGlGame)
@@ -877,8 +878,9 @@ public sealed partial class ReplayEngine : IDisposable
             if (!_pipelineOpen || _pipeline.FrameBroker is null) return;
             long copyStart = Diagnostics.PipelineProbe.Now();
             if (!_pipeline.FrameBroker.Publish(surface)) return;
-            Diagnostics.PipelineProbe.CaptureCopy.Add(
-                copyStart, Diagnostics.PipelineProbe.Now());
+            long copyEnd = Diagnostics.PipelineProbe.Now();
+            Diagnostics.PipelineProbe.CaptureCopy.Add(copyStart, copyEnd);
+            _pipeline.CapturePublishTime.Add(System.Diagnostics.Stopwatch.GetElapsedTime(copyStart, copyEnd).TotalMilliseconds);
             _frameReady?.Set();
         }
         catch (CaptureFrameSizeMismatchException ex)
@@ -1600,6 +1602,7 @@ public sealed partial class ReplayEngine : IDisposable
         StopTimer(ref _gameTimer);
         StopTimer(ref _watchdog);
         StopTimer(ref _probeTimer);
+        FinishPerformanceProbe();
         StopTimer(ref _statsTimer);
         DumpStats("на выключении");
         // Итог работы энкодера: главное — сколько картинка стояла

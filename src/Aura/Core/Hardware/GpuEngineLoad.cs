@@ -18,10 +18,11 @@ namespace Aura.Core.Hardware;
 internal sealed class GpuEngineLoad : IDisposable
 {
     private IntPtr _query;
-    private IntPtr _counter3D, _counterEncode;
+    private IntPtr _counter3D, _counterEncode, _counterCopy, _dedicated;
+    private readonly string? _adapter;
     private bool _primed;
 
-    public GpuEngineLoad()
+    public GpuEngineLoad(long? adapterLuid = null)
     {
         try
         {
@@ -30,10 +31,18 @@ internal sealed class GpuEngineLoad : IDisposable
                 _counter3D = IntPtr.Zero;
             if (PdhAddEnglishCounterW(_query, @"\GPU Engine(*engtype_VideoEncode)\Utilization Percentage", IntPtr.Zero, out _counterEncode) != 0)
                 _counterEncode = IntPtr.Zero;
+            if (adapterLuid is long luid)
+            {
+                _adapter = $"luid_0x{(uint)(luid >> 32):X8}_0x{unchecked((uint)luid):X8}_phys_0";
+                if (PdhAddEnglishCounterW(_query, @"\GPU Engine(*engtype_Copy)\Utilization Percentage", IntPtr.Zero, out _counterCopy) != 0)
+                    _counterCopy = IntPtr.Zero;
+                if (PdhAddEnglishCounterW(_query, $@"\GPU Adapter Memory({_adapter})\Dedicated Usage", IntPtr.Zero, out _dedicated) != 0)
+                    _dedicated = IntPtr.Zero;
+            }
             PdhCollectQueryData(_query);   // первый замер: проценты считаются между двумя
             _primed = true;
         }
-        catch { _query = IntPtr.Zero; }
+        catch { Dispose(); }
     }
 
     /// <summary>Загрузка с прошлого вызова, проценты; null — счётчики недоступны.</summary>
@@ -48,17 +57,33 @@ internal sealed class GpuEngineLoad : IDisposable
         catch { return null; }
     }
 
-    /// <summary>Сумма по процессам для каждого движка, затем самый загруженный движок.</summary>
-    internal static double Busiest(IntPtr counter)
+    // В отличие от DXGI CurrentUsage здесь видна память всех процессов на адаптере захвата.
+    public string SampleAdapter()
     {
-        if (counter == IntPtr.Zero) return 0;
+        if (_query == IntPtr.Zero || _adapter is null || PdhCollectQueryData(_query) != 0)
+            return "GPU нет данных";
+        string Percent(IntPtr counter) => ReadBusiest(counter, _adapter) is double value ? $"{value:F0}%" : "н/д";
+        string memory = "н/д";
+        if (_dedicated != IntPtr.Zero &&
+            PdhGetFormattedCounterValue(_dedicated, PdhFmtDouble, IntPtr.Zero, out var reading) == 0 &&
+            reading.Status is PdhCstatusValidData or PdhCstatusNewData)
+            memory = $"{reading.Value / 1048576:F0} МБ";
+        return $"GPU 3D {Percent(_counter3D)}, Copy {Percent(_counterCopy)}, Encode {Percent(_counterEncode)}, VRAM всего занято {memory}";
+    }
+
+    internal static double Busiest(IntPtr counter) => ReadBusiest(counter, null) ?? 0;
+
+    /// <summary>Сумма по процессам для каждого движка, затем самый загруженный движок.</summary>
+    private static double? ReadBusiest(IntPtr counter, string? adapter)
+    {
+        if (counter == IntPtr.Zero) return null;
         uint size = 0, count = 0;
         int status = PdhGetFormattedCounterArrayW(counter, PdhFmtDouble, ref size, ref count, IntPtr.Zero);
-        if (status != PdhMoreData || size == 0) return 0;
+        if (status != PdhMoreData || size == 0) return null;
         IntPtr buffer = Marshal.AllocHGlobal((int)size);
         try
         {
-            if (PdhGetFormattedCounterArrayW(counter, PdhFmtDouble, ref size, ref count, buffer) != 0) return 0;
+            if (PdhGetFormattedCounterArrayW(counter, PdhFmtDouble, ref size, ref count, buffer) != 0) return null;
             var perEngine = new Dictionary<string, double>();
             int itemSize = Marshal.SizeOf<PdhFmtCounterValueItemDouble>();
             for (int i = 0; i < count; i++)
@@ -71,9 +96,10 @@ internal sealed class GpuEngineLoad : IDisposable
                 // «pid_1234_luid_0x…_phys_0_eng_3_engtype_3D»: движок — всё после pid
                 int luid = name.IndexOf("luid_", StringComparison.Ordinal);
                 string engine = luid >= 0 ? name[luid..] : name;
+                if (adapter is not null && !engine.StartsWith(adapter, StringComparison.OrdinalIgnoreCase)) continue;
                 perEngine[engine] = perEngine.GetValueOrDefault(engine) + item.Value;
             }
-            return perEngine.Count == 0 ? 0 : Math.Min(100, perEngine.Values.Max());
+            return perEngine.Count == 0 ? null : Math.Min(100, perEngine.Values.Max());
         }
         finally { Marshal.FreeHGlobal(buffer); }
     }
@@ -87,6 +113,16 @@ internal sealed class GpuEngineLoad : IDisposable
     private const uint PdhFmtDouble = 0x00000200;
     private const uint PdhCstatusValidData = 0, PdhCstatusNewData = 1;
     private const int PdhMoreData = unchecked((int)0x800007D2);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CounterValue
+    {
+        public uint Status;
+        public double Value;
+    }
+
+    [DllImport("pdh.dll")]
+    private static extern int PdhGetFormattedCounterValue(IntPtr counter, uint format, IntPtr type, out CounterValue value);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PdhFmtCounterValueItemDouble

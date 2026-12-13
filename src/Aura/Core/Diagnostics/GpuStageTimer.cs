@@ -55,6 +55,8 @@ public sealed class GpuStageTimer : IDisposable
     private readonly double[] _total = new double[StageCount];
     private readonly double[] _peak = new double[StageCount];
     private int _samples;
+    private readonly Encoding.LatencyStats _poolCopyTime = new();
+    internal Encoding.LatencyStats.Summary TakePoolCopyTime() => _poolCopyTime.Take();
 
     private int _frame;
     private int _next;
@@ -198,6 +200,7 @@ public sealed class GpuStageTimer : IDisposable
                 int start = stage * 2;
                 if (marks[start + 1] < marks[start]) continue;
                 double ms = (marks[start + 1] - marks[start]) * 1000.0 / disjoint.Frequency;
+                if (stage == StageCopyToPool) _poolCopyTime.Add(ms);
                 _total[stage] += ms;
                 if (ms > _peak[stage]) _peak[stage] = ms;
             }

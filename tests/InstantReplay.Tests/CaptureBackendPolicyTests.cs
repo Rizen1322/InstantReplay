@@ -39,9 +39,27 @@ public sealed class CaptureBackendPolicyTests
             CaptureBackend.Wgc, null, zomboid, forcedBackend: true, foregroundUsesOpenGl: true).RestartRequired);
         Assert.Equal(CaptureBackend.MinecraftOpenGl, CaptureBackendPolicy.SelectForForeground(
             CaptureBackend.Wgc, null, Target("javaw", "Minecraft", revision: 1), false, foregroundUsesOpenGl: true).Backend);
+    }
 
-        Assert.True(CaptureBackendPolicy.UsesOpenGl(["KERNEL32.DLL", "OpenGL32.dll"]));
-        Assert.False(CaptureBackendPolicy.UsesOpenGl(["d3d11.dll", "dxgi.dll"]));
+    [Theory]
+    [InlineData("tf_win64", "opengl32.dll", "d3d9.dll", false)]
+    [InlineData("TF_WIN64.EXE", "opengl32.dll", "glew32.dll", false)]
+    [InlineData("tf_win64", "opengl32.dll", "shaderapidx9.dll", false)]
+    [InlineData("game", "opengl32.dll", "nvoglv64.dll", false)]
+    [InlineData("game", "opengl32.dll", "vulkan-1.dll", false)]
+    [InlineData("game", "OpenGL32.dll", "GLEW32.DLL", true)]
+    [InlineData("javaw", "OpenGL32.dll", "lwjgl_opengl.dll", true)]
+    [InlineData("ProjectZomboid64.exe", "OpenGL32.dll", "kernel32.dll", true)]
+    [InlineData("ProjectZomboid64", "kernel32.dll", "user32.dll", false)]
+    public void OpenGl_workaround_requires_corroborating_evidence(string exe, string first, string second, bool expected)
+    {
+        Assert.Equal(expected, CaptureBackendPolicy.OpenGlEvidence(exe, [first, second]) is not null);
+    }
+
+    [Fact]
+    public void Source_renderer_takes_precedence_over_overlay_libraries()
+    {
+        Assert.Null(CaptureBackendPolicy.OpenGlEvidence("hl2", ["shaderapidx9.dll", "opengl32.dll", "glew32.dll"]));
     }
 
     [Theory]
