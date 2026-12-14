@@ -5,6 +5,29 @@ namespace InstantReplay.Tests;
 
 public sealed class GameWindowSelectorTests
 {
+    [Theory]
+    [InlineData("hl", 0, true)]
+    [InlineData("HL.EXE", 2, true)]
+    [InlineData("cstrike", -2, true)]
+    [InlineData("hl", 3, false)]
+    [InlineData("tf_win64", 0, false)]
+    public void Narrow_client_requires_fullscreen_goldsrc_window(string executable, int offset, bool expected)
+    {
+        var snapshot = ValidMinecraft() with
+        {
+            ExecutableName = executable, GameName = "Half-Life",
+            MonitorBounds = new PixelRect(-1920, 0, 1920, 1080),
+            ClientBounds = new PixelRect(-1680, 0, 1440, 1080),
+            WindowBounds = new PixelRect(-1920 + offset, 0, 1920, 1080)
+        };
+        var selected = GameWindowSelector.Select(snapshot, null);
+        Assert.Equal(expected, selected.HasValue);
+        if (selected.HasValue) Assert.Equal(snapshot.ClientBounds, selected.Value.ClientBounds);
+        Assert.Null(GameWindowSelector.Select(snapshot with { WindowBounds = snapshot.ClientBounds }, null));
+        Assert.Null(GameWindowSelector.Select(snapshot with { ClientBounds = default }, null));
+        Assert.Null(GameWindowSelector.Select(snapshot with { SelectedMonitorIndex = 1 }, null));
+    }
+
     [Fact]
     public void Select_accepts_verified_fullscreen_game_window()
     {

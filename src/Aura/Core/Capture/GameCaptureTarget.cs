@@ -19,7 +19,8 @@ internal readonly record struct WindowCaptureSnapshot(
     bool IsVisible,
     bool IsMinimized,
     bool IsCloaked,
-    bool IsProcessAlive);
+    bool IsProcessAlive,
+    PixelRect? WindowBounds = null);
 
 /// <summary>Проверенное тождество fullscreen-окна игры.</summary>
 internal readonly record struct GameCaptureTarget(

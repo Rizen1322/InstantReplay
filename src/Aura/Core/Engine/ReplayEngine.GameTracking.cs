@@ -80,12 +80,13 @@ public sealed partial class ReplayEngine
             try
             {
                 GameCaptureTarget? foregroundTarget = RefreshCaptureTarget();
-                // Уход с WGC ради OpenGL-игры. С этого момента и до выключения повтора
-                // восстановление WGC не выбирает (AvoidWgc): пересборки по кругу
-                // «дупликация не поднялась → WGC → снова дупликация» быть не может.
-                bool moveOffWgc = !_captureBackendForced && _captureBackend == CaptureBackend.Wgc &&
-                                  OpenGlProcessProbe.UsesOpenGl(foregroundTarget);
-                if (moveOffWgc && foregroundTarget is GameCaptureTarget openGlGame)
+                // DDA могла уже работать после сбоя WGC или из-за предыдущей игры.
+                // Запоминаем и новую игру, чтобы Alt-Tab не вернул WGC преждевременно.
+                bool avoidWgcForForeground = !_captureBackendForced &&
+                    _preferredCaptureBackend == CaptureBackend.Wgc &&
+                    _captureBackend is CaptureBackend.Wgc or CaptureBackend.DesktopDuplication &&
+                    OpenGlProcessProbe.UsesOpenGl(foregroundTarget);
+                if (avoidWgcForForeground && foregroundTarget is GameCaptureTarget openGlGame)
                     AvoidWgcFor(openGlGame);
 
                 // Игра, ради которой ушли с WGC, закрыта — возвращаемся на обычный для
@@ -95,7 +96,7 @@ public sealed partial class ReplayEngine
                         _captureBackend, _preferredCaptureBackend, _captureBackendForced,
                         _gameCaptureRecovery.AvoidWgc,
                         gameAlive: OpenGlProcessProbe.IsAlive(_openGlGame.Pid, _openGlGame.Start),
-                        foregroundUsesOpenGl: OpenGlProcessProbe.UsesOpenGl(foregroundTarget)) &&
+                        foregroundUsesOpenGl: avoidWgcForForeground) &&
                     TryBeginCaptureRecovery())
                 {
                     _gameCaptureRecovery.AvoidWgc = false;
@@ -114,7 +115,7 @@ public sealed partial class ReplayEngine
                         foregroundTarget,
                         _captureBackendForced,
                         _gameCaptureRecovery.Episode,
-                        moveOffWgc);
+                        avoidWgcForForeground);
                 if (targetSelection.RestartRequired)
                     RequestProactiveCaptureTransition(targetSelection);
 

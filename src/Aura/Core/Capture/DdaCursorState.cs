@@ -338,9 +338,7 @@ internal sealed class DdaCursorTracker
 
         if (update.ResetState)
         {
-            _visible = false;
-            _x = _y = 0;
-            _shape = null;
+            Reset();
             _resetPending = true;
         }
 

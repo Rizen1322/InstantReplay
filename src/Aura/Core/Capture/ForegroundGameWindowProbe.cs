@@ -27,6 +27,10 @@ internal static class ForegroundGameWindowProbe
             string executableName = process.ProcessName;
 
             bool hasClient = TryGetClientBounds(root, out PixelRect clientBounds);
+            PixelRect? windowBounds = null;
+            if (CaptureBackendPolicy.IsGoldSrcExecutable(executableName) &&
+                NativeMethods.GetWindowRectRaw(root, out var rect))
+                windowBounds = new PixelRect(rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top);
             nint monitor = NativeMethods.MonitorFromWindow(root, NativeMethods.MONITOR_DEFAULTTONEAREST);
             bool hasMonitor = TryGetMonitorBounds(monitor, out PixelRect monitorBounds);
             int monitorIndex = MatchesSelectedMonitor(selectedMonitorIndex, monitorBounds)
@@ -54,7 +58,8 @@ internal static class ForegroundGameWindowProbe
                 IsVisible: NativeMethods.IsWindowVisible(root),
                 IsMinimized: NativeMethods.IsIconic(root),
                 IsCloaked: cloaked,
-                IsProcessAlive: !process.HasExited);
+                IsProcessAlive: !process.HasExited,
+                WindowBounds: windowBounds);
 
             GameCaptureTarget? selected = GameWindowSelector.Select(snapshot, previous);
             if (selected is null) return null;

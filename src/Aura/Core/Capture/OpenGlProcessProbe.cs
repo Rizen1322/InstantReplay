@@ -7,8 +7,8 @@ namespace Aura.Core.Capture;
 /// <summary>
 /// Нужен ли обход WGC для игры на переднем плане (см. CaptureBackendPolicy.OpenGlEvidence).
 /// Список модулей чужого процесса читается долго, а спрашивают раз в две секунды,
-/// поэтому ответ запоминается на окно и перепроверяется раз в 10 секунд —
-/// opengl32.dll может загрузиться уже после появления окна.
+/// поэтому ответ запоминается на окно. При запуске GoldSrc окно может
+/// появиться раньше hw.dll — повторяем проверку на следующем тике трекера.
 /// </summary>
 internal static class OpenGlProcessProbe
 {
@@ -34,8 +34,11 @@ internal static class OpenGlProcessProbe
         {
             long now = Environment.TickCount64;
             bool sameWindow = _last is { } previous && previous.Target.HasSameIdentity(game);
-            if (sameWindow && _last is { } cached && now - cached.CheckedMs < 10_000)
-                return cached.OpenGl;
+            if (sameWindow && _last is { } cached)
+            {
+                bool waitingForGoldSrc = !cached.OpenGl && CaptureBackendPolicy.IsGoldSrcExecutable(game.ExecutableName);
+                if (now - cached.CheckedMs < (waitingForGoldSrc ? 1_500 : 10_000)) return cached.OpenGl;
+            }
 
             bool openGl = false;
             try

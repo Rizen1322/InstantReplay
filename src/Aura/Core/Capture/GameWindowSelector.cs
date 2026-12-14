@@ -22,7 +22,8 @@ internal static class GameWindowSelector
             string.IsNullOrWhiteSpace(snapshot.ExecutableName) ||
             string.IsNullOrWhiteSpace(snapshot.GameName) ||
             snapshot.GameName.Equals("Desktop", StringComparison.OrdinalIgnoreCase) ||
-            !HasMinimumCoverage(snapshot.ClientBounds, snapshot.MonitorBounds))
+            (!HasMinimumCoverage(snapshot.ClientBounds, snapshot.MonitorBounds) &&
+             !IsFullscreenGoldSrc(snapshot)))
         {
             return null;
         }
@@ -46,6 +47,23 @@ internal static class GameWindowSelector
             snapshot.ClientBounds,
             snapshot.MonitorBounds,
             revision);
+    }
+
+    // В режиме 4:3 область игры может быть уже монитора. Как в OBS, сверяем
+    // все четыре границы самого окна с монитором, сохраняя реальные client bounds.
+    private static bool IsFullscreenGoldSrc(in WindowCaptureSnapshot snapshot)
+    {
+        var monitor = snapshot.MonitorBounds;
+        if (snapshot.WindowBounds is not { } window ||
+            snapshot.ClientBounds.Width <= 0 || snapshot.ClientBounds.Height <= 0 ||
+            monitor.Width <= 0 || monitor.Height <= 0 ||
+            !CaptureBackendPolicy.IsGoldSrcExecutable(snapshot.ExecutableName)) return false;
+
+        const int tolerance = 2;
+        return Math.Abs((long)window.X - monitor.X) <= tolerance &&
+               Math.Abs((long)window.Y - monitor.Y) <= tolerance &&
+               Math.Abs((long)window.X + window.Width - monitor.X - monitor.Width) <= tolerance &&
+               Math.Abs((long)window.Y + window.Height - monitor.Y - monitor.Height) <= tolerance;
     }
 
     private static bool HasMinimumCoverage(in PixelRect client, in PixelRect monitor)

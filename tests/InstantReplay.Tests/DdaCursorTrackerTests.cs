@@ -121,6 +121,36 @@ public sealed class DdaCursorTrackerTests
     }
 
     [Fact]
+    public void Restored_cursor_survives_discarded_first_surface_and_visibility_change()
+    {
+        Assert.True(DdaCursorShape.TryCreate(2, 1, 1, 4, [1, 2, 3, 255], out var shape, out _));
+        var tracker = new DdaCursorTracker();
+        tracker.Track(Moved(20, 30, true));
+        tracker.Track(new CaptureCursorUpdate(CaptureCursorMode.Separate, true, false,
+            42, 43, shape, ResetState: true));
+        tracker.Track(Visibility(true));
+        var state = new DdaCursorState();
+        state.Reset(1);
+        Assert.True(state.Apply(1, tracker.Capture));
+        Assert.True(state.Current.Visible);
+        Assert.Equal((42, 43), (state.Current.X, state.Current.Y));
+        Assert.Same(shape, state.Current.Shape);
+        tracker.Delivered();
+        Assert.True(tracker.Capture.IsEmpty);
+    }
+
+    [Fact]
+    public void Reset_drops_unsent_position_and_shape_flags()
+    {
+        var tracker = new DdaCursorTracker();
+        tracker.Track(Moved(15, 25, true));
+        tracker.Track(new CaptureCursorUpdate(CaptureCursorMode.Separate, false, false, 0, 0, null, ResetState: true));
+        Assert.False(tracker.Capture.HasPosition);
+        Assert.False(tracker.Capture.HasVisibility);
+        Assert.True(tracker.Capture.ResetState);
+    }
+
+    [Fact]
     public void Empty_update_changes_nothing()
     {
         var tracker = new DdaCursorTracker();

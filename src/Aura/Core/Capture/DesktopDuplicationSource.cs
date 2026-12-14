@@ -573,6 +573,9 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
             if (result.Failure) return;                    // таймаут — отдавать было нечего
             acquired = true;
 
+            // После Alt-Tab форма указателя может прийти только с этой поверхностью.
+            // Сохраняем её до публикации следующего кадра, пока ещё держим дупликацию.
+            _cursorTracker.Track(ReadCursorUpdate(duplication, info));
             if (info.AccumulatedFrames == 0)
                 Log.Info("Capture", "DDA: первый кадр дупликации без обновлений — пропущен как устаревший");
         }
@@ -1013,6 +1016,7 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
                     "DDA: сменился режим монитора", _generation));
                 return;
             }
+            _lastDdaVisible = false;
             Volatile.Write(ref _resetCursorOnNextFrame, 1);
             _firstFrameSinceStart = true;
             // Только здесь, а не при первом создании: одноразовый скриншот при

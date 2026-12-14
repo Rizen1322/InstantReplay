@@ -42,6 +42,11 @@ public sealed class CaptureBackendPolicyTests
     }
 
     [Theory]
+    [InlineData("hl", "opengl32.dll", "sw.dll", false)]
+    [InlineData("hl", "opengl32.dll", "gameoverlayrenderer.dll", false)]
+    [InlineData("hl", "hw.dll", "client.dll", false)]
+    [InlineData("other", "hw.dll", "opengl32.dll", false)]
+    [InlineData("cstrike.exe", "hw.dll", "opengl32.dll", true)]
     [InlineData("tf_win64", "opengl32.dll", "d3d9.dll", false)]
     [InlineData("TF_WIN64.EXE", "opengl32.dll", "glew32.dll", false)]
     [InlineData("tf_win64", "opengl32.dll", "shaderapidx9.dll", false)]
@@ -57,9 +62,26 @@ public sealed class CaptureBackendPolicyTests
     }
 
     [Fact]
+    public void Fullscreen_goldsrc_selects_dda_without_glew_and_reuses_it()
+    {
+        var game = Target("HL.EXE", "Half-Life", revision: 1);
+        bool workaround = CaptureBackendPolicy.OpenGlEvidence(game.ExecutableName,
+            ["HW.DLL", "OpenGL32.dll", "gameoverlayrenderer.dll"]) is not null;
+        var initial = CaptureBackendPolicy.SelectInitial(26100, null);
+        var capture = CaptureBackendPolicy.SelectForForeground(initial.Backend, null, game,
+            initial.Forced, foregroundUsesOpenGl: workaround);
+        Assert.Equal(CaptureBackend.DesktopDuplication, capture.Backend);
+        Assert.True(capture.RestartRequired);
+        Assert.False(CaptureBackendPolicy.SelectForForeground(capture.Backend, null, game,
+            initial.Forced, foregroundUsesOpenGl: workaround).RestartRequired);
+        Assert.NotNull(CaptureBackendPolicy.OpenGlEvidence("renamed", ["hw.dll", "client.dll", "opengl32.dll"]));
+    }
+
+    [Fact]
     public void Source_renderer_takes_precedence_over_overlay_libraries()
     {
         Assert.Null(CaptureBackendPolicy.OpenGlEvidence("hl2", ["shaderapidx9.dll", "opengl32.dll", "glew32.dll"]));
+        Assert.Null(CaptureBackendPolicy.OpenGlEvidence("hl", ["sw.dll", "opengl32.dll", "glew32.dll"]));
     }
 
     [Theory]

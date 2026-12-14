@@ -76,8 +76,8 @@ internal static class CaptureBackendPolicy
         // WGC на время записи переводит систему на программный курсор, а OpenGL-игра
         // на весь экран (Project Zomboid) идёт мимо композитора, и курсор в ней
         // пропадает с экрана, пока Aura пишет. У Desktop Duplication этого нет
-        // (microsoft/Windows.UI.Composition-Win32-Samples#128). Обратно на WGC не
-        // возвращаемся до следующего включения повтора: игру сворачивают и разворачивают.
+        // (microsoft/Windows.UI.Composition-Win32-Samples#128). Удерживаем DDA
+        // до выхода из игры, в том числе при Alt-Tab.
         if (activeBackend == CaptureBackend.Wgc && foregroundUsesOpenGl &&
             foregroundTarget is GameCaptureTarget openGl)
             return new(CaptureBackend.DesktopDuplication, openGl, RestartRequired: true);
@@ -98,6 +98,13 @@ internal static class CaptureBackendPolicy
         avoidingWgc && !forcedBackend && !gameAlive && !foregroundUsesOpenGl &&
         active == CaptureBackend.DesktopDuplication && preferred == CaptureBackend.Wgc;
 
+    public static bool IsGoldSrcExecutable(string executable)
+    {
+        string name = Path.GetFileNameWithoutExtension(executable);
+        return name.Equals("hl", StringComparison.OrdinalIgnoreCase) ||
+               name.Equals("cstrike", StringComparison.OrdinalIgnoreCase);
+    }
+
     // Из другого процесса нельзя проверить текущий WGL-контекст игры.
     // Держим WGC при неоднозначных признаках: системную DLL грузят и оверлеи,
     // а драйвер OpenGL у некоторых производителей обслуживает также Vulkan.
@@ -111,6 +118,13 @@ internal static class CaptureBackendPolicy
         var modules = new HashSet<string>(loadedModules, StringComparer.OrdinalIgnoreCase);
         if (!modules.Contains("opengl32.dll")) return null;
         if (modules.Contains("shaderapidx9.dll") || modules.Contains("shaderapivk.dll")) return null;
+
+        // CS 1.6 запускается как hl.exe. У GoldSrc свой аппаратный рендерер
+        // без GLEW/LWJGL. У переименованных сборок проверяем ещё и client.dll.
+        if (modules.Contains("sw.dll") && IsGoldSrcExecutable(executable)) return null;
+        if (modules.Contains("hw.dll") && !modules.Contains("sw.dll") &&
+            (IsGoldSrcExecutable(executable) || modules.Contains("client.dll")))
+            return "GoldSrc (hw.dll + OpenGL)";
 
         if (name.Equals("ProjectZomboid64", StringComparison.OrdinalIgnoreCase) ||
             name.Equals("ProjectZomboid32", StringComparison.OrdinalIgnoreCase) ||
