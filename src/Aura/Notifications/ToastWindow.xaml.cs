@@ -1,4 +1,4 @@
-﻿using System.Windows;
+using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Threading;
 using System.Windows.Media;
@@ -40,6 +40,15 @@ public partial class ToastWindow : Window
     private double _pendingSeconds = 3.5;
     private Func<ImageSource?>? _pendingThumb;
 
+    public Action? CancelAction { get; init; }
+
+    private void CancelClick(object sender, RoutedEventArgs e)
+    {
+        CancelButton.Visibility = Visibility.Collapsed;
+        SubText.Text = "Отменяю…";
+        CancelAction?.Invoke();
+    }
+
     public ToastWindow()
     {
         InitializeComponent();
@@ -58,7 +67,8 @@ public partial class ToastWindow : Window
         var hwnd = new WindowInteropHelper(this).Handle;
         int ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
         SetWindowLongW(hwnd, GWL_EXSTYLE,
-            ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+            (CancelAction is null ? ex | WS_EX_TRANSPARENT : ex & ~WS_EX_TRANSPARENT) |
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
 
         // Рамку гасит композитор: у прозрачного окна иначе остаётся светлая линия
         uint none = DWMWA_COLOR_NONE;

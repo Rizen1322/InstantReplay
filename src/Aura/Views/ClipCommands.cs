@@ -236,7 +236,7 @@ public static class ClipCommands
 
     // ---------------- Сжатие под вложение ----------------
 
-    private static bool _compressing;
+    private static CancellationTokenSource? _compression;
 
     /// <summary>
     /// Пережать клип так, чтобы он влез во вложение Discord. Считает битрейт по
@@ -245,9 +245,12 @@ public static class ClipCommands
     /// </summary>
     private static async void CompressAsync(ClipItem item)
     {
-        if (_compressing)
+        if (_compression is { } active)
         {
-            Dialogs.Say("Уже сжимаю", "Дождись, пока закончится предыдущий клип.");
+            if (!active.IsCancellationRequested &&
+                Dialogs.Ask("Уже сжимаю", "Остановить сжатие предыдущего клипа?", "Остановить") &&
+                _compression == active)
+                active.Cancel();
             return;
         }
 
@@ -279,23 +282,33 @@ public static class ClipCommands
         }
 
         int limit = Math.Max(2, settings.AttachmentSizeMb);
-        _compressing = true;
-        // Сжатие идёт минутами — капсуле нельзя разворачиваться по десятисекундному таймеру
-        Services.Notifications.ShowSaving($"Сжимаю до {limit} МБ…", maxWaitSeconds: 900);
+        if (_compression is not null) return;
+        using var cancellation = new CancellationTokenSource();
+        _compression = cancellation;
+        Aura.Notifications.ToastWindow? toast = null;
         try
         {
-            string output = await Core.Tools.Ffmpeg.CompressAsync(ffmpeg, item.FullPath, duration.Value, limit);
+            toast = Services.Notifications.ShowCompression($"Сжимаю до {limit} МБ…", cancellation.Cancel);
+            string output = await Core.Tools.Ffmpeg.CompressAsync(ffmpeg, item.FullPath, duration.Value, limit, cancellation.Token);
             long size = new FileInfo(output).Length;
             Services.Storage.RegisterSaved(output);
-            Services.Notifications.CompleteSaving("Готово для отправки", Core.Storage.ByteSize.Format(size));
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Saved, "Готово для отправки", Core.Storage.ByteSize.Format(size));
             LibraryChanged?.Invoke();
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Info, "Сжатие отменено");
         }
         catch (Exception ex)
         {
             Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, "Не удалось сжать", ex.Message);
             Log.Warn("Ffmpeg", ex.Message);
         }
-        finally { _compressing = false; }
+        finally
+        {
+            _compression = null;
+            toast?.Close();
+        }
     }
 
     private static async void MakeCompatibleAsync(ClipItem item)

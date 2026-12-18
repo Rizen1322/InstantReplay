@@ -61,6 +61,18 @@ public sealed class NotificationService(SettingsManager settings, UiDispatcher d
     /// а если его не дождались — по истечении maxWaitSeconds (сохранение повтора —
     /// это секунды, пережатие клипа — минуты).
     /// </summary>
+    // Сохранение повтора не должно заменять кнопку отмены.
+    public ToastWindow? ShowCompression(string title, Action cancel)
+    {
+        var s = settings.Current;
+        if (Muted || !s.ShowNotifications) return null;
+        var (icon, tint) = Look(NotificationKind.Saved);
+        var toast = new ToastWindow { CancelAction = cancel };
+        toast.ShowToast(new ToastContent("", "", icon, tint, BusyTitle: title),
+                        s.NotificationPosition, s.NotificationDurationSeconds, null);
+        return toast;
+    }
+
     public void ShowSaving(string busyTitle, double maxWaitSeconds = 10)
     {
         if (Muted) return;
