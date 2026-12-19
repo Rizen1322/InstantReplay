@@ -2,7 +2,13 @@ name: Aura branch checks
 on:
   push:
     branches: [audit/aura-capture-performance]
-    paths: ['src/**', 'tests/**', '.github/workflows/aura-audit.yml']
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - '.github/workflows/aura-audit.yml'
+      # Historical results only. Changes to source, fixtures or scripts always run the suite.
+      - '!tests/ReplaySoak.SelfCheck/RESULTS.md'
+      - '!tests/ReplaySoak.SelfCheck/minute-samples.csv'
 permissions:
   contents: read
 
@@ -46,18 +52,14 @@ jobs:
             $arguments = '--dev --data-dir "' + $data + '" --snapshot "' + $png + '" --page overview'
             $timer = [Diagnostics.Stopwatch]::StartNew()
             $probe = Start-Process $app -ArgumentList $arguments -PassThru
-            $windowMs = 'N/A'
-            while (!$probe.WaitForExit(20)) {
-              if ($timer.ElapsedMilliseconds -gt 45000) { $probe.Kill($true); throw 'Snapshot timeout.' }
-              if ($windowMs -eq 'N/A') {
-                $probe.Refresh()
-                if (!$probe.HasExited -and $probe.MainWindowHandle -ne [IntPtr]::Zero) {
-                  $windowMs = $timer.ElapsedMilliseconds
-                }
-              }
-            }
+            if (!$probe.WaitForExit(45000)) { $probe.Kill($true); throw 'Snapshot timeout.' }
             $timer.Stop()
             if ($probe.ExitCode -ne 0 -or !(Test-Path $png)) { throw 'Aura did not render its layout.' }
+            $entry = Get-ChildItem $env:AURA_LOG_DIR -Filter '*.log' | Get-Content |
+              Where-Object { $_ -match "Snapshot Loaded PID $($probe.Id) " } | Select-Object -Last 1
+            $loaded = [regex]::Match([string]$entry, 'Snapshot Loaded PID [0-9]+ ([0-9]+) ms')
+            if (!$loaded.Success) { throw 'No WPF Loaded event.' }
+            $windowMs = [int]$loaded.Groups[1].Value
             $image = [Drawing.Bitmap]::new($png)
             try {
               if ($image.Width -lt 600 -or $image.Height -lt 400) { throw 'Unexpected layout dimensions.' }
@@ -65,7 +67,7 @@ jobs:
                 for ($x=0; $x -lt $image.Width; $x+=17) { $image.GetPixel($x,$y).ToArgb() }
               }) | Sort-Object -Unique
               if ($colors.Count -lt 5) { throw 'Blank layout.' }
-              Write-Host "PASS: Aura layout #$trial $($image.Width)x$($image.Height) HWND $windowMs ms, exit $($timer.ElapsedMilliseconds) ms including timer"
+              Write-Host "PASS: Aura layout #$trial $($image.Width)x$($image.Height) Loaded $windowMs ms, exit $($timer.ElapsedMilliseconds) ms including timer"
             } finally { $image.Dispose(); $probe.Dispose() }
           }
           if (Get-ChildItem $media -Recurse -File) { throw 'Unexpected media from an offscreen launch.' }

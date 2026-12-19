@@ -642,6 +642,15 @@ public partial class App : Application
             window.Width = 1180;
             window.Height = 760;
         }
+        // Только --dev --snapshot. У окна за пределами экрана MainWindowHandle
+        // часто пуст. Отмечаем завершение первой разметки до таймера снимка.
+        window.Loaded += (_, _) =>
+        {
+            var loaded = DateTime.UtcNow;
+            using var self = Process.GetCurrentProcess();
+            long ms = (long)(loaded - self.StartTime.ToUniversalTime()).TotalMilliseconds;
+            Log.Info("SelfTest", $"Snapshot Loaded PID {self.Id} {ms} ms");
+        };
         window.Show();
         var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
         timer.Tick += (_, _) =>
