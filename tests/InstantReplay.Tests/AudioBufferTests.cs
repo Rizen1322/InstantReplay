@@ -1,4 +1,6 @@
 ﻿using Aura.Core.Buffering;
+using Aura.Core.Saving;
+using Aura.Core.Settings;
 using Xunit;
 
 namespace InstantReplay.Tests;
@@ -50,6 +52,55 @@ public class AudioBufferTests
         var game = snapshot[AudioTrackKind.Game]!;
         Assert.True(game.Frames.Count * Frame >= 17 * Second,
             $"в кольце {game.Frames.Count * Frame / (double)Second:F1} с вместо ~18");
+    }
+
+    [Theory]
+    [InlineData(AudioTrackMode.Mixed, true, true)]
+    [InlineData(AudioTrackMode.Separate, true, true)]
+    [InlineData(AudioTrackMode.MicOnly, true, true)]
+    [InlineData(AudioTrackMode.GameOnly, true, true)]
+    [InlineData(AudioTrackMode.Mixed, false, true)]
+    [InlineData(AudioTrackMode.Separate, true, false)]
+    [InlineData(AudioTrackMode.MicOnly, true, false)]
+    public void Selected_snapshot_only_copies_exported_tracks_and_preserves_gaps_and_timing(
+        AudioTrackMode mode, bool game, bool mic)
+    {
+        var buffer = Make(10);
+        Feed(buffer, 50);
+        Feed(buffer, 50, 55 * Frame);
+        var selected = ReplaySaver.TracksFor(mode, game, mic);
+        byte[] silence = [0x10, 0x20];
+        var all = buffer.Snapshot(Frame / 3, 106 * Frame, _ => silence);
+        var copied = new List<AudioTrackKind>();
+        var subset = buffer.Snapshot(Frame / 3, 106 * Frame, kind =>
+        {
+            copied.Add(kind);
+            return silence;
+        }, selected);
+        Assert.Equal(selected, copied);
+        foreach (var kind in Enum.GetValues<AudioTrackKind>())
+        {
+            if (!selected.Contains(kind)) { Assert.Null(subset[kind]); continue; }
+            Assert.Equal(all[kind]!.FirstPtsTicks, subset[kind]!.FirstPtsTicks);
+            Assert.Equal(all[kind]!.Frames, subset[kind]!.Frames);
+        }
+        Assert.Equal(selected.Sum(kind => all[kind]!.Frames.Sum(f => (long)f.Length)), subset.PayloadBytes);
+    }
+
+    [Fact]
+    public void Independent_snapshots_keep_their_own_track_selection_after_mode_change()
+    {
+        var buffer = Make(10);
+        Feed(buffer, 100);
+        var earlier = buffer.Snapshot(0, 49 * Frame, null, [AudioTrackKind.Game, AudioTrackKind.Mic]);
+        var later = buffer.Snapshot(50 * Frame, 99 * Frame, null, [AudioTrackKind.Mixed]);
+        buffer.Release();
+        Assert.Null(earlier[AudioTrackKind.Mixed]);
+        Assert.Equal(0, earlier[AudioTrackKind.Game]!.Frames[0][0]);
+        Assert.Equal(1, earlier[AudioTrackKind.Mic]!.Frames[0][0]);
+        Assert.Equal(52, later[AudioTrackKind.Mixed]!.Frames[0][0]);
+        Assert.Null(later[AudioTrackKind.Game]);
+        Assert.Null(later[AudioTrackKind.Mic]);
     }
 
     [Fact]

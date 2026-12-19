@@ -26,6 +26,7 @@ public sealed class Limiter
     private int _delayPos;
     private readonly float[] _required = new float[LookaheadFrames]; // нужное усиление по кадрам окна
     private int _requiredPos;
+    private float _target = 1f; // минимум по текущему окну
     private float _gain = 1f;
     private readonly float _attack;
     private readonly float _release;
@@ -54,15 +55,22 @@ public sealed class Limiter
                 float a = MathF.Abs(samples[at + c]);
                 if (a > peak) peak = a;
             }
-            _required[_requiredPos] = peak > Threshold ? Threshold / peak : 1f;
+            float outgoing = _required[_requiredPos];
+            float incoming = peak > Threshold ? Threshold / peak : 1f;
+            _required[_requiredPos] = incoming;
             _requiredPos = (_requiredPos + 1) % LookaheadFrames;
 
-            // Цель — самое сильное снижение, которое понадобится в окне впереди
-            float target = 1f;
-            for (int i = 0; i < LookaheadFrames; i++)
-                if (_required[i] < target) target = _required[i];
+            // Полный проход нужен, только когда из окна уходит прежний минимум
+            // и новый сэмпл не заменяет его таким же или более сильным снижением.
+            if (incoming <= _target) _target = incoming;
+            else if (outgoing == _target)
+            {
+                _target = incoming;
+                for (int i = 0; i < LookaheadFrames; i++)
+                    if (_required[i] < _target) _target = _required[i];
+            }
 
-            _gain += (target - _gain) * (target < _gain ? _attack : _release);
+            _gain += (_target - _gain) * (_target < _gain ? _attack : _release);
             if (_gain < MinGain) MinGain = _gain;
 
             int slot = _delayPos * _channels;

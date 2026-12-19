@@ -19,7 +19,7 @@ namespace Aura.Core.Saving.Mp4;
 public static class Mp4Defragment
 {
     /// <summary>Сэмплы одной дорожки для обычного оглавления.</summary>
-    internal sealed class TrackIndex
+    internal sealed class TrackIndex(bool recordVideoTables = true)
     {
         public readonly List<int> Sizes = [];
         public readonly List<uint> Durations = [];
@@ -34,8 +34,13 @@ public static class Mp4Defragment
         {
             Sizes.Add(size);
             Durations.Add(duration);
-            Cts.Add(cts);
-            if (key) Sync.Add(Sizes.Count);
+            // Упрощённый индекс допустим только при записи AAC: WriteTrak не
+            // строит ctts/stss для звука. Разбор фрагментов для монтажа оставляем полным.
+            if (recordVideoTables)
+            {
+                Cts.Add(cts);
+                if (key) Sync.Add(Sizes.Count);
+            }
             MediaDuration += duration;
             PresentationEnd = Math.Max(PresentationEnd, MediaDuration + cts);
         }

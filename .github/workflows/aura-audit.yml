@@ -26,7 +26,6 @@ jobs:
         run: |
           tools/ffmpeg/ffmpeg.exe -hide_banner -h filter=alimiter
           tools/ffmpeg/ffmpeg.exe -hide_banner -muxers
-          tools/ffmpeg/ffmpeg.exe -hide_banner -filters
       - name: Synthetic lifecycle
         run: dotnet run --project tests/Lifecycle.SelfCheck -c Release -p:Platform=x64
       - name: Synthetic AAC mixdown
@@ -35,3 +34,17 @@ jobs:
       - name: WPF compression controls and export cancellation
         if: always() && !cancelled()
         run: dotnet run --project tests/VideoAssembly.SelfCheck -c Release -p:Platform=x64 -- --compression-check
+      - name: Packaged FFmpeg preview, trim and render
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP ("Aura-FFmpeg-" + [guid]::NewGuid().ToString("N"))
+          New-Item -Type Directory -Path $bin | Out-Null
+          icacls $bin /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'
+          if ($LASTEXITCODE) { throw 'Failed to protect test directory.' }
+          $exe = Join-Path $bin 'ffmpeg.exe'
+          Copy-Item tools/ffmpeg/ffmpeg.exe $exe
+          icacls $bin /setowner '*S-1-5-32-544' /T
+          if ($LASTEXITCODE) { throw 'Failed to set test owner.' }
+          if ((Get-FileHash $exe).Hash -ne 'B145404C349D50BC4336B85D694E064D25B5635B3C32D10DDBD8941D0A427D60') { throw 'Unexpected FFmpeg binary.' }
+          dotnet run --project tests/VideoAssembly.SelfCheck -c Release -p:Platform=x64 -- --ffmpeg-check "$exe"

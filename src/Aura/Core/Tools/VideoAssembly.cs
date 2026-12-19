@@ -637,7 +637,7 @@ public static partial class VideoAssembly
         graph.Append("[silence]");
         for (int i = 0; i < audible.Length; i++) graph.Append($"[a{i}]");
         if (audible.Length > 0) graph.Append($"amix=inputs={audible.Length + 1}:duration=longest:normalize=0,");
-        if (audible.Length > 1) graph.Append("alimiter=limit=0.97:level=disabled,");
+        if (audible.Length > 1) graph.Append(VideoSyncTiming.MixLimiter).Append(',');
         graph.Append($"apad,atrim=duration={Number(duration)},asetpts=PTS-STARTPTS[a]");
         string script = temp + ".filters.txt";
         using var scriptLock = new FileStream(script, FileMode.CreateNew, FileAccess.Write, FileShare.Read);

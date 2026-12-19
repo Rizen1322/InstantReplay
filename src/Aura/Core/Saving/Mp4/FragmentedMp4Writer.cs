@@ -66,7 +66,7 @@ public sealed class FragmentedMp4Writer : IDisposable
         _audioNextDts = new long[audio.Count];
         for (int i = 0; i < audio.Count; i++) { _audioPending[i] = new Pending(); _audioNextDts[i] = -1; }
         _audioIndex = new Mp4Defragment.TrackIndex[audio.Count];
-        for (int i = 0; i < audio.Count; i++) _audioIndex[i] = new Mp4Defragment.TrackIndex();
+        for (int i = 0; i < audio.Count; i++) _audioIndex[i] = new Mp4Defragment.TrackIndex(recordVideoTables: false);
     }
 
     private bool _headerWritten;

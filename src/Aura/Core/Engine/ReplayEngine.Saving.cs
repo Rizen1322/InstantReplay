@@ -205,7 +205,7 @@ public sealed partial class ReplayEngine
         QueueSave(Math.Max(seconds, 1), account =>
         {
             long audioStart = saveClock.ElapsedMilliseconds;
-            var audio = WaitAndSnapshotAudio(clipStart, clipEnd);
+            var audio = WaitAndSnapshotAudio(clipStart, clipEnd, audioTracks);
             account(audio.PayloadBytes);
             long audioMs = saveClock.ElapsedMilliseconds - audioStart;
             return () =>
@@ -285,7 +285,7 @@ public sealed partial class ReplayEngine
                     {
                         try
                         {
-                            earlier = WaitAndSnapshotAudio(part.StartTicks, part.EndTicks);
+                            earlier = WaitAndSnapshotAudio(part.StartTicks, part.EndTicks, part.AudioTracks);
                             Account(earlier.PayloadBytes);
                         }
                         catch (Exception ex) { Log.Warn("Saver", $"Звук части до сбоя недоступен: {ex.Message}"); }
@@ -331,8 +331,12 @@ public sealed partial class ReplayEngine
     /// Звук сводится с отставанием в 0.2 с (см. AudioMixerEngine.MixLagTicks):
     /// снимок, взятый сразу, остался бы без последних долей секунды звука.
     /// </summary>
-    private AudioSnapshot WaitAndSnapshotAudio(long clipStart, long clipEnd)
+    private AudioSnapshot WaitAndSnapshotAudio(long clipStart, long clipEnd,
+        IReadOnlyList<(AudioTrackKind Kind, Mp4AudioFormat Format)> tracks)
     {
+        // У части до сбоя свой список дорожек. Пока запись ждала в очереди,
+        // настройка режима звука уже могла измениться.
+        if (tracks.Count == 0) return AudioSnapshot.Empty;
         if (_audio.IsRunning)
         {
             long need = clipEnd + ReplayAudioBuffer.FrameTicks * 2;
@@ -340,7 +344,8 @@ public sealed partial class ReplayEngine
             while (_audio.IsRunning && _audio.MixedUpToTicks < need && clock.ElapsedMilliseconds < 1000)
                 Thread.Sleep(20);
         }
-        return _audioBuffer.Snapshot(clipStart, clipEnd, Audio.AudioMixerEngine.SilentFrameOf);
+        return _audioBuffer.Snapshot(clipStart, clipEnd, Audio.AudioMixerEngine.SilentFrameOf,
+                                     tracks.Select(t => t.Kind).ToArray());
     }
 
     /// <summary>

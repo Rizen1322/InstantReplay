@@ -15,6 +15,11 @@ bool uiOnly = args.Length == 2 && args[0] == "--ui-only";
 bool syncOnly = args.Length >= 1 && args[0] == "--sync-check";
 string root = uiOnly ? Path.GetFullPath(args[1]) : Path.GetFullPath(Path.Combine("artifacts", "tests", "assembly-" + Guid.NewGuid().ToString("N")));
 Directory.CreateDirectory(root);
+if (args is ["--ffmpeg-check", var executable])
+{
+    await CompressionCheck.CheckFfmpeg(root, executable);
+    return;
+}
 if (args is ["--compression-check"])
 {
     await CompressionCheck.Run(root);

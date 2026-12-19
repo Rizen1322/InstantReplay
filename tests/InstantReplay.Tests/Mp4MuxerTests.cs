@@ -82,6 +82,31 @@ public class Mp4MuxerTests
         return list;
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Recording_aac_omits_video_tables_without_changing_the_final_moov(bool co64)
+    {
+        var full = new Mp4Defragment.TrackIndex { FirstDts = 30720 };
+        var audio = new Mp4Defragment.TrackIndex(recordVideoTables: false) { FirstDts = 30720 };
+        foreach (var index in new[] { full, audio })
+        {
+            index.Chunks.Add((2048, 4096));
+            for (int i = 0; i < 4096; i++) index.Add(200 + i % 17, 1024, 0, true);
+        }
+        var format = new Mp4AudioFormat(48000, 2, Mp4AudioFormat.AacLcConfig(48000, 2), 128000, "Game");
+        var stsd = new BoxWriter();
+        stsd.BeginFull("stsd", 0, 0);
+        stsd.U32(1);
+        format.WriteSampleEntry(stsd);
+        stsd.End();
+        var track = new Mp4Defragment.Track(2, true, 48000, 0, 0, "Game", stsd.ToArray(), 0, full);
+        Assert.Equal(0, audio.Cts.Capacity);
+        Assert.Equal(0, audio.Sync.Capacity);
+        Assert.Equal(Mp4Defragment.BuildMoov([track], co64),
+                     Mp4Defragment.BuildMoov([track with { Index = audio }], co64));
+    }
+
     [Fact]
     public void Progressive_file_has_moov_before_mdat_and_consistent_tables()
     {

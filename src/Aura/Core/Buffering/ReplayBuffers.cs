@@ -141,7 +141,11 @@ public sealed class ReplayAudioBuffer
     /// Первый кадр — ближайший к <paramref name="fromTicks"/>: погрешность не больше
     /// половины кадра (10 мс), на слух не отличима.
     /// </summary>
-    public AudioSnapshot Snapshot(long fromTicks, long toTicks, Func<AudioTrackKind, byte[]?>? silence = null)
+    public AudioSnapshot Snapshot(long fromTicks, long toTicks, Func<AudioTrackKind, byte[]?>? silence = null) =>
+        Snapshot(fromTicks, toTicks, silence, null);
+
+    internal AudioSnapshot Snapshot(long fromTicks, long toTicks, Func<AudioTrackKind, byte[]?>? silence,
+                                    IReadOnlyCollection<AudioTrackKind>? selected)
     {
         var result = new List<AudioTrackSnapshot>();
         lock (_sync)
@@ -149,7 +153,7 @@ public sealed class ReplayAudioBuffer
             for (int k = 0; k < _tracks.Length; k++)
             {
                 var track = _tracks[k];
-                if (track is null) continue;
+                if (track is null || selected is not null && !selected.Contains((AudioTrackKind)k)) continue;
                 var (frames, first) = track.Copy(fromTicks, toTicks, silence?.Invoke((AudioTrackKind)k));
                 result.Add(new AudioTrackSnapshot((AudioTrackKind)k, frames, first));
             }

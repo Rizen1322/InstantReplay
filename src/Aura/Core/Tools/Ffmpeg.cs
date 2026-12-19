@@ -310,9 +310,11 @@ public static class Ffmpeg
             RedirectStandardError = true, StandardErrorEncoding = System.Text.Encoding.UTF8,
             Environment = { ["PATH"] = Path.GetDirectoryName(ffmpeg) + Path.PathSeparator + System.Environment.SystemDirectory }
         };
+        // В комплектной сборке отсутствует muxer ipod. Обычный MP4 также
+        // поддерживает единственную дорожку AAC с расширением .m4a.
         string labels = string.Concat(Enumerable.Range(0, tracks).Select(i => $"[0:a:{i}]"));
         foreach (string arg in new[] { "-nostdin", "-hide_banner", "-n", "-i", input, "-filter_complex", MixFilter(labels, tracks),
-                     "-map", "[aout]", "-vn", "-ac", "2", "-ar", "48000", "-c:a", "aac", "-b:a", "192k", "-f", "ipod", part })
+                     "-map", "[aout]", "-vn", "-ac", "2", "-ar", "48000", "-c:a", "aac", "-b:a", "192k", "-f", "mp4", part })
             psi.ArgumentList.Add(arg);
         using var process = Process.Start(psi) ?? throw new InvalidOperationException("Не удалось запустить ffmpeg.");
         Task<string> errors = process.StandardError.ReadToEndAsync();
@@ -345,7 +347,7 @@ public static class Ffmpeg
     /// </summary>
     internal static string MixFilter(string inputs, int trackCount) =>
         $"{inputs}amix=inputs={trackCount}:duration=longest:normalize=0," +
-        "alimiter=limit=0.97:attack=5:release=50:level=disabled[aout]";
+        VideoSyncTiming.MixLimiter + "[aout]";
 
     private static string Seconds(TimeSpan value) =>
         value.TotalSeconds.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture);

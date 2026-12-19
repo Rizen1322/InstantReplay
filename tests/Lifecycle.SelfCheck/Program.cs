@@ -186,6 +186,9 @@ Require(leakedHandles <= 4, "Failed WASAPI constructors leaked handles: " + leak
 Console.WriteLine($"PASS: 128 missing-device WASAPI failures, no fallback, handle delta {leakedHandles}");
 
 Exception? dispatchError = null;
+// Загрузка WPF на холодной Windows-машине не входит в бюджет доставки события.
+using var dispatchReady = new ManualResetEventSlim();
+var dispatchStartup = System.Diagnostics.Stopwatch.StartNew();
 var dispatchThread = new Thread(() =>
 {
     var dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
@@ -194,17 +197,21 @@ var dispatchThread = new Thread(() =>
         var ui = new Aura.Core.Notifications.UiDispatcher(dispatcher);
         var frame = new System.Windows.Threading.DispatcherFrame();
         bool invoked = false;
+        dispatchStartup.Stop();
+        dispatchReady.Set();
         ui.Enqueue(() => { invoked = true; frame.Continue = false; });
         Require(!invoked, "UI callback ran inline while the caller might hold a lifecycle lock");
         System.Windows.Threading.Dispatcher.PushFrame(frame);
         Require(invoked, "UI callback was lost");
     }
-    catch (Exception ex) { dispatchError = ex; }
+    catch (Exception ex) { dispatchError = ex; dispatchReady.Set(); }
     finally { dispatcher.InvokeShutdown(); }
-});
+}) { IsBackground = true };
 dispatchThread.SetApartmentState(ApartmentState.STA);
 dispatchThread.Start();
-Require(dispatchThread.Join(3000), "UI dispatch did not complete");
+Require(dispatchReady.Wait(TimeSpan.FromSeconds(20)), "WPF dispatcher did not initialize");
+Require(dispatchThread.Join(3000), "UI dispatch did not complete within 3 s of initialization");
+Console.WriteLine($"WPF dispatcher initialization: {dispatchStartup.ElapsedMilliseconds} ms");
 Require(dispatchError is null, "UI dispatch failed: " + dispatchError);
 Console.WriteLine("PASS: same-thread UI events queue asynchronously and are delivered");
 

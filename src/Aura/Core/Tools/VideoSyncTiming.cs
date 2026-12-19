@@ -8,6 +8,10 @@ namespace Aura.Core.Tools;
 /// </summary>
 internal static class VideoSyncTiming
 {
+    // 5 мс lookahead при 48 кГц сдвигают пики на 239 отсчётов. Компенсируем
+    // задержку и дочитываем хвост до обрезки по длительности проекта.
+    internal const string MixLimiter = "alimiter=limit=0.97:attack=5:release=50:level=disabled:latency=1";
+
     public readonly record struct WindowsAudioTrim(TimeSpan TrimFromStart, TimeSpan TrimFromEnd, TimeSpan Delay);
     public readonly record struct WindowsVideoTrim(TimeSpan LeadingBlack, TimeSpan TrimFromStart, TimeSpan TrimFromEnd);
 

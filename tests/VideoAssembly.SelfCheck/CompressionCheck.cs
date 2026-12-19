@@ -58,6 +58,44 @@ internal static class CompressionCheck
         Console.WriteLine("PASS: cancelled size-limited remux, intact original, no partial output, successful retry");
     }
 
+    internal static async Task CheckFfmpeg(string root, string ffmpeg)
+    {
+        if (Ffmpeg.Find(ffmpeg, null) != ffmpeg) throw new Exception("Test FFmpeg path is not protected.");
+        string source = Path.Combine(root, "two tracks.mp4");
+        var frames = new RedFrames();
+        var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 64, 64, [], frames.Data(0)) with { FrameRate = 60 };
+        // Raw stereo AAC-LC silence. The first 187 packets end just short of 4 s.
+        var data = Enumerable.Repeat(Convert.FromHexString("211004608c1c"), 188).ToArray();
+        Mp4AudioInput Track(string name) => new(new Mp4AudioFormat(48000, 2,
+            Mp4AudioFormat.AacLcConfig(48000, 2), 128000, name), data, 0);
+        using (var file = File.Create(source)) Mp4ProgressiveWriter.Write(file, format, frames, [Track("Game"), Track("Mic")]);
+        var hash = SHA256.HashData(File.ReadAllBytes(source));
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        string preview = Path.Combine(root, "preview.m4a");
+        await Ffmpeg.MixAudioAsync(ffmpeg, source, preview, 2, limit.Token);
+        if (Mp4Trim.ReadAudio(preview) is not [{ SampleRate: 48000, Channels: 2, Frames.Count: >= 187 and <= 191 }])
+            throw new Exception("Audio-only preview is not four seconds of stereo AAC.");
+        Console.WriteLine("PASS: packaged FFmpeg preview with two inputs and one AAC output");
+        string trim = await Ffmpeg.TrimLosslessAsync(ffmpeg, source, TimeSpan.Zero, TimeSpan.FromSeconds(3),
+            audioTrackCount: 2, ct: limit.Token);
+        Check(await VideoAssembly.ReadInfoAsync(trim), 3);
+        Console.WriteLine("PASS: packaged FFmpeg stream copy with mixed tracks");
+        VideoSegment[] parts = [new(source, TimeSpan.Zero, TimeSpan.FromSeconds(4))];
+        var output = await VideoAssembly.RenderAsync(parts, Path.Combine(root, "render.mp4"), ffmpeg,
+            targetMegabytes: 2, forceRender: true, ct: limit.Token);
+        var result = await VideoAssembly.ReadInfoAsync(output);
+        Check(result, 4);
+        if (!hash.SequenceEqual(SHA256.HashData(File.ReadAllBytes(source))) || new FileInfo(output).Length > 2 * 1024 * 1024)
+            throw new Exception("Source changed or output exceeds the size limit.");
+        Console.WriteLine($"PASS: forced render, {result.VideoCodec}, {result.Duration}, {new FileInfo(output).Length} B, mixed audio");
+
+        static void Check(VideoFileInfo info, int seconds)
+        {
+            if (info.AudioTracks != 1 || Math.Abs(info.Duration.TotalSeconds - seconds) > 0.1)
+                throw new Exception("Wrong mixed output: " + info);
+        }
+    }
+
     private static async Task CheckControls(string source, string root)
     {
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
