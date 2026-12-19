@@ -46,6 +46,38 @@ def samples(raw):
     return pcm
 
 
+def recovery(root):
+    root.mkdir(parents=True)
+    project = Path(__file__).parent.resolve()
+    subprocess.run(["dotnet", "build", project, "-c", "Release", "--nologo"], check=True)
+    for name, keys, prefix in [("regular", list(range(0, 1800, 60)), 1740),
+                               ("initial", [0], 1680), ("interrupted", [0, 60, 120], 1680)]:
+        source = root / (name + ".h264")
+        gop = "60" if name == "regular" else "30000"
+        minimum = "1" if name == "interrupted" else gop
+        opts = ["-force_key_frames", "0,2,4"] if name == "interrupted" else []
+        config = f"keyint={gop}:min-keyint={minimum}:scenecut=0:bframes=0:repeat-headers=1:aud=1"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:r=30", "-frames:v", "1800", "-c:v", "libx264",
+               "-preset", "veryfast", "-threads", "2", "-b:v", "750k", "-x264-params", config,
+               *opts, "-f", "h264", source)
+        packets = ffprobe(source, "-select_streams", "v", "-show_entries", "packet=size,flags", "-of", "csv=p=0")
+        Path(str(source) + ".csv").write_bytes(packets)
+        require([i for i, p in enumerate(packets.splitlines()) if b"K" in p] == keys, "Wrong input keyframes")
+        reference = frame_hashes(source)
+        require(len(reference) == 1800, "Incomplete recovery fixture")
+        subprocess.run(["dotnet", "run", "--project", project, "--no-build", "-c", "Release",
+                        "--", "--recovery", source.resolve()], check=True)
+        for suffix, n in [(".mp4", 1800), (".prefix.mp4", prefix), (".recovered.mp4", prefix)]:
+            path = Path(str(source) + suffix)
+            require(frame_hashes(path) == reference[:n], f"{path}: wrong decoded frames")
+            frames = json.loads(ffprobe(path, "-select_streams", "v", "-show_entries",
+                                        "packet=dts,flags", "-of", "json"))["packets"]
+            require([i for i, p in enumerate(frames) if "K" in p["flags"]] == [i for i in keys if i < n],
+                    f"{path}: wrong keyframe flags")
+            require(all(a["dts"] < b["dts"] for a, b in zip(frames, frames[1:])), f"{path}: nonmonotone DTS")
+            print("PASS", path.name, n, "decoded frames, matching IDRs and strict DTS", flush=True)
+
+
 def impulses():
     # Exercise the actual filter string in both graph shapes, before AAC priming.
     timing = Path(__file__).resolve().parents[2] / "src/Aura/Core/Tools/VideoSyncTiming.cs"
@@ -189,6 +221,7 @@ if __name__ == "__main__":
     mode.add_argument("--make", metavar="NEW_DIR", type=Path)
     mode.add_argument("--check", metavar="SOAK_DIR", type=Path)
     mode.add_argument("--impulses", action="store_true")
+    mode.add_argument("--recovery", metavar="NEW_DIR", type=Path)
     parser.add_argument("--seconds", type=int, help="Require this many media seconds when checking")
     parser.add_argument("--minutes", type=Path, help="Write a new per-minute CSV when checking")
     args = parser.parse_args()
@@ -196,6 +229,8 @@ if __name__ == "__main__":
         parser.error("--seconds and --minutes require --check")
     if args.make:
         make(args.make)
+    elif args.recovery:
+        recovery(args.recovery)
     elif args.check:
         check(args.check, args.seconds, args.minutes)
     else:

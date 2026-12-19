@@ -8,6 +8,11 @@ using Aura.Core.Saving.Mp4;
 
 // На входе только синтетические файлы. Ни окна, ни микрофона, ни сетевого доступа.
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+if (args is ["--recovery", var input])
+{
+    RecoveryCheck.Run(input);
+    return;
+}
 bool accelerated = args is [_, _, "--accelerated"];
 if ((!accelerated && args.Length != 2) || !int.TryParse(args[1], out int seconds) || seconds is < 12 or > 86400 ||
     seconds % 60 is > 0 and < 12)

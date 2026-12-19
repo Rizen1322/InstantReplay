@@ -197,19 +197,37 @@ internal static class CompressionCheck
             ClipCommands.LibraryChanged += OnSaved;
             try
             {
-                ClipCommands.Compress.Execute(item);
-                var busy = app.Windows.OfType<Aura.Notifications.ToastWindow>().Single(w => w.CancelAction is not null);
-                if (field.GetValue(null) is not CancellationTokenSource job) throw new Exception("No running job.");
-                ((Button)busy.FindName("CancelButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                if (!job.IsCancellationRequested) throw new Exception("Click did not cancel the job.");
+                // ClipAction ставит запуск в очередь ApplicationIdle после закрытия меню.
+                // Нажимаем сразу после этого вызова, до следующего продолжения задачи.
+                Aura.Notifications.ToastWindow? busy = null;
+                CancellationTokenSource? job = null;
+                void Started(object? sender, DispatcherHookEventArgs e)
+                {
+                    if (job is not null || e.Operation.Priority != DispatcherPriority.ApplicationIdle ||
+                        field.GetValue(null) is not CancellationTokenSource current) return;
+                    busy = app.Windows.OfType<Aura.Notifications.ToastWindow>().FirstOrDefault(w => w.IsVisible && w.CancelAction is not null);
+                    if (busy is null) return;
+                    job = current;
+                    ((Button)busy.FindName("CancelButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }
+                app.Dispatcher.Hooks.OperationCompleted += Started;
+                try
+                {
+                    ClipCommands.Compress.Execute(item);
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                }
+                finally { app.Dispatcher.Hooks.OperationCompleted -= Started; }
+                if (busy is null || job?.IsCancellationRequested != true) throw new Exception("No cancellable command toast.");
                 await WaitIdle();
                 if (busy.IsVisible || published != 0 || Directory.GetFiles(root, "*.mp4").Length != 1 ||
                     Directory.GetFiles(root, ".aura-*").Length != 0) throw new Exception("Cancelled job left output.");
                 settings.Current.ShowNotifications = false;
                 ClipCommands.Compress.Execute(item);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 await WaitIdle();
+                if (published != 1) throw new Exception($"Expected one completed clip command, got {published}.");
                 string output = Directory.GetFiles(root, "*.mp4").Single(f => f != source);
-                if (published != 1 || new FileInfo(output).Length > 2 * 1024 * 1024 ||
+                if (new FileInfo(output).Length > 2 * 1024 * 1024 ||
                     !original.SequenceEqual(SHA256.HashData(File.ReadAllBytes(source))) ||
                     Math.Abs((await VideoAssembly.ReadInfoAsync(output)).Duration.TotalSeconds - 4) > .05)
                     throw new Exception("Clip command retry failed.");
