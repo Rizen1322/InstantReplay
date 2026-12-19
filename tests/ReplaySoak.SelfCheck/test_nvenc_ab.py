@@ -29,10 +29,12 @@ def sample(mode="Quality"):
                           Upload=times, Read=times, Lateness=times, SpanMs=59984),
                 Output=dict(Packets=3600, Mbps=41 if q else 30, MissingSlots=0, ExtraPacketsInSlot=0,
                             NonIncreasingDts=0, LongestMissingSlots=0, PtsBeforeDts=0, ReorderedPts=0),
-                Counts=dict(Fresh=3600, Repeated=0, Dropped=0, Late=0, NoSlot=0, Over100=0),
+                Counts=dict(Fresh=3600, Repeated=0, Dropped=0, Late=0, NoSlot=0, Over100=0,
+                            PullCandidates=3600, PullSkipped=0, PacerBlocked=0, MaxSelectedAgeMs=15),
                 Calls={name: times for name in ("DeviceWait", "Copy", "Map", "Picture")},
                 Queue=dict(MaxDepth=1, MaxAgeMs=5, Wait=times), Submit=times, ToOutput=times,
-                NvencCounters=dict(Busy=0, NeedMoreInput=2, DroppedInput=0, DroppedOutput=0), SessionMaxInFlight=3)
+                NvencCounters=dict(Busy=0, NeedMoreInput=2, DroppedInput=0, DroppedOutput=0, Fatal=0, Fallback=0),
+                SessionMaxInFlight=3)
 
 
 class Comparison(unittest.TestCase):
@@ -58,6 +60,13 @@ class Comparison(unittest.TestCase):
                              ("RecordMp4", True), ("Calls", None), ("Warmup", 120)):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 ab.accepted(sample() | {field: value}, fixture(), "Quality")
+
+    def test_late_driver_failure_is_not_a_comparable_result(self):
+        for key in ("Fatal", "Fallback"):
+            report = sample()
+            report["NvencCounters"][key] = 1
+            with self.assertRaisesRegex(ValueError, "Fatal"):
+                ab.accepted(report, fixture(), "Quality")
 
     def test_short_or_reconfigured_trial_fails(self):
         report = sample()
@@ -113,6 +122,8 @@ class Comparison(unittest.TestCase):
                     self.assertEqual(result["medians"]["Quality"]["mbps"], 41)
                     self.assertEqual(result["medians"]["Economy"]["mbps"], 30)
                     self.assertEqual(result["feedLateInTrials"], [1, 2])
+                    self.assertEqual(result["medians"]["Quality"]["maxSelectedAgeMs"], 15)
+                    self.assertEqual(result["medians"]["Economy"]["inputGapMaxMs"], 5)
                 else:
                     with self.assertRaisesRegex(ValueError, "presets"):
                         ab.summarize(root)

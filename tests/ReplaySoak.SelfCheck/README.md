@@ -68,19 +68,28 @@ dotnet run --project tests/VideoEncoder.SelfCheck -c Release -p:Platform=x64
 
 Для мишени нужна сборка FFmpeg с `drawtext` и доступным шрифтом. Сначала проверить исходник. В 122 секундах должно быть 7320 кадров без потерь, повторов и нечитаемых маркеров. Положение белого квадрата меняется, верхняя полоса кодирует номер каждого кадра. Белая отметка раз в секунду синхронна с импульсом 3 кГц.
 
-Файловый режим приведён для исправленной ветки. Он должен завершаться до инициализации захвата и обычного запуска. В комплектном FFmpeg отсутствует выход `rawvideo`. Для этого режима требуется полная сборка в защищённом каталоге. Указать фактический путь. Запускающий процесс должен наследовать переменные окружения, при повышении прав проверить их снова.
+Для измерений на настольной RTX 3070 используйте [парный файловый тест](../../docs/NVENC.md). Его мишень создаётся с `--height 1440`. Перед запуском скрипт проверяет в `Aura.dll` признак отдельного входа. Это защита от случайного запуска старой сборки с автозахватом. В комплектном FFmpeg нет выхода `rawvideo`. Нужен полный FFmpeg в защищённом каталоге.
+
+### Повторяемая проверка MP4 без GPU
+
+Для тех же 3600 кадров нужны .NET 10, Python 3.10+ и полный FFmpeg с libx264, libx265, drawtext, tee, framecrc, hash, ffprobe. Рабочий каталог должен быть новым. Выполнить из корня проекта в PowerShell 7. Для Linux заменить `python` на `python3` и использовать пути своей оболочки. Закодированные данные берём из синтетического ролика. Номера кадров на выбранном участке идут от 3600 до 7199.
 
 ```powershell
-$env:AURA_SELFTEST_FFMPEG = 'C:\Program Files\ffmpeg\bin\ffmpeg.exe'
-$env:AURA_LOG_DIR = Join-Path $work 'logs'
-$app = Resolve-Path 'src/Aura/bin/Release/net10.0-windows10.0.22621.0/win-x64/Aura.exe'
-$probe = Start-Process $app -ArgumentList ('--dev --selftest-encode-file "' + $target + '\target.mp4" 30 30 Quality 1440') -PassThru
-./tests/ReplaySoak.SelfCheck/Measure-Aura.ps1 -ProcessId $probe.Id -OutputPath "$work/encode.csv" -Seconds 150
-$probe.WaitForExit()
-if ($probe.ExitCode) { throw "Probe failed with exit $($probe.ExitCode)" }
+$check = 'tests/ReplaySoak.SelfCheck'
+$m = Join-Path ([IO.Path]::GetTempPath()) ('AuraMux-' + [guid]::NewGuid().ToString('N'))
+python -B "$check/capture_probe.py" --make "$m" --height 1440 --seconds 122
+if ($LASTEXITCODE) { throw 'Fixture failed' }
+ffmpeg -nostdin -n -v error -xerror -ss 60 -t 60 -i "$m/target.mp4" -map 0:v:0 -an -c:v copy -video_track_timescale 15360 "$m/window.mp4"
+if ($LASTEXITCODE) { throw 'AVC fixture failed' }
+ffmpeg -nostdin -n -v error -xerror -threads 3 -i "$m/window.mp4" -an -vf fps=60 -pix_fmt yuv420p10le -c:v libx265 -preset ultrafast -x265-params 'pools=3:frame-threads=2:log-level=error' -b:v 30M -maxrate 60M -bufsize 60M -video_track_timescale 15360 "$m/bframes.mp4"
+if ($LASTEXITCODE) { throw 'HEVC fixture failed' }
+foreach ($name in 'window','bframes') {
+    python -B "$check/nvenc_ab.py" --verify-mux "$m/$name.mp4" "$m/$name-aura.mp4"
+    if ($LASTEXITCODE) { throw "Round trip failed for $name" }
+}
 ```
 
-После 30 секунд статики в кодировщик подаётся участок 60–120 с, приведённый к 3600 кадрам при 60 Гц. Проверить в логе имя реального кодировщика, разрядность, байты, закодированные кадры, дубли и потери. Счётчик 3600 отражает вход. У исходника 30 Гц половина кадров будет повторена. Проверку оригинала с одинаковым входом проводить в изолированном лабораторном сеансе с отключёнными устройствами записи. Для сравнения самой записи задействовать матрицу ниже.
+FFmpeg отдаёт в тест Annex B и таблицу пакетов с DTS, PTS, размерами и признаками ключевых кадров. `EncodeFileWindow` проверяет 60 секунд по PTS. `EncodeFileRecording` передаёт пакеты в `ManualRecorder`, который собирает MP4. Скрипт проверяет декодирование, номера кадров, метки времени и хеш всех декодированных кадров относительно соответствующего входа. В HEVC должно быть переупорядочивание B-кадров. Стенд ускоренный, нагрузку кодировщика и реальный темп игры по нему оценить нельзя.
 
 ### Живой захват в лабораторном сеансе
 

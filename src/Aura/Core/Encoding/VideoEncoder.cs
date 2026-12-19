@@ -435,7 +435,7 @@ public sealed class VideoEncoder : IDisposable
         Log.Info("Encoder", $"HW-энкодер инициализирован: {codec}, {width}x{height}@{fps}, {bitrateBps / 1_000_000} Mbps");
         Log.Info("Encoder", $"Очередь кодирования: {_maxInputQueue} кадров " +
             $"(~{_maxInputQueue * 1000 / Math.Max(fps, 1)} мс запаса), пул {slots} текстур " +
-            $"= {(long)width * height * 3 / 2 * slots / (1024 * 1024)} МБ видеопамяти");
+            $"≈ {_sessionInfo.PackedTextureBytes * slots / (1024 * 1024)} МиБ без выравнивания");
     }
 
     // ---------------- NVENC напрямую ----------------
@@ -698,13 +698,12 @@ public sealed class VideoEncoder : IDisposable
         _pacerThread = new Thread(PacerLoop) { IsBackground = true, Name = "VideoEncoder.Pacer", Priority = ThreadPriority.AboveNormal };
         _pacerThread.Start();
 
-        long frameBytes = TenBit ? (long)Width * Height * 3 : (long)Width * Height * 3 / 2;
         int inputs = session is RemoteNvencSession ? session.Settings.BufferCount : _nvencInputs.Length;
         Log.Info("Encoder", $"HW-энкодер: NVENC напрямую ({where}), {_sessionInfo.Details} " + session.Describe());
         if (session.RcInfo() is { Length: > 0 } rc) Log.Info("Encoder", $"NVENC, битрейт: {rc}");
         Log.Info("Encoder", $"Очередь кодирования: {_maxInputQueue} кадров, общий пул {_copyPool.Slots} " +
-                            $"+ входов энкодера {inputs} = " +
-                            $"{frameBytes * (_copyPool.Slots + inputs) / (1024 * 1024)} МБ видеопамяти");
+                            $"+ входов энкодера {inputs} ≈ " +
+                            $"{_sessionInfo.PackedTextureBytes * (_copyPool.Slots + inputs) / (1024 * 1024)} МиБ без выравнивания");
     }
 
     // ---------------- NVENC в отдельном процессе ----------------
@@ -819,7 +818,7 @@ public sealed class VideoEncoder : IDisposable
         {
             using var dxgiDevice = device.QueryInterface<Vortice.DXGI.IDXGIDevice>();
             using var adapter = dxgiDevice.GetAdapter();
-            return adapter.Description.Description;
+            return adapter.Description.Description.Trim();
         }
         catch { return ""; }
     }

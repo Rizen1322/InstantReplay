@@ -146,6 +146,8 @@ def accepted(report, plan, mode):
     require(s["Backend"] == "NVENC" and s["Nvenc"] and s["Adapter"] == plan["adapter"],
             "Missing direct NVENC or unexpected GPU. See the report for the actual route.")
     require(s == report["Final"], "Encoder was reconfigured during the test")
+    require(report["NvencCounters"]["Fatal"] == report["NvencCounters"]["Fallback"] == 0,
+            "Fatal NVENC error or fallback during the trial")
     require(s["Codec"] == plan["codec"] and s["Bits"] == report["RequestedBits"] == plan["bits"]
             and (s["Width"], s["Height"], s["Fps"]) == (plan["height"] * 16 // 9, plan["height"], FPS),
             "Codec, bit depth, output size or fps mismatch")
@@ -194,7 +196,7 @@ def summarize(root):
             require(0 < value <= 51 and (cq is None or value == cq), "Inconsistent CQ")
             cq = value
         feed, output, counts = r["Feed"], r["Output"], r["Counts"]
-        metrics = dict(mbps=output["Mbps"], feedMisses=feed["MissedDeadlines"], inputGapP99Ms=feed["Gap"]["P99"],
+        metrics = dict(mbps=output["Mbps"], feedMisses=feed["MissedDeadlines"],
                        emptySlots=output["MissingSlots"], extraSlots=output["ExtraPacketsInSlot"],
                        badDts=output["NonIncreasingDts"], late=counts["Late"], dropped=counts["Dropped"],
                        repeats=counts["Repeated"], freezesOver100=counts["Over100"],
@@ -202,15 +204,18 @@ def summarize(root):
                        maxAgeMs=r["Queue"]["MaxAgeMs"], queueP99Ms=r["Queue"]["Wait"]["P99"],
                        submitP99Ms=r["Submit"]["P99"], outputP99Ms=r["ToOutput"]["P99"])
         metrics.update(fresh=counts["Fresh"], noSlot=counts["NoSlot"], spanMs=feed["SpanMs"],
+                       **{k[0].lower()+k[1:]: counts[k] for k in ("PullCandidates", "PullSkipped", "PacerBlocked",
+                                                                "MaxSelectedAgeMs") if k in counts},
                        longestEmptySlots=output["LongestMissingSlots"], ptsBeforeDtsInWindow=output["PtsBeforeDts"],
                        reorderedPtsInWindow=output["ReorderedPts"], sessionMaxInFlight=r["SessionMaxInFlight"],
                        needMoreInput=r["NvencCounters"]["NeedMoreInput"],
                        nvencInputLoss=r["NvencCounters"]["DroppedInput"],
                        nvencOutputLoss=r["NvencCounters"]["DroppedOutput"])
-        for name in ("Read", "Upload", "Lateness"):
+        for name in ("Read", "Upload", "Lateness", "Gap"):
             if feed[name]["Count"]:
-                metrics[name+"P99Ms"] = feed[name]["P99"]
-                metrics[name+"MaxMs"] = feed[name]["Max"]
+                key = "inputGap" if name == "Gap" else name
+                metrics[key+"P99Ms"] = feed[name]["P99"]
+                metrics[key+"MaxMs"] = feed[name]["Max"]
         for name in ("DeviceWait", "Copy", "Map", "Picture"):
             metrics[name+"P99Ms"] = r["Calls"][name]["P99"]
             metrics[name+"MaxMs"] = r["Calls"][name]["Max"]
@@ -240,6 +245,36 @@ def summarize(root):
                 feedLateInTrials=[r["index"] for r in rows if r["metrics"]["feedMisses"]],
                 note="Compare trials, input misses and frame IDs. No automatic diagnosis. "
                      "CPU call times include scheduling. Missing GPU counters stay unavailable.")
+
+
+def verify_mux(source, destination):
+    """Use only the synthetic AVC / HEVC reference windows. No Aura startup or GPU."""
+    source, out = source.resolve(strict=True), destination.resolve()
+    require(not out.exists() and out.suffix.lower() == ".mp4", "Use a fresh .mp4 destination")
+    codec = ffprobe(source, "-select_streams", "v:0", "-show_entries", "stream=codec_name",
+                    "-of", "csv=p=0").decode().strip()
+    require(codec in ("h264", "hevc"), "Expected H.264 or HEVC")
+    project = Path(__file__).resolve().parent / "ReplaySoak.SelfCheck.csproj"
+    # Use only literal names in tee's output grammar. Source paths are separate argv entries.
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(source), "-map", "0:v:0",
+                        "-an", "-c:v", "copy", "-bsf:v", codec + "_mp4toannexb", "-f", "tee",
+                        f"[f={codec}]packets.annexb|[f=framecrc]packets.crc"], cwd=tmp, check=True)
+        subprocess.run(["dotnet", "run", "--project", str(project), "-c", "Release", "--",
+                        "--packet-window", str(Path(tmp) / "packets"), str(out)], check=True)
+    clip = inspect_clip(out)
+    require(clip["unique"] == clip["packets"] == N and not any(clip[k] for k in
+            ("repeatedPts", "nonIncreasingDts", "ptsBeforeDts", "backwards", "black", "gapsOverOneAndHalfFrames")),
+            "Damaged marker or timestamp sequence")
+
+    def decoded(path):
+        return subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "3",
+            "-i", str(path), "-map", "0:v:0", "-fps_mode", "passthrough", "-f", "hash", "-hash", "sha256", "-"])
+
+    original = decoded(source)
+    require(original == decoded(out), "Decoded output differs from input")
+    return dict(decoded=original.decode().strip(), clip=clip)
 
 
 def supported_build(dll):
@@ -331,6 +366,8 @@ def main():
     action.add_argument("--run", type=Path, metavar="NEW_DIR", help="Windows only, launches the isolated file mode")
     action.add_argument("--analyze", type=Path, metavar="EXISTING_DIR", help="Read existing reports only")
     action.add_argument("--inspect", type=Path, metavar="CLIP", help="Read one file with numbered markers only")
+    action.add_argument("--verify-mux", type=Path, nargs=2, metavar=("SYNTHETIC", "NEW_MP4"),
+                        help="Offline 1440p60 C# writer round trip with marker and decoded hash checks")
     parser.add_argument("--crop", help="For --inspect only, width:height:x:y of target")
     parser.add_argument("--first", type=int, default=N)
     parser.add_argument("--count", type=int, default=N)
@@ -344,7 +381,9 @@ def main():
     parser.add_argument("--pairs", type=int, default=3)
     parser.add_argument("--encoder-only", action="store_true")
     args = parser.parse_args()
-    if args.inspect:
+    if args.verify_mux:
+        result = verify_mux(*args.verify_mux)
+    elif args.inspect:
         result = inspect_clip(args.inspect.resolve(strict=True), args.first, args.count, crop=args.crop)
     else:
         root = run(args) if args.run else args.analyze.resolve(strict=True)

@@ -9,6 +9,9 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="$(CoreDir)/Buffering/*.cs" />
+    <Compile Include="$(CoreDir)/Diagnostics/EncodeFileInput.cs" />
+    <Compile Include="$(CoreDir)/Diagnostics/EncodeFileWindow.cs" />
+    <Compile Include="$(CoreDir)/Diagnostics/EncodeFileRecording.cs" />
     <Compile Include="$(CoreDir)/Logging/Log.cs" />
     <Compile Include="$(CoreDir)/Saving/Mp4/*.cs" />
     <Compile Include="$(CoreDir)/Saving/ManualRecorder.cs" />

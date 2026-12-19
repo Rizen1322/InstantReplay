@@ -46,8 +46,8 @@ public partial class SystemPage : PageBase
     public override void OnHidden() => _load.Stop();
 
     /// <summary>
-    /// Записью занимается дискретная видеокарта, а WMI обычно первой отдаёт
-    /// встроенную — показываем ту, на которой реально работает энкодер.
+    /// В карточке оборудования предпочитаем дискретную видеокарту.
+    /// Активный адаптер захвата проверяем отдельно по описанию устройства D3D.
     /// </summary>
     private static GpuInfo? MainGpu(HardwareInfo info)
     {
@@ -63,8 +63,7 @@ public partial class SystemPage : PageBase
         var gpu = MainGpu(_info);
         GpuName.Text = gpu?.Name ?? "Видеокарта не определена";
         UpdateEncoderLine();
-        // У NVIDIA — её логотип: приложение кодирует прямо через NVENC, и это
-        // главная карта в системе. У остальных — нейтральный значок чипа.
+        // Логотип относится к карточке оборудования. Реальный кодировщик виден ниже.
         bool nvidia = gpu?.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) == true;
         GpuIcon.Data = (Geometry)FindResource(nvidia ? "Ico.Nvidia" : "Ico.Chip");
         GpuIcon.Filled = nvidia;
@@ -102,15 +101,16 @@ public partial class SystemPage : PageBase
         return $"{tail[..3]}.{tail[3..]}";
     }
 
-    private void UpdateEncoderLine()
+    private bool UpdateEncoderLine()
     {
         var gpu = _info is null ? null : MainGpu(_info);
         string driver = gpu is null ? "" : gpu.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase)
             ? NvidiaDriver(gpu.DriverVersion) : gpu.DriverVersion;
         var live = Services.Engine.ActiveEncoder;
         string prefix = driver.Length == 0 ? "" : $"Драйвер {driver}. ";
-        GpuSub.Text = prefix + (live?.Label ?? "Кодировщик не запущен");
+        GpuSub.Text = live?.LabelFor(gpu?.Name, driver) ?? prefix + "Кодировщик не запущен";
         GpuSub.ToolTip = live?.Details;
+        return live?.MatchesAdapter(gpu?.Name) == true;
     }
 
     /// <summary>«AMD Ryzen 5 9600X 6-Core Processor» — число ядер и так стоит рядом.</summary>
@@ -309,12 +309,14 @@ public partial class SystemPage : PageBase
 
     private void ShowLoad()
     {
-        UpdateEncoderLine();
+        bool sameAdapter = UpdateEncoderLine();
         bool running = Services.Engine.State is not (Core.Engine.EngineState.Stopped
                                                     or Core.Engine.EngineState.CaptureBlocked);
         LoadHint.Text = Services.Engine.State == Core.Engine.EngineState.CaptureBlocked
             ? "захват не восстановился"
             : running ? "" : "повтор выключен";
+
+        if (_gpuSpec is not null && (!running || !sameAdapter)) _gpuSpec.Text = _gpuSpecBase;
 
         if (!running)
         {
@@ -376,8 +378,9 @@ public partial class SystemPage : PageBase
         Show("Процессор", $"{cpuPercent:0.#}".Replace('.', ','), "%",
              $"от всех {Environment.ProcessorCount} потоков", cpuPercent);
 
-        if (_gpuSpec is not null && Services.Engine.VideoMemory is { } vram)
-            _gpuSpec.Text = $"{_gpuSpecBase}, запись занимает {vram.UsedMb} МБ";
+        if (_gpuSpec is not null && sameAdapter)
+            _gpuSpec.Text = Services.Engine.VideoMemory is { } vram
+                ? $"{_gpuSpecBase}, процесс Aura занимает {vram.UsedMb} МиБ" : _gpuSpecBase;
     }
 
     private static string Clock(int seconds) => $"{seconds / 60}:{seconds % 60:00}";

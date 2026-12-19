@@ -8,6 +8,11 @@ using Aura.Core.Saving.Mp4;
 
 // На входе только синтетические файлы. Ни окна, ни микрофона, ни сетевого доступа.
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+if (args is ["--packet-window", var prefix, var destination])
+{
+    PacketWindowCheck.Run(prefix, destination);
+    return;
+}
 if (args is ["--recovery", var input])
 {
     RecoveryCheck.Run(input);

@@ -135,6 +135,33 @@ public sealed class EncoderSessionInfoTests
     }
 
     [Fact]
+    public void Active_adapter_is_not_inferred_from_the_discrete_GPU_in_the_hardware_list()
+    {
+        var active = EncoderSessionInfo.Windows(VideoCodec.HEVC, false, 2560, 1440, 60,
+            BitrateMode.Quality, 30_000_000, 0, "AMD Radeon Graphics");
+        var other = active.LabelFor("NVIDIA GeForce RTX 3070", "555.00");
+        Assert.DoesNotContain("555.00", other);
+        Assert.Contains("AMD Radeon Graphics", other);
+        Assert.Contains("MFT", other);
+        Assert.Contains("1.2.3", active.LabelFor(" amd RADEON graphics ", "1.2.3"));
+        Assert.False((active with { Adapter = "" }).MatchesAdapter(""));
+        Assert.DoesNotContain("555.00", (active with { Adapter = "" }).LabelFor(null, "555.00"));
+    }
+
+    [Theory]
+    [InlineData(false, 5_529_600)]
+    [InlineData(true, 11_059_200)]
+    public void Packed_texture_size_uses_negotiated_depth_for_both_paths(bool ten, long bytes)
+    {
+        var mft = EncoderSessionInfo.Windows(VideoCodec.HEVC, ten, 2560, 1440, 60,
+            BitrateMode.Quality, 30_000_000, 0, "test");
+        var direct = EncoderSessionInfo.Direct(Make(BitrateMode.Quality),
+            new NvencSession.Applied { TenBit = ten ? 1 : 0 }, BitrateMode.Quality, false, "test");
+        Assert.Equal(bytes, mft.PackedTextureBytes);
+        Assert.Equal(bytes, direct.PackedTextureBytes);
+    }
+
+    [Fact]
     public void Native_calls_keep_separate_wall_times_and_never_invent_zero_for_missing_samples()
     {
         var times = new NvencCallTimes();

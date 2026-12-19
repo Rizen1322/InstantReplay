@@ -71,6 +71,19 @@ internal sealed record EncoderSessionInfo(
     internal string Label => $"{Backend} · {Codec} {Bits} бит · {RateControl}" +
                              (Nvenc is { } n ? $" · P{n.Preset}" : "");
 
+    // Видеокарта в списке WMI может отличаться от устройства захвата.
+    // Чужую версию драйвера и память процесса к активной сессии не привязываем.
+    internal bool MatchesAdapter(string? name) => !string.IsNullOrWhiteSpace(Adapter) &&
+        string.Equals(Adapter.Trim(), name?.Trim(), StringComparison.OrdinalIgnoreCase);
+
+    internal string LabelFor(string? name, string driver) => MatchesAdapter(name)
+        ? (driver.Length > 0 ? $"Драйвер {driver}. " : "") + Label
+        : (string.IsNullOrWhiteSpace(Adapter) ? "Адаптер неизвестен" : $"Захват на {Adapter}") + " · " + Label;
+
+    // Номинальный объём одной плотно упакованной текстуры, без выравнивания,
+    // отдельных поверхностей D3D и внутренних буферов драйвера.
+    internal long PackedTextureBytes => (long)Width * Height * 3 / (Bits == 10 ? 1 : 2);
+
     internal string Details =>
         $"{Label} · {Width}×{Height}@{Fps} · {Adapter}\n" +
         $"Выбрано {RequestedMode}, {RequestedBps / 1_000_000.0:0.##} Мбит/с. " +

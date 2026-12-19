@@ -91,6 +91,7 @@ internal static class EncodeFileSelfTest
         var inputGaps = new LatencyStats();
         int missedDeadlines = 0;
         long submitted = 0, duplicates = 0, dropped = 0, late = 0, noSlot = 0;
+        long candidates = 0, skipped = 0, blocked = 0;
         NvencStats.Snapshot nvencStart = default;
 
         using var recorder = input.Clip is null ? null : new EncodeFileRecording(input.Clip,
@@ -118,6 +119,10 @@ internal static class EncodeFileSelfTest
             dropped = Interlocked.Read(ref encoder.FramesDroppedRealQueue);
             late = Interlocked.Read(ref encoder.FramesDroppedLate);
             noSlot = Interlocked.Read(ref encoder.FramesDroppedNoSlot);
+            candidates = Interlocked.Read(ref encoder.PullCandidatesWindow);
+            skipped = Interlocked.Read(ref encoder.PullSkippedWindow);
+            blocked = Interlocked.Read(ref encoder.PacerBlocked);
+            Interlocked.Exchange(ref encoder.PullMaxSlotAgeTicks, 0);
         }
 
         void Submit(int index, bool motion)
@@ -211,6 +216,12 @@ internal static class EncodeFileSelfTest
             Dropped = encoder.FramesDroppedRealQueue - dropped,
             Late = encoder.FramesDroppedLate - late,
             NoSlot = encoder.FramesDroppedNoSlot - noSlot,
+            // Слоты, которые не удалось закрыть, не равны числу входных кадров.
+            // Включая хвост после последней подачи. Содержимое проверяется по меткам MP4.
+            PullCandidates = encoder.PullCandidatesWindow - candidates,
+            PullSkipped = encoder.PullSkippedWindow - skipped,
+            PacerBlocked = encoder.PacerBlocked - blocked,
+            MaxSelectedAgeMs = encoder.PullMaxSlotAgeTicks / 10_000.0,
             freezes.Over50, freezes.Over100, freezes.Over250, freezes.LongestMs
         };
         string buckets = string.Join(" ", output.MbpsPerTenSeconds.Select(v => v.ToString("F1")));
