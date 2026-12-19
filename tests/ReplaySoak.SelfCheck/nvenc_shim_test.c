@@ -1,0 +1,118 @@
+// Synthetic NVENC function table. No D3D device, NVIDIA DLL, capture or GPU.
+#include "../../src/native/Aura.Media/nvenc_shim.c"
+#include <stdlib.h>
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+#define API static NVENCSTATUS NVENCAPI
+static int attempt, fallback, released, registered;
+static NVENCSTATUS mapStatus, pictureStatus, reconfigureStatus;
+
+API open_device(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS* p, void** encoder) {
+    CHECK(p->apiVersion == NVENCAPI_VERSION && p->deviceType == NV_ENC_DEVICE_TYPE_DIRECTX);
+    *encoder = p->device;
+    return NV_ENC_SUCCESS;
+}
+API caps(void* e, GUID codec, NV_ENC_CAPS_PARAM* p, int* value) {
+    *value = p->capsToQuery == NV_ENC_CAPS_NUM_MAX_BFRAMES ? 2 :
+             p->capsToQuery == NV_ENC_CAPS_SUPPORT_10BIT_ENCODE ? !fallback : 1;
+    return NV_ENC_SUCCESS;
+}
+API preset(void* e, GUID codec, GUID id, NV_ENC_TUNING_INFO tuning, NV_ENC_PRESET_CONFIG* p) {
+    CHECK(tuning == NV_ENC_TUNING_INFO_HIGH_QUALITY);
+    CHECK(memcmp(&codec, &NV_ENC_CODEC_HEVC_GUID, sizeof(GUID)) == 0);
+    CHECK(memcmp(&id, fallback ? &NV_ENC_PRESET_P5_GUID : &NV_ENC_PRESET_P4_GUID, sizeof(GUID)) == 0);
+    return NV_ENC_SUCCESS;
+}
+API initialize(void* e, NV_ENC_INITIALIZE_PARAMS* p) {
+    ++attempt;
+    CHECK(p->enableEncodeAsync && p->enablePTD && p->frameRateNum == 60 && p->frameRateDen == 1);
+    CHECK(p->encodeWidth == (fallback ? 1920 : 2560) && p->encodeHeight == (fallback ? 1080 : 1440));
+    if (fallback && attempt == 1) {
+        CHECK(p->encodeConfig->rcParams.enableLookahead && p->encodeConfig->rcParams.multiPass);
+        return NV_ENC_ERR_UNSUPPORTED_PARAM;
+    }
+    return NV_ENC_SUCCESS;
+}
+API buffer(void* e, NV_ENC_CREATE_BITSTREAM_BUFFER* p) { p->bitstreamBuffer = e; return NV_ENC_SUCCESS; }
+API event_op(void* e, NV_ENC_EVENT_PARAMS* p) { CHECK(p->completionEvent); return NV_ENC_SUCCESS; }
+API destroy_buffer(void* e, NV_ENC_OUTPUT_PTR b) { return NV_ENC_SUCCESS; }
+API destroy(void* e) { return NV_ENC_SUCCESS; }
+API register_input(void* e, NV_ENC_REGISTER_RESOURCE* p) {
+    ++registered;
+    p->registeredResource = p->resourceToRegister;
+    return NV_ENC_SUCCESS;
+}
+API unregister_input(void* e, NV_ENC_REGISTERED_PTR b) { return NV_ENC_SUCCESS; }
+API map_input(void* e, NV_ENC_MAP_INPUT_RESOURCE* p) {
+    p->mappedResource = p->registeredResource;
+    return mapStatus;
+}
+API unmap(void* e, NV_ENC_INPUT_PTR b) { ++released; return NV_ENC_SUCCESS; }
+API picture(void* e, NV_ENC_PIC_PARAMS* p) { CHECK(p->inputTimeStamp == 123); return pictureStatus; }
+API reconfigure(void* e, NV_ENC_RECONFIGURE_PARAMS* p) { return reconfigureStatus; }
+
+static int fake_api(Session* s, char* err, int cap) {
+    s->api.nvEncOpenEncodeSessionEx = open_device;
+    s->api.nvEncGetEncodeCaps = caps;
+    s->api.nvEncGetEncodePresetConfigEx = preset;
+    s->api.nvEncInitializeEncoder = initialize;
+    s->api.nvEncCreateBitstreamBuffer = buffer;
+    s->api.nvEncRegisterAsyncEvent = s->api.nvEncUnregisterAsyncEvent = event_op;
+    s->api.nvEncDestroyBitstreamBuffer = destroy_buffer;
+    s->api.nvEncDestroyEncoder = destroy;
+    s->api.nvEncRegisterResource = register_input;
+    s->api.nvEncUnregisterResource = unregister_input;
+    s->api.nvEncMapInputResource = map_input;
+    s->api.nvEncUnmapInputResource = unmap;
+    s->api.nvEncEncodePicture = picture;
+    s->api.nvEncReconfigureEncoder = reconfigure;
+    return 1;
+}
+
+static void run(int quality, int retry) {
+    fallback = retry;
+    attempt = registered = released = 0;
+    int32_t max = quality ? 60000000 : 30000000;
+    AuraNvencConfig c = { 1, retry ? 1920 : 2560, retry ? 1080 : 1440, 60, 30000000, max, max,
+        1, 120, retry ? 5 : 4, retry ? 16 : 0, retry ? 2 : 0, retry, 0, 8, retry, 8, quality, 25 * 256 + 104 };
+    AuraNvencApplied a = {0};
+    void* handle = NULL;
+    char err[512] = {0};
+    CHECK(create_with_api(&c, &c, &a, &handle, err, sizeof(err), fake_api));
+    Session* s = handle;
+    NV_ENC_RC_PARAMS* rc = &s->config.rcParams;
+    CHECK(attempt == 1 + retry && a.bufferCount == 8 && a.tenBit == !retry && a.bFrames == 2 * retry);
+    CHECK(s->config.frameIntervalP == 1 + a.bFrames && s->config.gopLength == 120);
+    CHECK(memcmp(&s->config.profileGUID, retry ? &NV_ENC_HEVC_PROFILE_MAIN_GUID :
+                                             &NV_ENC_HEVC_PROFILE_MAIN10_GUID, sizeof(GUID)) == 0);
+    CHECK(rc->rateControlMode == (quality ? NV_ENC_PARAMS_RC_VBR : NV_ENC_PARAMS_RC_CBR));
+    CHECK(rc->averageBitRate == (quality ? 0 : 30000000));
+    CHECK(rc->maxBitRate == (uint32_t)max && rc->vbvBufferSize == (uint32_t)max);
+    CHECK(!quality || (rc->targetQuality == 25 && rc->targetQualityLSB == 104));
+    CHECK(a.multipass == 0 && a.lookahead == 0 && !a.temporalAq && a.spatialAq == retry);
+    CHECK(!rc->enableLookahead && !rc->multiPass && !rc->enableTemporalAQ && rc->enableAQ == retry);
+    reconfigureStatus = NV_ENC_ERR_UNSUPPORTED_PARAM;
+    CHECK(aura_nvenc_reconfigure(s, 2, 1) == -NV_ENC_ERR_UNSUPPORTED_PARAM && !rc->multiPass);
+    reconfigureStatus = NV_ENC_SUCCESS;
+    CHECK(aura_nvenc_reconfigure(s, 1, 0) == 0 && rc->multiPass == NV_ENC_TWO_PASS_QUARTER_RESOLUTION);
+    int64_t m, p;
+    mapStatus = NV_ENC_ERR_MAP_FAILED;
+    CHECK(aura_nvenc_encode_timed(s, &c, 123, 0, &m, &p) == -NV_ENC_ERR_MAP_FAILED);
+    CHECK(m >= 0 && p == -1 && !s->sent && !released);
+    mapStatus = NV_ENC_SUCCESS;
+    pictureStatus = NV_ENC_ERR_ENCODER_BUSY;
+    CHECK(aura_nvenc_encode_timed(s, &c, 123, 0, &m, &p) == -NV_ENC_ERR_ENCODER_BUSY);
+    CHECK(m >= 0 && p >= 0 && !s->sent && released == 1);
+    pictureStatus = NV_ENC_ERR_NEED_MORE_INPUT;
+    CHECK(aura_nvenc_encode_timed(s, &c, 123, 0, &m, &p) == 2 && s->sent == 1);
+    pictureStatus = NV_ENC_SUCCESS;
+    CHECK(aura_nvenc_encode(s, &a, 123, 0) == 1 && s->sent == 2 && registered == 2);
+    aura_nvenc_destroy(s);
+    CHECK(released == 3);
+}
+
+int main(void) {
+    for (int q = 0; q <= 1; ++q) for (int r = 0; r <= 1; ++r) run(q, r);
+    puts("PASS synthetic SDK table: HEVC P4/P5, CQ/CBR, retry, 8/10-bit, reconfigure, timed and legacy encode");
+    return 0;
+}

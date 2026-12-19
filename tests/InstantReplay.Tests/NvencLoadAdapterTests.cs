@@ -176,7 +176,7 @@ public sealed class NvencLoadAdapterTests
     }
 
     [Fact]
-    public void Freeze_gaps_between_real_frames_are_counted_with_cause()
+    public void Freeze_gaps_between_real_frames_are_counted_with_concurrent_losses()
     {
         var f = new FreezeStats();
         const long ms = 10_000;
@@ -192,7 +192,7 @@ public sealed class NvencLoadAdapterTests
         Assert.Equal(1, minute.Over250);
         Assert.Equal(1, minute.PipelineFreezes);
         Assert.Equal(300, minute.LongestMs);
-        Assert.Equal("конвейер", minute.LongestCause);
+        Assert.Equal("с потерями", minute.LongestCause);
         Assert.Equal(4, minute.RealFrames);
         Assert.Equal(1, minute.Duplicates);
         Assert.Equal(0, f.TakeAndReset().Frames);

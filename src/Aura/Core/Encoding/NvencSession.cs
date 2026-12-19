@@ -70,6 +70,10 @@ internal sealed partial class NvencSession : INvencSession
     [LibraryImport(Dll, EntryPoint = "aura_nvenc_encode")]
     private static partial int EncodeNative(IntPtr session, IntPtr texture, long pts, int forceIdr);
 
+    [LibraryImport(Dll, EntryPoint = "aura_nvenc_encode_timed")]
+    private static partial int EncodeTimed(IntPtr session, IntPtr texture, long pts, int forceIdr,
+                                           out long mapTicks, out long pictureTicks);
+
     [LibraryImport(Dll, EntryPoint = "aura_nvenc_end")]
     private static partial void End(IntPtr session);
 
@@ -261,8 +265,18 @@ internal sealed partial class NvencSession : INvencSession
     /// ошибка, выход придёт позже), 0 — нет свободного выходного буфера, иначе минус
     /// код NVENCSTATUS (-1000 — текстуру не удалось зарегистрировать).
     /// </summary>
-    public int Encode(IntPtr texture, long pts, bool forceIdr) =>
-        EncodeNative(_session, texture, pts, forceIdr ? 1 : 0);
+    private bool _hasTimings = true;
+
+    public int Encode(IntPtr texture, long pts, bool forceIdr, out long mapTicks, out long pictureTicks)
+    {
+        if (_hasTimings)
+        {
+            try { return EncodeTimed(_session, texture, pts, forceIdr ? 1 : 0, out mapTicks, out pictureTicks); }
+            catch (EntryPointNotFoundException) { _hasTimings = false; }
+        }
+        mapTicks = pictureTicks = -1;
+        return EncodeNative(_session, texture, pts, forceIdr ? 1 : 0);
+    }
 
     /// <summary>
     /// Второй проход (0 нет, 1 в четверть разрешения, 2 полный) и пространственный AQ

@@ -27,6 +27,15 @@ jobs:
         run: dotnet test tests/InstantReplay.Tests/InstantReplay.Tests.csproj -c Release --nologo
       - name: Build Windows application
         run: dotnet build src/Aura/Aura.csproj -c Release -r win-x64 --nologo
+      - name: NVENC shim with synthetic SDK callbacks (no GPU)
+        shell: pwsh
+        run: |
+          $zig = (./packaging/get_zig.ps1 | Select-Object -Last 1)
+          $exe = Join-Path $env:RUNNER_TEMP "nvenc_shim_test.exe"
+          & $zig cc -std=c11 -Wall -Werror -Ithird_party/nvenc tests/ReplaySoak.SelfCheck/nvenc_shim_test.c -o $exe
+          if ($LASTEXITCODE) { throw 'Native callback test failed to compile.' }
+          & $exe
+          if ($LASTEXITCODE) { throw 'Native callback assertion failed.' }
       - name: First and repeated offscreen launches of Aura
         shell: pwsh
         run: |

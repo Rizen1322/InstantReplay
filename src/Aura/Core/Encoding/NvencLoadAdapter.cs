@@ -37,6 +37,34 @@ internal sealed class LatencyStats
 }
 
 /// <summary>
+/// Время на вызывающем потоке. CopyResource ставит копию в очередь видеокарты,
+/// поэтому это не длительность копирования на GPU. Вложенные вызовы NVENC
+/// входят в общее время отправки, их нельзя прибавлять к нему повторно.
+/// </summary>
+internal sealed class NvencCallTimes
+{
+    private readonly LatencyStats _deviceWait = new(), _copy = new(), _map = new(), _picture = new();
+    private static readonly double ToMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+    public void Copy(long beforeLock, long entered, long returned)
+    {
+        _deviceWait.Add((entered - beforeLock) * ToMs);
+        _copy.Add((returned - entered) * ToMs);
+    }
+
+    public void Submit(long mapTicks, long pictureTicks)
+    {
+        if (mapTicks >= 0) _map.Add(mapTicks * ToMs);
+        if (pictureTicks >= 0) _picture.Add(pictureTicks * ToMs);
+    }
+
+    public readonly record struct Snapshot(LatencyStats.Summary DeviceWait, LatencyStats.Summary Copy,
+                                           LatencyStats.Summary Map, LatencyStats.Summary Picture);
+
+    public Snapshot Take() => new(_deviceWait.Take(), _copy.Take(), _map.Take(), _picture.Take());
+}
+
+/// <summary>
 /// Гистограмма задержек за весь сеанс: перцентили без хранения каждого замера.
 /// Шаг 0.1 мс до 100 мс, дальше 1 мс до 2 с; всё длиннее в последнюю корзину.
 /// </summary>
@@ -86,10 +114,8 @@ internal sealed class LatencyHistogram
 /// Время в файле идёт по ровной сетке 1/fps, и там, где настоящего кадра не было,
 /// стоит повтор прошлого. ffprobe такой файл считает идеальным, а человек видит
 /// замершую игру. Поэтому считаем промежутки между НАСТОЯЩИМИ кадрами, дошедшими
-/// до энкодера, и разбираем причину:
-/// • «захват» — новых кадров не было вовсе (завис захват или на экране ничего не
-///   менялось: статичный рабочий стол и меню тоже сюда);
-/// • «конвейер» — кадры были, но потерялись по дороге (очередь энкодера, опоздание).
+/// до энкодера. Рост счётчика потерь за тот же промежуток — совпадение по
+/// времени. При его отсутствии источник может быть статичен или задержан.
 /// </summary>
 internal sealed class FreezeStats
 {
@@ -104,7 +130,7 @@ internal sealed class FreezeStats
     public string LongestCause = "";
 
     /// <summary>Кадр пошёл в энкодер. lostSoFar — счётчик потерянных настоящих кадров.</summary>
-    /// <returns>Длина стоп-кадра, который закрыл этот кадр, мс (0 — его не было) и чья вина.</returns>
+    /// <returns>Длина стоп-кадра, который закрыл этот кадр, мс (0 — его не было) и совпадение с потерей кадров.</returns>
     public (double GapMs, bool Pipeline) Add(long ticks, bool duplicate, long lostSoFar, double frameMs)
     {
         (double, bool) freeze = default;
@@ -124,7 +150,7 @@ internal sealed class FreezeStats
                     if (gap > 250) Over250++;
                     if (pipeline) PipelineFreezes++;
                     FrozenMs += gap - frameMs;
-                    if (gap > LongestMs) { LongestMs = gap; LongestCause = pipeline ? "конвейер" : "захват"; }
+                    if (gap > LongestMs) { LongestMs = gap; LongestCause = pipeline ? "с потерями" : "без отмеченных потерь"; }
                     freeze = (gap, pipeline);
                 }
             }
@@ -159,7 +185,7 @@ internal sealed class FreezeStats
     }
 
     public override string ToString() =>
-        $"стоп-кадров >50 мс {Over50} (>100: {Over100}, >250: {Over250}, из них по вине конвейера {PipelineFreezes}), " +
+        $"стоп-кадров >50 мс {Over50} (>100: {Over100}, >250: {Over250}, из них с потерями {PipelineFreezes}), " +
         $"самый долгий {LongestMs:F0} мс{(LongestCause.Length > 0 ? $" ({LongestCause})" : "")}, " +
         $"всего стояло {FrozenMs / 1000:F1} с, настоящих кадров {RealFrames} из {Frames} " +
         $"({(Frames == 0 ? 0 : RealFrames * 100.0 / Frames):F0}%)";

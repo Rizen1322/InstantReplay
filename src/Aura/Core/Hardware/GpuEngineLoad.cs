@@ -7,9 +7,9 @@ namespace Aura.Core.Hardware;
 /// (NVENC). Счётчики Windows «GPU Engine», средние за время между замерами.
 ///
 /// ЗАЧЕМ. Время отправки кадра в NVENC растёт не только когда занят сам NVENC: его
-/// тормозят и синхронизация Direct3D, и копии текстур, и очередь драйвера. По двум
-/// цифрам сразу видно разницу: «3D 99%, Encode 35%» значит видеокарту задушила
-/// игра, «3D 80%, Encode 100%» значит не вытягивает сам кодировщик.
+/// тормозят и синхронизация Direct3D, и копии текстур, и очередь драйвера.
+/// Эти цифры отражают все процессы на адаптере. Сами по себе они не позволяют
+/// назначить причину остановки или определить виновное приложение.
 ///
 /// Диспетчер задач показывает для движка сумму по всем процессам, для типа движка
 /// самый загруженный из движков этого типа. Так же и здесь. Замер раз в минуту
@@ -46,13 +46,15 @@ internal sealed class GpuEngineLoad : IDisposable
     }
 
     /// <summary>Загрузка с прошлого вызова, проценты; null — счётчики недоступны.</summary>
-    public (double Graphics, double Encode)? Sample()
+    public (double? Graphics, double? Encode)? Sample()
     {
         if (_query == IntPtr.Zero || !_primed) return null;
         try
         {
             if (PdhCollectQueryData(_query) != 0) return null;
-            return (Busiest(_counter3D), Busiest(_counterEncode));
+            double? graphics = ReadBusiest(_counter3D, _adapter);
+            double? encode = ReadBusiest(_counterEncode, _adapter);
+            return graphics is null && encode is null ? null : (graphics, encode);
         }
         catch { return null; }
     }
@@ -71,7 +73,10 @@ internal sealed class GpuEngineLoad : IDisposable
         return $"GPU 3D {Percent(_counter3D)}, Copy {Percent(_counterCopy)}, Encode {Percent(_counterEncode)}, VRAM всего занято {memory}";
     }
 
-    internal static double Busiest(IntPtr counter) => ReadBusiest(counter, null) ?? 0;
+    internal static double? Busiest(IntPtr counter) => ReadBusiest(counter, null);
+
+    internal static string PercentOrUnknown(double? value) =>
+        value is double n && double.IsFinite(n) && n >= 0 ? $"{n:F0}%" : "н/д";
 
     /// <summary>Сумма по процессам для каждого движка, затем самый загруженный движок.</summary>
     private static double? ReadBusiest(IntPtr counter, string? adapter)
@@ -92,6 +97,7 @@ internal sealed class GpuEngineLoad : IDisposable
                 // Недостоверное значение (процесс только что исчез, счётчик ещё не
                 // готов) не считаем: нулём или мусором оно исказило бы максимум
                 if (item.CStatus is not (PdhCstatusValidData or PdhCstatusNewData)) continue;
+                if (!double.IsFinite(item.Value) || item.Value < 0) continue;
                 string name = Marshal.PtrToStringUni(item.Name) ?? "";
                 // «pid_1234_luid_0x…_phys_0_eng_3_engtype_3D»: движок — всё после pid
                 int luid = name.IndexOf("luid_", StringComparison.Ordinal);

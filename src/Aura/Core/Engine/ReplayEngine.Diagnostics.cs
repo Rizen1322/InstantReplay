@@ -42,10 +42,11 @@ public sealed partial class ReplayEngine
         _lastSubmitted = _lastEncoded = _lastDropped = _lastDiscardedDuplicates =
             _lastSuppressedDuplicates = _lastDuplicated = _lastReceived = _lastAccepted = 0;
         _lastRequests = _lastPacerBlocked = _lastSkippedBeforeConvert = _lastSkippedSameSlot = 0;
-        _lastProcessed = 0;
+        _lastNoSlot = _lastLate = _lastProcessed = 0;
         _statsWindowStart = DateTime.UtcNow;
         // Счётчики загрузки GPU заводим сразу: первое значение появится к первой минуте
-        _gpuLoad ??= new Aura.Core.Hardware.GpuEngineLoad();
+        if (_pipeline.Capture is { } source && VideoEncoder.AdapterLuidOf(source.D3DDevice) is long luid)
+            _gpuLoad ??= new Hardware.GpuEngineLoad(luid);
         _statsTimer?.Dispose();
         _statsTimer = new System.Threading.Timer(_ => { Capture.ProcessQos.Ensure(); DumpStats("за минуту"); },
             null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
@@ -64,19 +65,15 @@ public sealed partial class ReplayEngine
     private static bool _hagsAdvised;
     private static bool? _hags;
 
-    /// <summary>
-    /// Запись проседает, потому что игра забрала видеокарту, а поднять Aura выше
-    /// игры мешает включённый HAGS (см. App.RaiseGpuPriority). Один раз за запуск
-    /// пишем в лог, что поможет: выключить HAGS в настройках Windows.
-    /// </summary>
-    private void AdviseHagsIfStarved(FreezeStats freezes, (double Graphics, double Encode)? gpu)
+    // Показания 3D охватывают весь адаптер. Имя процесса и причина задержки неизвестны.
+    private void AdviseHagsIfStarved(FreezeStats freezes, (double? Graphics, double? Encode)? gpu)
     {
-        if (_hagsAdvised || gpu is not { } load || load.Graphics < 85 || freezes.Over100 < 10) return;
+        if (_hagsAdvised || gpu?.Graphics is not double graphics || graphics < 85 || freezes.Over100 < 10) return;
         _hags ??= Aura.Core.Hardware.GpuScheduling.HagsEnabled();
         if (_hags != true) return;
         _hagsAdvised = true;
-        Log.Warn("Engine", $"Игра заняла видеокарту на {load.Graphics:F0}%, стоп-кадров дольше 100 мс за минуту: " +
-                           $"{freezes.Over100}. Включён HAGS, поэтому Aura не может встать в очередь впереди игры");
+        Log.Warn("Engine", $"Загрузка 3D на адаптере захвата {graphics:F0}%, пауз дольше 100 мс за окно {freezes.Over100}. " +
+                           "Включён HAGS. Проверьте очередь, копирование и ожидание кодировщика.");
         // Только в лог: всплывающий совет в игре мешал больше, чем помогал
     }
 
@@ -182,14 +179,19 @@ public sealed partial class ReplayEngine
         var queue = enc.TakeQueueMinute();
         // Счётчик меряет между двумя замерами: при первом создании значения ещё нет
         var gpuLoad = _gpuLoad?.Sample();
-        _gpuLoad ??= new Aura.Core.Hardware.GpuEngineLoad();
+        static string Percent(double? value) => Hardware.GpuEngineLoad.PercentOrUnknown(value);
         Log.Info("Engine", $"Плавность: {freezes}; очередь энкодера до {queue.MaxDepth} кадров, самый старый ждал {queue.MaxAgeMs:F0} мс" +
-                           (gpuLoad is { } g ? $"; загрузка GPU: 3D {g.Graphics:F0}%, Video Encode {g.Encode:F0}%" : ""));
+                           $"; адаптер захвата, все процессы: 3D {Percent(gpuLoad?.Graphics)}, Video Encode {Percent(gpuLoad?.Encode)}");
         AdviseHagsIfStarved(freezes, gpuLoad);
         if (submitLatency.Count > 0)
             Log.Info("Engine", $"NVENC: отправка кадра {submitLatency}; до выхода {encodeLatency} " +
                                "(с B-кадрами 30–50 мс это буферизация, не перегруз)" +
                                (enc.NvencLoadLevel is { Length: > 0 } level ? $"; ступень «{level}»" : ""));
+
+        if (enc.TakeNvencCallTimes() is { } calls && (calls.Copy.Count > 0 || calls.Map.Count > 0))
+            Log.Info("Engine", $"NVENC на CPU, ожидание замка устройства {calls.DeviceWait}, " +
+                               $"CopyResource {calls.Copy}, nvEncMapInputResource {calls.Map}, " +
+                               $"nvEncEncodePicture {calls.Picture}, пик кадров в работе за сеанс {enc.MaxInFlight}");
 
         string probe = Diagnostics.PipelineProbe.TakeReport();
         if (probe.Length > 0) Log.Info("Engine", probe);

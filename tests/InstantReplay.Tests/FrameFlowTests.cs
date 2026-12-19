@@ -6,6 +6,16 @@ namespace InstantReplay.Tests;
 public sealed class FrameFlowTests
 {
     [Fact]
+    public void Unavailable_gpu_counter_is_different_from_a_measured_idle_engine()
+    {
+        Assert.Null(Aura.Core.Hardware.GpuEngineLoad.Busiest(IntPtr.Zero));
+        Assert.Equal("н/д", Aura.Core.Hardware.GpuEngineLoad.PercentOrUnknown(null));
+        Assert.Equal("н/д", Aura.Core.Hardware.GpuEngineLoad.PercentOrUnknown(double.NaN));
+        Assert.Equal("0%", Aura.Core.Hardware.GpuEngineLoad.PercentOrUnknown(0));
+        Assert.Equal("95%", Aura.Core.Hardware.GpuEngineLoad.PercentOrUnknown(95));
+    }
+
+    [Fact]
     public void Source_refresh_skips_and_static_repeats_are_not_confirmed_drops()
     {
         var flow = new FrameFlow(0, 144, 60, 60, 0, 12, 0, 0, 10, 0, 0);

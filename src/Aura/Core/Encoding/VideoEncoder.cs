@@ -462,6 +462,8 @@ public sealed class VideoEncoder : IDisposable
 
     /// <summary>От отправки кадра до готового выхода, за минуту статистики.</summary>
     private readonly LatencyStats _encodeMinute = new();
+    private NvencCallTimes? _callTimes;
+    internal NvencCallTimes.Snapshot? TakeNvencCallTimes() => _callTimes?.Take();
     internal LatencyStats.Summary TakeSubmitLatency() => _submitMinute.Take();
     internal LatencyStats.Summary TakeEncodeLatency() => _encodeMinute.Take();
 
@@ -681,6 +683,7 @@ public sealed class VideoEncoder : IDisposable
     {
         _sessionInfo = EncoderSessionInfo.Direct(config, session.Settings, BitrateMode,
             session is RemoteNvencSession, AdapterDescriptionOf(_device!));
+        if (session is NvencSession) _callTimes = new NvencCallTimes();
         _maxInputQueue = Math.Max(8, _copyPool!.Slots - 4);
         _nvencHeader = session.SequenceHeader();
 
@@ -1055,7 +1058,15 @@ public sealed class VideoEncoder : IDisposable
             // тем же замком, что копии захвата. Сам вызов NVENC — вне замка: прежде он ждал
             // видеокарту внутри замка устройства, и вставал весь конвейер.
             var slotInput = _nvencInputs[(int)(_nvencSubmitted % _nvencInputs.Length)];
-            lock (_device!) _nvencContext!.CopyResource(slotInput, item.Texture);
+            long waiting = System.Diagnostics.Stopwatch.GetTimestamp();
+            long entered, returned;
+            lock (_device!)
+            {
+                entered = System.Diagnostics.Stopwatch.GetTimestamp();
+                _nvencContext!.CopyResource(slotInput, item.Texture);
+                returned = System.Diagnostics.Stopwatch.GetTimestamp();
+            }
+            _callTimes?.Copy(waiting, entered, returned);
             pool.Release(item.Texture);   // перезапись слота встанет на видеокарте после этой копии
             EncodeInProcess(session, item, slotInput);
             return;
@@ -1106,8 +1117,9 @@ public sealed class VideoEncoder : IDisposable
             while (inFlight > (peak = Interlocked.Read(ref MaxInFlight)))
                 if (Interlocked.CompareExchange(ref MaxInFlight, inFlight, peak) == peak) break;
 
-            result = session.Encode(input.NativePointer, item.Ticks, forceIdr);
+            result = session.Encode(input.NativePointer, item.Ticks, forceIdr, out long map, out long picture);
             double submitMs = System.Diagnostics.Stopwatch.GetElapsedTime(submitStart).TotalMilliseconds;
+            _callTimes?.Submit(map, picture);
             _submitWindow.Add(submitMs);
             _submitMinute.Add(submitMs);
             _submitSession.Add(submitMs);
@@ -2452,7 +2464,7 @@ public sealed class VideoEncoder : IDisposable
         // не видно, совпал ли он с чтением кадра в память или с чем-то ещё в логе
         var (readEndedMs, readWaitedMs) = Capture.ScreenshotService.LastReadback;
         bool duringReadback = readWaitedMs > 0 && Environment.TickCount64 - readEndedMs < gapMs + 250;
-        Log.Info("Encoder", $"Стоп-кадр {gapMs:F0} мс ({(pipeline ? "конвейер" : "захват")}), в очереди {_inputQueue.Count}" +
+        Log.Info("Encoder", $"Стоп-кадр {gapMs:F0} мс ({(pipeline ? "с потерями" : "без отмеченных потерь")}), в очереди {_inputQueue.Count}" +
                             (duringReadback ? $"; рядом шло чтение кадра в память, ждало {readWaitedMs:F0} мс" : ""));
     }
 

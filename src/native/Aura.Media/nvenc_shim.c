@@ -6,7 +6,7 @@
 // компилятор по официальному заголовку, а наружу торчит десяток простых функций.
 //
 // Модель работы:
-// • у NVENC своё устройство D3D11 (как у OBS), и все вызовы идут из ОДНОГО потока
+// • обычно NVENC на устройстве D3D11 захвата, все вызовы идут из ОДНОГО потока
 //   Aura: подача, забор выхода и снятие отображения. Прежде подача и выдача шли из
 //   двух потоков на общем с захватом устройстве, и драйвер внутри вызова NVENC
 //   держал замок устройства, пока другие наши потоки ждали его же;
@@ -115,7 +115,7 @@ typedef struct Session {
     TraceEntry trace[TRACE_SIZE];
     volatile LONG traceNext;
     char lastError[256];
-    char rcInfo[512];          // итоговое управление битрейтом, как его вернул драйвер
+    char rcInfo[512];          // принятые на старте параметры, без чтения обратно
     NV_ENC_CONFIG config;          // настройки, с которыми сессия работает сейчас
     NV_ENC_INITIALIZE_PARAMS init; // init.encodeConfig указывает на config выше
     uint8_t* out;              // копия последнего выхода: растёт под самый большой кадр
@@ -140,10 +140,11 @@ static int trace_begin(Session* s, int api, int64_t frame) {
     return (int)i;
 }
 
-static void trace_end(Session* s, int i, NVENCSTATUS status) {
+static int64_t trace_end(Session* s, int i, NVENCSTATUS status) {
     TraceEntry* e = &s->trace[i % TRACE_SIZE];
     e->status = (int)status;
     e->exit = qpc_now();
+    return e->exit - e->enter;
 }
 
 static void remember_error(Session* s, const char* call, NVENCSTATUS status) {
@@ -256,7 +257,7 @@ static void describe_rc(Session* s) {
     snprintf(s->rcInfo, sizeof s->rcInfo,
              "режим %s, средний %u, потолок %u, VBV %u (начальный %u), целевое качество %.2f, "
              "minQP %s(%u/%u/%u), maxQP %s(%u/%u/%u), начальный QP %s, constQP %u/%u/%u, "
-             "проходов %d, AQ %u/%u (сила %u), просмотр вперёд %u (%u), zeroReorderDelay %u, strictGOP %u, "
+             "multiPass %d, AQ %u/%u (сила %u), просмотр вперёд %u (%u), zeroReorderDelay %u, strictGOP %u, "
              "GOP %u, P-интервал %d, tuning %d",
              rc->rateControlMode == NV_ENC_PARAMS_RC_CBR ? "CBR"
                  : rc->rateControlMode == NV_ENC_PARAMS_RC_CONSTQP ? "постоянный QP"
@@ -279,15 +280,16 @@ AURA_EXPORT int aura_nvenc_rc_info(void* handle, char* buffer, int capacity) {
     return lstrlenA(buffer);
 }
 
-AURA_EXPORT int aura_nvenc_create(void* d3d11Device, const AuraNvencConfig* cfg, AuraNvencApplied* applied,
-                                  void** out, char* err, int errCap) {
+// При проверке без GPU таблицу функций предоставляет тест внутри той же единицы трансляции.
+static int create_with_api(void* d3d11Device, const AuraNvencConfig* cfg, AuraNvencApplied* applied,
+                           void** out, char* err, int errCap, int (*load)(Session*, char*, int)) {
     *out = NULL;
     Session* s = (Session*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Session));
     if (!s) { set_error(err, errCap, "нет памяти", 0); return 0; }
     InitializeCriticalSection(&s->lock);
     InitializeCriticalSection(&s->apiLock);
 
-    if (!open_api(s, err, errCap)) { destroy_session(s); return 0; }
+    if (!load(s, err, errCap)) { destroy_session(s); return 0; }
 
     NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open = { 0 };
     open.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
@@ -512,6 +514,11 @@ AURA_EXPORT int aura_nvenc_create(void* d3d11Device, const AuraNvencConfig* cfg,
     return 1;
 }
 
+AURA_EXPORT int aura_nvenc_create(void* d3d11Device, const AuraNvencConfig* cfg, AuraNvencApplied* applied,
+                                  void** out, char* err, int errCap) {
+    return create_with_api(d3d11Device, cfg, applied, out, err, errCap, open_api);
+}
+
 static NV_ENC_REGISTERED_PTR register_texture(Session* s, void* texture) {
     for (int i = 0; i < s->registeredCount; i++)
         if (s->registered[i].texture == texture) return s->registered[i].handle;
@@ -593,7 +600,12 @@ AURA_EXPORT int aura_nvenc_free_slots(void* handle) {
 
 // Отправить кадр. 1 — принят, 2 — принят с NV_ENC_ERR_NEED_MORE_INPUT (выход позже),
 // 0 — нет свободного буфера, <0 — ошибка NVENC.
-AURA_EXPORT int aura_nvenc_encode(void* handle, void* texture, int64_t pts, int forceIdr) {
+// Длительности вызовов на CPU в тиках QPC. Берём существующие метки журнала.
+// -1 означает, что до соответствующего вызова дело не дошло.
+AURA_EXPORT int aura_nvenc_encode_timed(void* handle, void* texture, int64_t pts, int forceIdr,
+                                       int64_t* mapTicks, int64_t* pictureTicks) {
+    if (mapTicks) *mapTicks = -1;
+    if (pictureTicks) *pictureTicks = -1;
     Session* s = (Session*)handle;
     if (!s || !s->encoder) return -1;
     EnterCriticalSection(&s->lock);
@@ -617,7 +629,8 @@ AURA_EXPORT int aura_nvenc_encode(void* handle, void* texture, int64_t pts, int 
     map.registeredResource = reg;
     int t = trace_begin(s, API_MAP, seq);
     NVENCSTATUS st = s->api.nvEncMapInputResource(s->encoder, &map);
-    trace_end(s, t, st);
+    int64_t elapsed = trace_end(s, t, st);
+    if (mapTicks) *mapTicks = elapsed;
     if (st != NV_ENC_SUCCESS) { remember_error(s, "nvEncMapInputResource", st); LeaveCriticalSection(&s->apiLock); return -(int)st; }
 
     NV_ENC_PIC_PARAMS pic = { 0 };
@@ -637,7 +650,8 @@ AURA_EXPORT int aura_nvenc_encode(void* handle, void* texture, int64_t pts, int 
     slot->mappedSeq = seq;
     t = trace_begin(s, API_ENCODE, seq);
     st = s->api.nvEncEncodePicture(s->encoder, &pic);
-    trace_end(s, t, st);
+    elapsed = trace_end(s, t, st);
+    if (pictureTicks) *pictureTicks = elapsed;
     if (st != NV_ENC_SUCCESS && st != NV_ENC_ERR_NEED_MORE_INPUT) {
         remember_error(s, "nvEncEncodePicture", st);
         s->api.nvEncUnmapInputResource(s->encoder, map.mappedResource);
@@ -651,6 +665,11 @@ AURA_EXPORT int aura_nvenc_encode(void* handle, void* texture, int64_t pts, int 
     s->sent++;
     LeaveCriticalSection(&s->lock);
     return st == NV_ENC_ERR_NEED_MORE_INPUT ? 2 : 1;
+}
+
+// Старый ABI остаётся для хоста, rc_probe и предыдущих версий Aura.
+AURA_EXPORT int aura_nvenc_encode(void* handle, void* texture, int64_t pts, int forceIdr) {
+    return aura_nvenc_encode_timed(handle, texture, pts, forceIdr, NULL, NULL);
 }
 
 // Сообщить о конце потока: NVENC выдаст всё, что держит у себя.

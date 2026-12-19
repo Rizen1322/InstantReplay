@@ -87,6 +87,25 @@ public sealed class EncoderSessionInfoTests
     }
 
     [Fact]
+    public void Native_calls_keep_separate_wall_times_and_never_invent_zero_for_missing_samples()
+    {
+        var times = new NvencCallTimes();
+        long second = System.Diagnostics.Stopwatch.Frequency;
+        times.Copy(100, 100 + second / 10, 100 + second / 10 + second / 50);
+        times.Submit(-1, -1);
+        times.Submit(second / 20, -1);
+        times.Submit(0, second / 5);
+        var s = times.Take();
+        Assert.Equal(100, s.DeviceWait.Max, 3);
+        Assert.Equal(20, s.Copy.Max, 3);
+        Assert.Equal(2, s.Map.Count);
+        Assert.Equal(50, s.Map.Max, 3);
+        Assert.Equal(1, s.Picture.Count);
+        Assert.Equal(200, s.Picture.P95, 3);
+        Assert.Equal(0, times.Take().Map.Count);
+    }
+
+    [Fact]
     public void Av1_never_claims_calibrated_cq_and_avc_profile_is_left_to_preset()
     {
         var applied = new NvencSession.Applied { BufferCount = 8 };
