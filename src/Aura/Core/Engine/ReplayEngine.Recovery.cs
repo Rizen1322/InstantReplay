@@ -108,6 +108,7 @@ public sealed partial class ReplayEngine
                         if (_stopRequested || observedGeneration != Interlocked.Read(ref _captureGeneration)) return;
                         if (cancellation.IsCancellationRequested) return;
                         StopLocked(PipelineStopIntent.CaptureRestart);
+                        if (_state == EngineState.CaptureBlocked) return;
                         restartGeneration = Interlocked.Read(ref _captureGeneration);
                         if (_state != EngineState.Recovering)
                             throw new InvalidOperationException("Остановка видеоконвейера не завершилась");
@@ -169,6 +170,7 @@ public sealed partial class ReplayEngine
                             {
                                 StartLocked(preserveBuffers: true, candidate, candidateTarget);
                             }
+                            catch (Exception) when (_state == EngineState.CaptureBlocked) { return; }
                             catch (CaptureOutputHeldException held)
                             {
                                 EnterTerminalCaptureBlockedLocked(cancellation,

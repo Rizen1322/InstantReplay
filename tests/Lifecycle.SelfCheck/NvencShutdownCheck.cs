@@ -16,6 +16,7 @@ public static class NvencShutdownCheck
         try
         {
             CheckCleanShutdown();
+            CheckFailedRelease();
             CheckInitRollback(blockDestroy: false);
             CheckInitRollback(blockDestroy: true);
             foreach (string phase in new[] { "EndOfStream", "TryGet", "Dispose" })
@@ -23,6 +24,32 @@ public static class NvencShutdownCheck
         }
         finally { VideoEncoder.DirectNvencDisabled = oldDisabled; }
         Console.WriteLine("PASS: NVENC shutdown preserves clean tail output and abandons blocked EOS/drain/destroy; init rollback skips draining and rejects unsafe fallback");
+    }
+
+    private static void CheckFailedRelease()
+    {
+        VideoEncoder.DirectNvencDisabled = false;
+        using var encoder = CreateEncoder(out var session);
+        session.FailRelease = true;
+        int delivered = 0;
+        encoder.FrameEncoded += _ => Interlocked.Increment(ref delivered);
+        var running = typeof(VideoEncoder).GetField("_running", Private)!;
+        var loop = typeof(VideoEncoder).GetMethod("NvencLoop", Private)!;
+        running.SetValue(encoder, true);
+        var thread = new Thread(() => loop.Invoke(encoder, null)) { IsBackground = true };
+        thread.Start();
+        try
+        {
+            Require(session.Entered.Wait(4000), "Release failure did not stop submission");
+            Require(VideoEncoder.DirectNvencDisabled && delivered == 1, "The intact output should still be delivered once");
+        }
+        finally
+        {
+            running.SetValue(encoder, false);
+            Require(thread.Join(4000), "Encoder loop did not exit");
+        }
+        Require(session.PollsAfterFailure == 0, "Encoder tried to reuse a failed session after releasing its output");
+        Console.WriteLine("PASS: release failure preserves the copied packet and prevents another input on the failed session");
     }
 
     private static void CheckCleanShutdown()
@@ -138,6 +165,8 @@ public static class NvencShutdownCheck
         public Thread? BlockedThread;
         public int DestroyCalls;
         public int DrainCalls;
+        public bool FailRelease;
+        public int PollsAfterFailure;
         private int _outputCount;
         private readonly byte[] _reusedBuffer = new byte[1];
 
@@ -155,7 +184,22 @@ public static class NvencShutdownCheck
             switch (name)
             {
                 case "EndOfStream": return null;
-                case "get_PendingCount": return 2 - _outputCount;
+                case "get_Settings":
+                    var settings = Activator.CreateInstance(targetMethod.ReturnType)!;
+                    targetMethod.ReturnType.GetField("BufferCount")!.SetValue(settings, 4);
+                    return settings;
+                case "get_ReleaseFailed": return FailRelease && _outputCount > 0;
+                case "SequenceHeader": return null;
+                case "Trace":
+                    if (FailRelease) Entered.Set();
+                    return "simulated NVENC session";
+                case "get_PendingCount":
+                    if (FailRelease && _outputCount > 0)
+                    {
+                        PollsAfterFailure++;
+                        return 0;
+                    }
+                    return 2 - _outputCount;
                 case "TryGet":
                     _reusedBuffer[0] = (byte)++_outputCount;
                     return (new ArraySegment<byte>(_reusedBuffer), 100L * _outputCount, 3);

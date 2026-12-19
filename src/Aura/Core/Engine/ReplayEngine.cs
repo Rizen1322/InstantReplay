@@ -379,6 +379,7 @@ public sealed partial class ReplayEngine : IDisposable
         {
             if (_state == EngineState.CaptureBlocked) throw CaptureBlockedStartException();
             if (_state != EngineState.Stopped) return true;
+            AbandonedPipelines.RequireCapacity();
 
             DesktopSessionSnapshot snapshot = ProbeDesktop();
             if (!snapshot.InteractiveDesktopActive)
@@ -422,6 +423,7 @@ public sealed partial class ReplayEngine : IDisposable
     {
         if (_state == EngineState.CaptureBlocked) throw CaptureBlockedStartException();
         if (_state != EngineState.Stopped) return;
+        AbandonedPipelines.RequireCapacity();
         // Нет места на диске — повтор не включаем вовсе: копить в памяти клип,
         // который потом не поместится в файл, значит обмануть человека.
         if (!preserveBuffers) RequireDiskSpaceForReplay(_settings.Current);
@@ -468,7 +470,7 @@ public sealed partial class ReplayEngine : IDisposable
                     ? desiredTarget
                     : null);
         }
-        catch (Exception ex) when (!_captureBackendForced)
+        catch (Exception ex) when (!_captureBackendForced && !AbandonedPipelines.LimitReached)
         {
             CaptureBackend alternative = MonitorFallbackFor(candidate);
             if (!_captureHealth.TryStartupFallback(candidate, alternative, now,
@@ -521,6 +523,8 @@ public sealed partial class ReplayEngine : IDisposable
 
     private Exception CaptureBlockedStartException()
     {
+        if (AbandonedPipelines.LimitReached)
+            return new InvalidOperationException($"Захват недоступен, {AbandonedPipelines.LimitReason}. Перезапустите Aura.");
         try
         {
             var s = _settings.Current;
@@ -572,6 +576,9 @@ public sealed partial class ReplayEngine : IDisposable
             throw new InvalidOperationException("Видеоконвейер ещё не остановлен");
         if (preserveBuffers && _stopRequested)
             throw new OperationCanceledException("Автовосстановление отменено человеком");
+        // Последний барьер для прямых попыток recovery и смены настроек.
+        // До чтения DXGI и аллокаций, вне отката, который может очистить повтор.
+        AbandonedPipelines.RequireCapacity();
         if (!preserveBuffers) _stopRequested = false;
         var s = _settings.Current;
         try
@@ -796,7 +803,7 @@ public sealed partial class ReplayEngine : IDisposable
             encoder.FrameEncoded += frame =>
             {
                 // Пакет брошенного энкодера: после пересборки зависшая цепочка
-                // остаётся жить (см. AbandonWedgedPipeline) и может выдать кадр уже
+                // остаётся жить (см. AbandonedPipelines) и может выдать кадр уже
                 // в новый повтор, подменив заголовок кодека. В буфер пишет только
                 // текущий энкодер.
                 if (!ReferenceEquals(Volatile.Read(ref _pipeline.Encoder), encoder)) return;
@@ -1594,7 +1601,7 @@ public sealed partial class ReplayEngine : IDisposable
 
     private void StopLocked(PipelineStopIntent intent = PipelineStopIntent.UserStop)
     {
-        if (intent is PipelineStopIntent.UserStop or PipelineStopIntent.CaptureBlocked)
+        void CancelRestart()
         {
             _continuousRecordingRequested = false;
             RecordingStartedUtc = null;
@@ -1602,6 +1609,7 @@ public sealed partial class ReplayEngine : IDisposable
             CancelCaptureRecovery();
             _gameCaptureRecovery.Stop();
         }
+        if (intent is PipelineStopIntent.UserStop or PipelineStopIntent.CaptureBlocked) CancelRestart();
         if (intent == PipelineStopIntent.UserStop)
         {
             Interlocked.Exchange(ref _captureBlockRequested, 0);
@@ -1609,8 +1617,6 @@ public sealed partial class ReplayEngine : IDisposable
             _captureBlockedReason = null;
         }
         bool wedged = false;
-        var restartActions = PipelineRestartPolicy.For(
-            intent, continuousRecordingActive: _recorder is not null, formatCompatible: true);
         Interlocked.Increment(ref _captureGeneration); // все колбэки старого источника больше не действуют
         // Дожидаемся уже начатых колбэков ДО финальной сводки: обычный Dispose
         // возвращается сразу, и вотчдог или таймер статистики могли работать параллельно сносу.
@@ -1658,6 +1664,20 @@ public sealed partial class ReplayEngine : IDisposable
             if (!wedged) _pipeline.Encoder = null;
         }
 
+        // Учитываем всю сессию до решения о продолжении записи. Сначала
+        // отцепим подписчиков от старого энкодера и лишь затем сменим _pipeline.
+        if (wedged && !_pipeline.IsEmpty) AbandonedPipelines.Add(_pipeline);
+        bool blockRestart = intent == PipelineStopIntent.CaptureRestart && AbandonedPipelines.LimitReached;
+        if (blockRestart)
+        {
+            intent = PipelineStopIntent.CaptureBlocked;
+            Interlocked.Exchange(ref _captureBlockRequested, 1);
+            _captureBlockedReason = AbandonedPipelines.LimitReason;
+            CancelRestart();
+        }
+        var restartActions = PipelineRestartPolicy.For(
+            intent, continuousRecordingActive: _recorder is not null, formatCompatible: true);
+
         // Файл записи закрываем ДО сноса конвейера и дожидаемся конца: иначе выход
         // из приложения обрывает финализацию и MP4 остаётся без moov — «сохранено,
         // а записи нет».
@@ -1698,7 +1718,8 @@ public sealed partial class ReplayEngine : IDisposable
             // на новом устройстве. В терминальной блокировке новый уже не поднимется
             // в этом процессе — брошенную сессию всё равно сохраняем целиком, чтобы
             // не освобождать объекты под живым потоком (см. AbandonedPipelines).
-            AbandonWedgedPipeline(stopWhenLimitReached: intent != PipelineStopIntent.CaptureBlocked);
+            _pipeline.Encoder?.AbortHost("конвейер брошен", countFailure: false);
+            _pipeline = new PipelineSession(0);
         }
         else
         {
@@ -1740,6 +1761,7 @@ public sealed partial class ReplayEngine : IDisposable
             _replayNvencStats = null;
         }
         if (intent == PipelineStopIntent.UserStop) ReleaseMemory();
+        if (blockRestart) NotifyCaptureBlockedOnce();
     }
 
     /// <summary>
@@ -1817,37 +1839,6 @@ public sealed partial class ReplayEngine : IDisposable
         catch (Exception ex)
         {
             return $"контекст диагностики недоступен: {ex.Message}";
-        }
-    }
-
-    /// <summary>
-    /// Бросить текущий конвейер целиком (см. <see cref="AbandonedPipelines"/>). Энкодер
-    /// в хосте NVENC при этом не бросается, а убивается: Windows освободит его память.
-    /// Брошенных стало слишком много — повтор останавливается: каждый держит
-    /// видеопамять, и новая пересборка на той же видеокарте, скорее всего, повиснет так же.
-    /// В терминальной блокировке (stopWhenLimitReached: false) конвейер не
-    /// останавливаем: накопленный RAM-повтор нельзя терять из-за счётчика.
-    /// </summary>
-    private void AbandonWedgedPipeline(bool stopWhenLimitReached = true)
-    {
-        var session = _pipeline;
-        session.Encoder?.AbortHost("конвейер брошен", countFailure: false);
-        _pipeline = new PipelineSession(0);
-        if (session.IsEmpty) return;
-        if (AbandonedPipelines.Add(session) >= AbandonedPipelines.Limit)
-        {
-            if (!stopWhenLimitReached)
-            {
-                Log.Error("Engine", "Брошенных конвейеров уже предел, но захват в терминальной блокировке — " +
-                                    "повтор оставляю в памяти, новых пересборок не будет");
-                return;
-            }
-            Log.Error("Engine", "Слишком много брошенных конвейеров — повтор останавливаю, чтобы не копить видеопамять");
-            _ = Task.Run(() =>
-            {
-                try { Stop(); } catch (Exception ex) { Log.Error("Engine", ex); }
-                Warning?.Invoke("Запись остановлена: видеокарта несколько раз не отпустила захват. Перезапустите Aura.");
-            });
         }
     }
 

@@ -39,6 +39,7 @@ public sealed partial class ReplayEngine
             // нет, а попытка старта снова упрётся в удерживаемый выход. Честно
             // говорим об этом вместо «не удалось включить повтор».
             if (_state == EngineState.CaptureBlocked) throw CaptureBlockedStartException();
+            if (_state == EngineState.Stopped) AbandonedPipelines.RequireCapacity();
             _continuousRecordingRequested = true;
             // Recovery уже владеет обязанностью поднять конвейер. Здесь достаточно
             // записать пользовательский intent; новый сегмент откроется после старта.

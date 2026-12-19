@@ -847,11 +847,7 @@ public sealed class VideoEncoder : IDisposable
                     if (TakeInput(20, out var dropped)) _copyPool?.Release(dropped.Texture);
                     continue;
                 }
-                if (session.ReleaseFailed)
-                {
-                    FailNvenc("NVENC не отпустил буфер выхода или вход (UnlockBitstream/UnmapInputResource)");
-                    continue;
-                }
+                if (NvencOutputFailed(session)) continue;
                 if (session is RemoteNvencSession { Dead: true } deadHost)
                 {
                     FailNvencHost(deadHost, deadHost.DeathReason);
@@ -864,12 +860,11 @@ public sealed class VideoEncoder : IDisposable
                 {
                     DeliverNvenc(done.Data, done.Pts, done.PictureType, reorderTicks);
                     worked = true;
-                    if (session.ReleaseFailed)
-                    {
-                        FailNvenc("NVENC не отпустил буфер выхода или вход (UnlockBitstream/UnmapInputResource)");
-                        break;
-                    }
+                    if (NvencOutputFailed(session)) break;
                 }
+                // Фатальная выдача не разрешает переиспользовать слот даже
+                // один раз, пока обработчик Failed ждёт в очереди пула.
+                if (_nvencFailed || !_running) continue;
                 if (session.PendingCount < buffers && TakeInput(0, out var item))
                 {
                     SubmitNvenc(session, item);
@@ -942,6 +937,14 @@ public sealed class VideoEncoder : IDisposable
             // Сигнал был, но кадр успели забрать/вытеснить — ждём следующий.
             if (!signaled || remainingMs == 0) return false;
         }
+    }
+
+    /// <summary>После фатального пропуска или ошибки освобождения слоты больше не используются.</summary>
+    private bool NvencOutputFailed(INvencSession session)
+    {
+        if (session.ReleaseFailed)
+            FailNvenc("NVENC не отпустил буфер выхода или вход (UnlockBitstream/UnmapInputResource)");
+        return _nvencFailed || ResourcesAbandoned;
     }
 
     /// <summary>Перенести кадр на устройство энкодера и отправить в NVENC.</summary>
@@ -1027,7 +1030,10 @@ public sealed class VideoEncoder : IDisposable
             Interlocked.Increment(ref NvencStats.BusyCount);
             if (busyRetries >= NvencBusyRetries || !_running) break;
             if (session.PendingCount > 0 && session.TryGet(1) is { } done)
+            {
                 DeliverNvenc(done.Data, done.Pts, done.PictureType, _nvencReorderTicks);
+                if (NvencOutputFailed(session)) break;
+            }
             else
                 Thread.Sleep(1);
         }
@@ -1138,7 +1144,10 @@ public sealed class VideoEncoder : IDisposable
             Interlocked.Increment(ref NvencStats.BusyCount);
             if (busyRetries >= NvencBusyRetries || !_running) break;
             if (session.PendingCount > 0 && session.TryGet(1) is { } done)
+            {
                 DeliverNvenc(done.Data, done.Pts, done.PictureType, _nvencReorderTicks);
+                if (NvencOutputFailed(session)) break;
+            }
             else
                 Thread.Sleep(1);
         }

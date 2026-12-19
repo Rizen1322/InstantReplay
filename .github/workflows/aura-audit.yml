@@ -116,6 +116,13 @@ jobs:
       - name: Synthetic lifecycle
         if: always() && !cancelled()
         run: dotnet run --project tests/Lifecycle.SelfCheck -c Release -p:Platform=x64
+      - name: Simulated NVENC stalls and process-wide restart limit
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          dotnet run --project tests/Lifecycle.SelfCheck -c Release -p:Platform=x64 --no-build -- --nvenc-shutdown
+          if ($LASTEXITCODE) { throw 'Simulated NVENC shutdown failed.' }
+          dotnet run --project tests/Lifecycle.SelfCheck -c Release -p:Platform=x64 --no-build -- --pipeline-limit
       - name: Synthetic AAC mixdown
         if: always() && !cancelled()
         run: dotnet run --project tests/AudioMixdown.SelfCheck -c Release -p:Platform=x64

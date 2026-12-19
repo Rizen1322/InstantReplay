@@ -6,6 +6,11 @@ using Aura.Core.Engine;
 static void Require(bool ok, string message) { if (!ok) throw new Exception(message); }
 const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
 var engineType = typeof(ReplayEngine);
+if (args.Contains("--pipeline-limit"))
+{
+    PipelineLimitCheck.Check();
+    return;
+}
 if (args.Contains("--nvenc-shutdown"))
 {
     NvencShutdownCheck.Check();

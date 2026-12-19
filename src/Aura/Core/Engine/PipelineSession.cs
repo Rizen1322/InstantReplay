@@ -72,14 +72,24 @@ internal sealed class PipelineSession(long id)
 internal static class AbandonedPipelines
 {
     public const int Limit = 3;
-    private static readonly List<PipelineSession> s_sessions = [];
+    private static readonly HashSet<PipelineSession> s_sessions = new(ReferenceEqualityComparer.Instance);
+    public const string LimitReason = "видеокарта несколько раз не отпустила захват";
+    public static bool LimitReached => Count >= Limit;
+
+    // Stop или смена backend не освобождают объекты под зависшим потоком.
+    // Лимит действует на процесс, включая новый ручной запуск и запись без повтора.
+    public static void RequireCapacity()
+    {
+        if (LimitReached)
+            throw new InvalidOperationException($"Захват недоступен, {LimitReason}. Перезапустите Aura.");
+    }
 
     /// <summary>Бросить сессию. Возвращает, сколько их теперь брошено.</summary>
     public static int Add(PipelineSession session)
     {
         lock (s_sessions)
         {
-            s_sessions.Add(session);
+            if (!s_sessions.Add(session)) return s_sessions.Count;
             Log.Error("Engine", $"{session} брошен целиком: его объекты держит зависшая видеокарта " +
                                 $"(брошено за запуск: {s_sessions.Count} из {Limit})");
             return s_sessions.Count;

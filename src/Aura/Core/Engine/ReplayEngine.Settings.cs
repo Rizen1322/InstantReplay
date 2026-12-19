@@ -254,6 +254,7 @@ public sealed partial class ReplayEngine
         Log.Info("Engine", "Битрейт или курсор изменились — пересобираю энкодер, повтор сохраняется");
 
         StopLocked(PipelineStopIntent.CaptureRestart);
+        if (_state == EngineState.CaptureBlocked) return;
         try
         {
             StartLocked(preserveBuffers: true, backend,
@@ -262,6 +263,7 @@ public sealed partial class ReplayEngine
         }
         catch (Exception ex)
         {
+            if (_state == EngineState.CaptureBlocked) return; // Откат исчерпал лимит. Не стираем повтор.
             // Тот же источник не поднялся (окно игры закрылось и т. п.) — обычный
             // полный старт с выбором источника.
             Log.Warn("Engine", $"Пересборка с сохранением не удалась ({ex.Message}) — запускаю заново");
