@@ -78,10 +78,62 @@ public sealed class ReplayResizeTests
         Assert.All(arenas, arena => Assert.Equal(1, arena.Frees));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Missing_keyframe_requests_are_bounded_and_a_real_key_restores_saving(bool respond)
+    {
+        var buffer = new ReplayVideoBuffer((capacity, _) => new TestArena(capacity))
+            { MaxDurationTicks = 15 * Second };
+        int requests = 0;
+        bool requested = false;
+        buffer.KeyframeNeeded += () => { requests++; requested = true; };
+        try
+        {
+            buffer.Allocate(1_000_000, 15, "test");
+            for (int i = 0; i < 3600; i++)
+            {
+                bool key = i == 0 || respond && requested;
+                requested = false;
+                buffer.Add(new EncodedFrame([1], 0, 1, i * Second / 60, Second / 60, key));
+                if (i is 1799 or 3599)
+                {
+                    Assert.InRange(requests, 1, i / 600);
+                    using var snapshot = buffer.PinReplay(15 * Second, long.MaxValue, out long token);
+                    try
+                    {
+                        if (respond)
+                        {
+                            Assert.NotEmpty(snapshot);
+                            Assert.True(snapshot[0].IsKeyframe);
+                        }
+                        else
+                        {
+                            Assert.Empty(snapshot);
+                            Assert.Equal(0, buffer.TotalBytes);
+                        }
+                    }
+                    finally { buffer.ReleaseSnapshot(token); }
+                }
+            }
+            Assert.InRange(requests, 4, 5);
+            // Обычный GOP больше не вызывает просьб, снимок снова начинается с IDR.
+            int before = requests;
+            for (int i = 60; i <= 76; i++)
+                buffer.Add(new EncodedFrame([(byte)i], 0, 1, i * Second, Second, i % 2 == 0));
+            Assert.Equal(before, requests);
+            using var next = buffer.PinReplay(15 * Second, long.MaxValue, out long id);
+            Assert.True(next[0].IsKeyframe);
+            Assert.Equal(60 * Second, next[0].DtsTicks);
+            buffer.ReleaseSnapshot(id);
+        }
+        finally { buffer.Release(); }
+    }
+
     // Кадры теста однобайтные, реальных файлов, фоновой подготовки и Win32 здесь нет.
     private sealed class TestArena(long capacity) : ArenaStorage(capacity)
     {
-        private readonly byte[] _data = GC.AllocateArray<byte>(16, pinned: true);
+        private readonly byte[] _data = GC.AllocateArray<byte>(4096, pinned: true);
         private int _calls;
         internal int FailOn { get; init; }
         internal int Frees { get; private set; }

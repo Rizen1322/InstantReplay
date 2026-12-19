@@ -158,6 +158,7 @@ public sealed class ReplayVideoBuffer
     /// принимаем ничего, а энкодер просим выдать его немедленно.
     /// </summary>
     private bool _awaitKeyframe;
+    private long _lastKeyframeOrRequestDts;
 
     /// <summary>Блок, в котором голова кольца была при прошлом пересчёте.</summary>
     private int _lastHeadChunk = -1;
@@ -168,8 +169,7 @@ public sealed class ReplayVideoBuffer
     private long _droppedFrames;
 
     /// <summary>
-    /// Буфер ждёт ключевой кадр: его надо попросить у энкодера. Вызывается под
-    /// замком буфера, обработчик обязан быть мгновенным.
+    /// Просьба энкодеру выдать ключевой кадр. Вызывается после выхода из замка буфера.
     /// </summary>
     public event Action? KeyframeNeeded;
 
@@ -431,7 +431,14 @@ public sealed class ReplayVideoBuffer
         lock (_sync)
         {
             if (_capacity == 0 || _storage is null) return;              // арена ещё не задана
-            if ((_ringCount == 0 || _awaitKeyframe) && !frame.IsKeyframe) return; // начинаем только с keyframe
+            if (!frame.IsKeyframe)
+            {
+                if (_ringCount == 0 && !_awaitKeyframe) return;
+                // Если обычные IDR пропали, просим новый ещё до того, как
+                // страховка вытеснит последний пригодный для сохранения GOP.
+                needKeyframe = frame.Dts - _lastKeyframeOrRequestDts >= KeyframeSafetyTicks;
+                if (_awaitKeyframe) goto done;
+            }
             if (frame.Length > ChunkBytes || frame.Length > _capacity / 4)
             {
                 if (!_warnedHugeFrame)
@@ -511,12 +518,17 @@ public sealed class ReplayVideoBuffer
             _tail = (start + frame.Length) % _capacity;
             _used += need;
             Push(new Entry(start, frame.Length, need, frame.PtsTicks, frame.Dts, frame.DurationTicks, frame.IsKeyframe));
-            if (frame.IsKeyframe) _awaitKeyframe = false;
+            if (frame.IsKeyframe)
+            {
+                _awaitKeyframe = false;
+                _lastKeyframeOrRequestDts = frame.Dts;
+            }
 
             EvictByTime(frame.Dts);
             AfterMove();
+        done:
+            if (needKeyframe) _lastKeyframeOrRequestDts = frame.Dts;
         }
-    done:
         if (needKeyframe) KeyframeNeeded?.Invoke();
     }
 
@@ -583,8 +595,15 @@ public sealed class ReplayVideoBuffer
                 _warnedNoKeyframes = true;
                 Log.Warn("Buffer", "Энкодер не выдаёт регулярные keyframe — вытеснение по времени");
             }
-            while (_ringCount > 0 && newest - At(0).DtsTicks > MaxDurationTicks)
+            // Без своего IDR остаток GOP нельзя декодировать. Сохраняем
+            // более свежий GOP, если он есть, иначе ждём ответа энкодера.
+            while (_ringCount > 0 && (newest - At(0).DtsTicks > MaxDurationTicks || !At(0).IsKeyframe))
                 EvictFirst();
+            if (_ringCount == 0)
+            {
+                _awaitKeyframe = true;
+                _lastHeadChunk = -1;
+            }
         }
     }
 
@@ -892,6 +911,7 @@ public sealed class ReplayVideoBuffer
         _lastHeadChunk = -1;
         _lastTailChunk = -1;
         _awaitKeyframe = false;
+        _lastKeyframeOrRequestDts = 0;
         if (_capacity > 0 && _storage is not null && _capacity != _storage.Capacity)
             _capacity = _storage.Capacity;
     }

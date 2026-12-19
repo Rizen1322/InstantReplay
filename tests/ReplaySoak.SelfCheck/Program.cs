@@ -8,14 +8,16 @@ using Aura.Core.Saving.Mp4;
 
 // На входе только синтетические файлы. Ни окна, ни микрофона, ни сетевого доступа.
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
-if (args.Length != 2 || !int.TryParse(args[1], out int seconds) || seconds is < 12 or > 86400 ||
+bool accelerated = args is [_, _, "--accelerated"];
+if ((!accelerated && args.Length != 2) || !int.TryParse(args[1], out int seconds) || seconds is < 12 or > 86400 ||
     seconds % 60 is > 0 and < 12)
-    throw new ArgumentException("ReplaySoak.SelfCheck <fixture-directory> <seconds: 12..86400, stop at a minute boundary or after the 12 s cycle>");
+    throw new ArgumentException("ReplaySoak.SelfCheck <fixture-directory> <seconds: 12..86400, stop at a minute boundary or after the 12 s cycle> [--accelerated]");
 const long Second = TimeSpan.TicksPerSecond;
 const int Fps = 60, Length = 20;
 var root = Path.GetFullPath(args[0]);
 var output = Directory.CreateDirectory(Path.Combine(root, $"soak-{Guid.NewGuid():N}")).FullName;
 Console.WriteLine(output);
+if (accelerated) Console.WriteLine("Accelerated media time. Full GC every ten simulated minutes, no pacing.");
 var packets = File.ReadAllLines(Path.Combine(root, "source.csv")).Select(line => line.Split(',')).ToArray();
 var source = File.ReadAllBytes(Path.Combine(root, "source.h264"));
 int offset = 0;
@@ -40,7 +42,7 @@ var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 640, 360, [],
 Log.Init(Path.Combine(output, "logs"));
 using var self = Process.GetCurrentProcess();
 using var csv = new StreamWriter(Path.Combine(output, "metrics.csv")) { AutoFlush = true };
-csv.WriteLine("frames,elapsed_s,cpu_s,rss_bytes,handles,managed_bytes,allocated_bytes,ring_bytes,audio_bytes,drops,max_add_us,max_late_ms,finish_ms,save_ms");
+csv.WriteLine("frames,elapsed_s,cpu_s,rss_bytes,handles,managed_bytes,allocated_bytes,ring_bytes,audio_bytes,drops,max_add_us,max_late_ms,finish_ms,save_ms,after_gc_bytes,committed_bytes,gen2");
 var video = OperatingSystem.IsWindows() ? new ReplayVideoBuffer() : new ReplayVideoBuffer((size, _) => new TestArena(size));
 var audio = new ReplayAudioBuffer();
 ManualRecorder? writer = null;
@@ -55,9 +57,12 @@ try
     for (int i = 0; i < seconds * Fps; i++)
     {
         long pts = i * Second / Fps, end = (i + 1L) * Second / Fps;
-        long wait = pts - clock.Elapsed.Ticks;
-        if (wait > 0) Thread.Sleep(TimeSpan.FromTicks(wait));
-        lateMs = Math.Max(lateMs, (clock.Elapsed.Ticks - pts) / 10000.0);
+        if (!accelerated)
+        {
+            long wait = pts - clock.Elapsed.Ticks;
+            if (wait > 0) Thread.Sleep(TimeSpan.FromTicks(wait));
+            lateMs = Math.Max(lateMs, (clock.Elapsed.Ticks - pts) / 10000.0);
+        }
         int phase = i % (60 * Fps);
         if (phase == 0 || phase == 8 * Fps)
             writer = new ManualRecorder(Path.Combine(output, $"record-{i}.mp4"), _ => format, tracks, Second / Fps);
@@ -118,16 +123,19 @@ try
             saveMs = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
         }
         if ((i + 1) % Fps != 0) continue;
+        // Только для отдельного ускоренного теста достижимых объектов.
+        // В часовом прогоне с реальным темпом сборщиком управляет сама среда .NET.
+        long live = accelerated && (i + 1) % (600 * Fps) == 0 ? GC.GetTotalMemory(true) : 0;
         self.Refresh();
         csv.WriteLine($"{i+1},{clock.Elapsed.TotalSeconds:F4},{self.TotalProcessorTime.TotalSeconds:F4},{self.WorkingSet64}," +
             $"{self.HandleCount},{GC.GetTotalMemory(false)},{GC.GetTotalAllocatedBytes()},{video.TotalBytes},{audio.TotalBytes},{video.DroppedFrames}," +
-            $"{addUs:F2},{lateMs:F2},{finishMs:F3},{saveMs:F3}");
+            $"{addUs:F2},{lateMs:F2},{finishMs:F3},{saveMs:F3},{live},{GC.GetGCMemoryInfo().TotalCommittedBytes},{GC.CollectionCount(2)}");
         addUs = lateMs = finishMs = saveMs = 0;
         if ((i + 1) % (60 * Fps) == 0) Console.WriteLine($"{i+1} frames, {video.DroppedFrames} drops");
     }
     if (video.DroppedFrames != 0 || Directory.EnumerateFiles(output, "*.part").Any())
         throw new InvalidDataException("Drops or unfinished files.");
-    Console.WriteLine($"PASS: {seconds * Fps} packets, {clock.Elapsed.TotalSeconds:F3} s, " +
+    Console.WriteLine($"PASS: {seconds * Fps} packets, {seconds} media s, {clock.Elapsed.TotalSeconds:F3} elapsed s, " +
         $"{(OperatingSystem.IsWindows() ? "Win32" : "test arena")}, capacity {video.CapacityBytes}");
 }
 finally

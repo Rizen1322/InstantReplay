@@ -108,19 +108,33 @@ internal static class CompressionCheck
         Console.WriteLine($"PASS: forced render, {result.VideoCodec}, {result.Duration}, {new FileInfo(output).Length} B, mixed audio");
 
         // The VLC fallback produces an audio-only file. Keep video validation strict.
-        string normalized = Path.Combine(root, "normalized.m4a");
+        string videoOnly = Path.Combine(root, "picture.mp4");
+        using (var file = File.Create(videoOnly)) Mp4ProgressiveWriter.Write(file, format, frames, []);
         var normalize = typeof(VideoAssembly).GetMethod("NormalizeAudioWithVlcAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
-        var duration = await (Task<TimeSpan>)normalize.Invoke(null, [source, normalized, 0, limit.Token])!;
-        if (Math.Abs(duration.TotalSeconds - 4.0) > .15) throw new Exception("Wrong normalized audio duration " + duration);
-        try { await VideoAssembly.ReadInfoAsync(normalized); throw new Exception("M4A was accepted as video."); }
-        catch (InvalidDataException) { }
-        string assembled = Path.Combine(root, "normalized.mp4");
-        var sound = new AudioEvent(0, TimeSpan.Zero, TimeSpan.FromSeconds(3)) { SourcePath = normalized, Position = TimeSpan.Zero };
-        await SyncCheck.RenderBy("windows", [parts[0] with { AudioDetached = true, AudioEvents = [sound] }], assembled, null);
-        var pcm = SyncCheck.DecodeAudioPcm(assembled, out int rate);
-        if (SyncCheck.Amplitude(pcm, 2, rate, 440, 1) < .05 || SyncCheck.Amplitude(pcm, 2, rate, 880, 1) > .01)
-            throw new Exception("Wrong normalized audio track.");
-        Console.WriteLine("PASS: VLC audio-only normalization, strict video validation and Windows render with 440 Hz only");
+        bool correct = true;
+        for (int track = 0; track < 2; track++)
+        {
+            string normalized = Path.Combine(root, $"normalized-{track}.m4a");
+            var duration = await (Task<TimeSpan>)normalize.Invoke(null, [source, normalized, track, limit.Token])!;
+            if (Math.Abs(duration.TotalSeconds - 4.0) > .15) throw new Exception("Wrong normalized audio duration " + duration);
+            try { await VideoAssembly.ReadInfoAsync(normalized); throw new Exception("M4A was accepted as video."); }
+            catch (InvalidDataException) { }
+            string assembled = Path.Combine(root, $"normalized-{track}.mp4");
+            var sound = new AudioEvent(0, TimeSpan.Zero, TimeSpan.FromSeconds(3)) { SourcePath = normalized, Position = TimeSpan.Zero };
+            var picture = parts[0] with { Path = videoOnly, AudioLinked = false, AudioDetached = true, AudioEvents = [sound] };
+            await SyncCheck.RenderBy("windows", [picture], assembled, null);
+            foreach (string file in new[] { normalized, assembled })
+            {
+                var clip = Mp4Trim.ReadAudio(file).Single();
+                var pcm = SyncCheck.DecodeAudioPcm(file, out int rate);
+                double game = SyncCheck.Amplitude(pcm, clip.Channels, rate, 440, 1);
+                double mic = SyncCheck.Amplitude(pcm, clip.Channels, rate, 880, 1);
+                Console.WriteLine($"{Path.GetFileName(file)}: {rate} Hz x {clip.Channels}, {pcm.Count} samples, 440={game:F4} 880={mic:F4}");
+                correct &= track == 0 ? game > .05 && mic < .01 : mic > .05 && game < .01;
+            }
+        }
+        if (!correct) throw new Exception("Wrong normalized audio track.");
+        Console.WriteLine("PASS: VLC audio-only normalization, strict video validation and Windows render with each selected tone");
 
         static void CheckMix(string file)
         {

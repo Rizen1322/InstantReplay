@@ -137,7 +137,11 @@ def summarize(rows):
     data = rows[warmup:]
     first, last = data[0], data[-1]
     wall = last["elapsed_s"] - first["elapsed_s"]
-    print(f"{len(rows)} s, {warmup} s warmup, {(last['cpu_s'] - first['cpu_s']) / wall * 100:.3f}% of one CPU")
+    print(f"{len(rows)} media s, {warmup} s warmup, {wall:.3f} measured wall s, "
+          f"{(last['cpu_s'] - first['cpu_s']) / wall * 100:.3f}% of one CPU")
+    live = [r["after_gc_bytes"] for r in rows if r.get("after_gc_bytes", 0) > 0]
+    if live:
+        print("Accelerated test only, bytes after full GC every ten media minutes", live)
     for key in ["rss_bytes", "handles", "managed_bytes", "ring_bytes", "audio_bytes"]:
         values = [r[key] for r in data]
         n = min(300, len(data) // 2)
