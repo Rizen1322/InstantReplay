@@ -1,0 +1,174 @@
+<Window x:Class="InstantReplaySetup.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Aura Test d929c007" Width="820" Height="540" ResizeMode="NoResize"
+        WindowStartupLocation="CenterScreen" WindowStyle="None"
+        AllowsTransparency="True" Background="Transparent"
+        FontFamily="{StaticResource UiFont}" UseLayoutRounding="True"
+        TextOptions.TextFormattingMode="Ideal">
+
+    <!-- Оформление как у самой Aura: тёмное полотно, шапка с логотипом, узкая
+         колонка слева, карточка с переключателями справа, один зелёный акцент. -->
+    <Border Background="{StaticResource Bg}" CornerRadius="12" Margin="12"
+            BorderBrush="{StaticResource Stroke}" BorderThickness="1">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="24" ShadowDepth="6" Opacity="0.45" Color="#000000"/>
+        </Border.Effect>
+
+        <Grid ClipToBounds="True">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="44"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <!-- ============ ШАПКА ============ -->
+            <Border BorderBrush="{StaticResource Sep}" BorderThickness="0,0,0,1"
+                    Background="Transparent" MouseLeftButtonDown="TitleBar_Drag">
+                <Grid>
+                    <StackPanel Orientation="Horizontal" Margin="16,0,0,0" VerticalAlignment="Center">
+                        <Border Width="22" Height="22" CornerRadius="6" Background="{StaticResource Accent}">
+                            <Ellipse Width="9" Height="9" Stroke="{StaticResource AccentInk}" StrokeThickness="2"/>
+                        </Border>
+                        <TextBlock Text="Aura Test" Foreground="{StaticResource Fg}" FontFamily="{StaticResource DispFont}"
+                                   FontSize="15" FontWeight="Bold" Margin="9,0,0,1" VerticalAlignment="Center"/>
+                        <Border Width="1" Height="14" Background="{StaticResource Stroke}" Margin="12,0,12,0" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TitleMode" Text="d929c007 · Windows x64" Foreground="{StaticResource FgQuiet}"
+                                   FontSize="12.5" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+
+                        <Button Style="{StaticResource CloseButton}" Content="&#xE8BB;"
+                                Click="Close_Click" ToolTip="Закрыть"/>
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <Grid Grid.Row="1">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="256"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+
+                <!-- ============ ЧТО ЭТО ============ -->
+                <Border BorderBrush="{StaticResource Sep}" BorderThickness="0,0,1,0">
+                    <DockPanel Margin="24,24,22,22" LastChildFill="False">
+                        <Image DockPanel.Dock="Top" Source="Assets/logo.png" Width="44" Height="44" HorizontalAlignment="Left"
+                               RenderOptions.BitmapScalingMode="HighQuality"/>
+                        <TextBlock DockPanel.Dock="Top" Text="Проверка записи" Foreground="{StaticResource Fg}"
+                                   FontFamily="{StaticResource DispFont}" FontSize="17" FontWeight="SemiBold"
+                                   TextWrapping="Wrap" Margin="0,16,0,6"/>
+                        <TextBlock DockPanel.Dock="Top" Foreground="{StaticResource FgQuiet}" FontSize="12.5" LineHeight="19"
+                                   TextWrapping="Wrap"
+                                   Text="Сравни два режима битрейта на одной сцене без изменения других настроек."/>
+
+                        <StackPanel DockPanel.Dock="Top" Margin="0,24,0,0">
+                            <Grid Margin="0,0,0,14">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                <TextBlock Style="{StaticResource Glyph}" Text="&#xE714;" FontSize="15" Foreground="{StaticResource Accent}"
+                                           HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0,2,0,0"/>
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Text="Качество и Экономия" Foreground="{StaticResource Fg}" FontSize="13" FontWeight="Medium"/>
+                                    <TextBlock Text="Одинаковые FPS и кодек" Foreground="{StaticResource FgQuiet}" FontSize="12" Margin="0,2,0,0"/>
+                                </StackPanel>
+                            </Grid>
+                            <Grid Margin="0,0,0,14">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                <TextBlock Style="{StaticResource Glyph}" Text="&#xE8C6;" FontSize="15" Foreground="{StaticResource Accent}"
+                                           HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0,2,0,0"/>
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Text="Начать запись" Foreground="{StaticResource Fg}" FontSize="13" FontWeight="Medium"/>
+                                    <TextBlock Text="Alt + F9" Foreground="{StaticResource FgQuiet}" FontSize="12" Margin="0,2,0,0"/>
+                                </StackPanel>
+                            </Grid>
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                <TextBlock Style="{StaticResource Glyph}" Text="&#xE722;" FontSize="15" Foreground="{StaticResource Accent}"
+                                           HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0,2,0,0"/>
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Text="Остановить запись" Foreground="{StaticResource Fg}" FontSize="13" FontWeight="Medium"/>
+                                    <TextBlock Text="Alt + Shift + F9" Foreground="{StaticResource FgQuiet}" FontSize="12" Margin="0,2,0,0"/>
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+
+                        <TextBlock DockPanel.Dock="Bottom" Text="Windows 10 и 11, x64" Foreground="{StaticResource FgQuiet}" FontSize="12"/>
+                    </DockPanel>
+                </Border>
+
+                <!-- ============ ПАРАМЕТРЫ ============ -->
+                <Grid x:Name="PageOptions" Grid.Column="1" Margin="28,22,28,24">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/><RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <TextBlock x:Name="Heading" Text="Установить Aura Test" Foreground="{StaticResource Fg}"
+                               FontFamily="{StaticResource DispFont}" FontSize="21" FontWeight="SemiBold"/>
+                    <TextBlock Grid.Row="1" x:Name="SubTitle"
+                               Text="Выйди из обычной Aura через значок в трее."
+                               Foreground="{StaticResource FgQuiet}" FontSize="13" Margin="0,4,0,18"/>
+
+                    <Border Grid.Row="2" Background="{StaticResource Card}" CornerRadius="12"
+                            BorderBrush="{StaticResource Sep}" BorderThickness="1" Padding="16,12,16,6">
+                        <StackPanel>
+                            <TextBlock Text="Папка установки" Foreground="{StaticResource Fg}" FontSize="13.5" FontWeight="Medium"/>
+                            <TextBlock x:Name="PathBox" Foreground="{StaticResource FgDim}" Margin="0,4,0,14" TextWrapping="Wrap"/>
+                            <TextBlock Text="Клипы, снимки и логи" Foreground="{StaticResource Fg}" FontSize="13.5" FontWeight="Medium"/>
+                            <TextBlock Text="%LOCALAPPDATA%\AuraTest-d929c007" Foreground="{StaticResource FgDim}" Margin="0,4,0,12"/>
+                            <TextBlock x:Name="Info" Text="Автозапуск и обновления выключены. Запись запускается вручную. При захвате возможна жёлтая рамка."
+                                       Foreground="{StaticResource FgQuiet}" TextWrapping="Wrap" LineHeight="18" Margin="0,0,0,10"/>
+                        </StackPanel>
+                    </Border>
+
+                    <Grid Grid.Row="4" Margin="0,18,0,0">
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock x:Name="SizeText" Foreground="{StaticResource FgDim}" FontSize="12"/>
+                            <TextBlock Text="Основная установка не меняется" Foreground="{StaticResource FgQuiet}"
+                                       FontSize="12" Margin="0,3,0,0"/>
+                        </StackPanel>
+                        <Button x:Name="TrialButton" Content="Установить" Style="{StaticResource AccentButton}"
+                                MinWidth="150" HorizontalAlignment="Right" Click="Install_Click"/>
+                    </Grid>
+                </Grid>
+
+                <!-- ============ ИДЁТ УСТАНОВКА ============ -->
+                <Grid x:Name="PageProgress" Grid.Column="1" Margin="40" Visibility="Collapsed">
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock x:Name="ProgressTitle" Text="Устанавливаю Aura Test"
+                                   Foreground="{StaticResource Fg}" FontFamily="{StaticResource DispFont}"
+                                   FontSize="21" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                        <TextBlock x:Name="ProgressStatus" Text="Подготовка…"
+                                   Foreground="{StaticResource FgDim}" FontSize="13"
+                                   HorizontalAlignment="Center" Margin="0,8,0,22"/>
+                        <ProgressBar x:Name="Progress" Maximum="100" Width="340"/>
+                        <TextBlock Text="Не закрывай установщик" Foreground="{StaticResource FgQuiet}"
+                                   FontSize="12" HorizontalAlignment="Center" Margin="0,12,0,0"/>
+                    </StackPanel>
+                </Grid>
+
+                <!-- ============ ГОТОВО ============ -->
+                <Grid x:Name="PageDone" Grid.Column="1" Margin="40" Visibility="Collapsed">
+                    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                        <!-- Тот же экран показывается и как вопрос перед удалением,
+                             поэтому глиф и его цвет задаёт код (см. SwitchToUninstall). -->
+                        <Border x:Name="DoneBadge" Width="56" Height="56" CornerRadius="12"
+                                Background="{StaticResource AccentSoft}" BorderBrush="#4032D74B" BorderThickness="1"
+                                HorizontalAlignment="Center">
+                            <TextBlock x:Name="DoneGlyph" Style="{StaticResource Glyph}"
+                                       Text="&#xE73E;" FontSize="24" Foreground="{StaticResource Accent}"/>
+                        </Border>
+                        <TextBlock x:Name="DoneTitle" Text="Aura Test установлена"
+                                   Foreground="{StaticResource Fg}" FontFamily="{StaticResource DispFont}"
+                                   FontSize="21" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,18,0,6"/>
+                        <TextBlock TextWrapping="Wrap" MaxWidth="400" x:Name="DoneText" Text="Можно сохранять лучшие моменты."
+                                   Foreground="{StaticResource FgDim}" FontSize="13"
+                                   TextAlignment="Center" HorizontalAlignment="Center" Margin="0,0,0,24"/>
+                        <Button x:Name="DoneBtn" Content="Готово"
+                                Style="{StaticResource AccentButton}" MinWidth="170" Click="Done_Click"/>
+                    </StackPanel>
+                </Grid>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>

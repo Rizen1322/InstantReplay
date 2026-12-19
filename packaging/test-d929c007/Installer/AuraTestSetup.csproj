@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <ApplicationIcon>../../../src/Aura/Assets/app.ico</ApplicationIcon>
+    <ApplicationManifest>../Host/test.manifest</ApplicationManifest>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>InstantReplaySetup</RootNamespace>
+    <Version>3.0.5-test.d929c007</Version>
+    <Product>Aura Test d929c007</Product>
+    <Description>Установка и удаление Aura Test d929c007</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ApplicationDefinition Include="../../../src/InstantReplaySetup/App.xaml" Link="App.xaml" />
+    <Compile Include="../../../src/Aura/Core/Tools/ExecutableTrust.cs" Link="ExecutableTrust.cs" />
+    <Compile Include="../../../src/InstantReplaySetup/InstallTransaction.cs" Link="InstallTransaction.cs" />
+    <Resource Include="../../../src/Aura/Assets/logo.png" Link="Assets/logo.png" />
+    <Resource Include="../../../src/Aura/Fonts/*.ttf" Link="Fonts/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="../../../dist/test-payload.zip" LogicalName="test-payload.zip"
+                      Condition="Exists('../../../dist/test-payload.zip')" />
+  </ItemGroup>
+  <Target Name="RequireTestPayload" BeforeTargets="Publish" Condition="!Exists('../../../dist/test-payload.zip')">
+    <Error Text="Create the test payload first." />
+  </Target>
+</Project>
