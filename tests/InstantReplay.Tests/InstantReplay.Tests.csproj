@@ -14,6 +14,7 @@
   <ItemGroup>
     <Compile Include="..\..\src\Aura\Core\Capture\MonitorSelection.cs" Link="App\MonitorSelection.cs" />
     <Compile Include="..\..\src\Aura\Core\Tools\VideoSegment.cs" Link="App\VideoSegment.cs" />
+    <Compile Include="..\..\src\Aura\Core\Tools\VideoInfoCache.cs" Link="App\VideoInfoCache.cs" />
     <Compile Include="..\..\src\Aura\Core\Tools\AssemblyAudio.cs" Link="App\AssemblyAudio.cs" />
     <Compile Include="..\..\src\Aura\Core\Tools\VideoTimeline.cs" Link="App\VideoTimeline.cs" />
     <Compile Include="..\..\src\Aura\Core\Tools\VideoSyncTiming.cs" Link="App\VideoSyncTiming.cs" />

@@ -13,13 +13,6 @@ using Aura.Core.Saving.Mp4;
 
 namespace Aura.Core.Tools;
 
-public sealed record VideoFileInfo(TimeSpan Duration, int Width, int Height, double Fps, int AudioTracks, bool Transformed = false)
-{
-    /// <summary>FourCC видеокодека по данным VLC ("av01", "hevc", "h264"…); null — неизвестен.</summary>
-    public string? VideoCodec { get; init; }
-    public bool Anamorphic { get; init; }
-}
-
 /// <summary>В ffmpeg нет декодера для кодека исходника (например, AV1 в минимальной сборке).</summary>
 public sealed class FfmpegDecoderMissingException(string message) : InvalidOperationException(message);
 
@@ -39,7 +32,7 @@ public static partial class VideoAssembly
         return new LibVLC("--quiet", "--no-video-title-show");
     });
 
-    private static readonly ConcurrentDictionary<string, (long Length, DateTime WriteUtc, VideoFileInfo Info)> InfoCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly VideoInfoCache InfoCache = new(256);
     private static readonly ConcurrentDictionary<string, bool> LegacyFilterScriptCache = new(StringComparer.OrdinalIgnoreCase);
 
     public static Task<VideoFileInfo> ReadInfoAsync(string path, CancellationToken ct = default) => Task.Run(async () =>
@@ -47,8 +40,7 @@ public static partial class VideoAssembly
         string full = Path.GetFullPath(path);
         var fi = new FileInfo(full);
         if (!fi.Exists) throw new FileNotFoundException("Видеофайл не найден.", path);
-        if (InfoCache.TryGetValue(full, out var cached) && cached.Length == fi.Length && cached.WriteUtc == fi.LastWriteTimeUtc)
-            return cached.Info;
+        if (InfoCache.Get(full, fi.Length, fi.LastWriteTimeUtc) is { } cached) return cached;
         using var media = new Media(InfoEngine.Value, new Uri(full));
         using var cancel = ct.Register(media.ParseStop);
         await media.Parse(MediaParseOptions.ParseLocal, timeout: 15000, cancellationToken: ct);
@@ -68,7 +60,7 @@ public static partial class VideoAssembly
         var info = new VideoFileInfo(TimeSpan.FromMilliseconds(media.Duration), width, height,
             double.IsFinite(fps) && fps > 0 ? Math.Min(fps, 240) : 30, media.Tracks.Count(t => t.TrackType == TrackType.Audio), video.Orientation != VideoOrientation.TopLeft)
         { VideoCodec = FourCC(videos[0].Codec), Anamorphic = anamorphic };
-        InfoCache[full] = (fi.Length, fi.LastWriteTimeUtc, info);
+        InfoCache.Store(full, fi.Length, fi.LastWriteTimeUtc, info);
         return info;
     }, ct);
 
@@ -519,7 +511,7 @@ public static partial class VideoAssembly
     private static uint TargetBitrate(int megabytes, double seconds, double scale = 0.90)
     {
         double bitrate = megabytes * 1024.0 * 1024 * 8 * scale / seconds - 140000;
-        if (bitrate < 100000) throw new InvalidOperationException("Лимит слишком мал для такой длительности. Уменьшите его или сократите ролик.");
+        if (bitrate < 100000) throw new InvalidOperationException("Лимит слишком мал для такой длительности. Увеличьте лимит или сократите ролик.");
         return (uint)Math.Min(bitrate, 100_000_000);
     }
 
