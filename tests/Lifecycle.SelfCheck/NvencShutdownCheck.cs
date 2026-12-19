@@ -20,7 +20,11 @@ public static class NvencShutdownCheck
             CheckInitRollback(blockDestroy: false);
             CheckInitRollback(blockDestroy: true);
             foreach (string phase in new[] { "EndOfStream", "TryGet", "Dispose" })
+            {
                 CheckTimedOutShutdown(phase);
+                CheckTimedOutShutdown(phase, abandonEarly: true);
+            }
+            Console.WriteLine("PASS: owner abandonment stops the next driver call even before the worker clock expires");
         }
         finally { VideoEncoder.DirectNvencDisabled = oldDisabled; }
         Console.WriteLine("PASS: NVENC shutdown preserves clean tail output and abandons blocked EOS/drain/destroy; init rollback skips draining and rejects unsafe fallback");
@@ -67,7 +71,7 @@ public static class NvencShutdownCheck
             "Tail packets must be copied and delivered in order on the shutdown caller");
     }
 
-    private static void CheckTimedOutShutdown(string phase)
+    private static void CheckTimedOutShutdown(string phase, bool abandonEarly = false)
     {
         VideoEncoder.DirectNvencDisabled = false;
         var encoder = CreateEncoder(out var session);
@@ -82,6 +86,13 @@ public static class NvencShutdownCheck
         try
         {
             Require(session.Entered.Wait(TimeSpan.FromSeconds(8)), $"Did not reach NVENC {phase}");
+            if (abandonEarly)
+            {
+                // Deterministic version of a Join timeout observed just before the
+                // worker's Stopwatch expires. The original real-time test still runs.
+                Abandoned.SetValue(encoder, true);
+                session.Resume.Set();
+            }
             Require(stop.Wait(TimeSpan.FromSeconds(8)), $"NVENC {phase} wedged Dispose");
             Require(IsAbandoned(encoder) && VideoEncoder.DirectNvencDisabled,
                 $"Timed-out NVENC {phase} must abandon resources and disable direct NVENC");
@@ -96,6 +107,8 @@ public static class NvencShutdownCheck
         }
         Require(Volatile.Read(ref callbacks) == 0, $"Timed-out NVENC {phase} published a callback");
         Require(session.DestroyCalls == (phase == "Dispose" ? 1 : 0), $"Retried or continued into destroy after {phase} timed out");
+        Require(session.DrainCalls == (phase == "EndOfStream" ? 1 : phase == "TryGet" ? 2 : 3),
+            $"Continued draining after {phase} timed out");
     }
 
     private static void CheckInitRollback(bool blockDestroy)

@@ -1371,7 +1371,10 @@ public sealed class VideoEncoder : IDisposable
         var clock = System.Diagnostics.Stopwatch.StartNew();
         string phase = drainTail ? "EOS" : "destroy";
         bool completedInTime = false;
-        bool Expired() => clock.ElapsedMilliseconds >= InProcessNvencShutdownMs;
+        // Join и Stopwatch могут пересечь миллисекундную границу в разном
+        // порядке. Решение владельца оставить сессию окончательно, даже если
+        // зависший вызов уже вернулся, а Stopwatch ещё не досчитал до лимита.
+        bool Expired() => ResourcesAbandoned || clock.ElapsedMilliseconds >= InProcessNvencShutdownMs;
 
         void DrainTail()
         {
