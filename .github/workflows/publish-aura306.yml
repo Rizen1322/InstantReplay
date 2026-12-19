@@ -1,0 +1,65 @@
+name: Publish signed Aura 3.0.6
+on:
+  push:
+    branches: ['release/verified-aura-306']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    if: github.repository == 'Rizen1322/InstantReplay' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: Rizen1322/InstantReplay
+    steps:
+      - name: Verify the exact Windows artifact and both offline signatures before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=0cce04294e8d5a9ccd2ff5c032c5c60a89074a27
+          tag=v3.0.6
+          name=InstantReplaySetup.exe
+          test "$(gh api repos/$GH_REPO/commits/main --jq .sha)" = "$sha"
+          test "$(gh api repos/$GH_REPO/releases/latest --jq .tag_name)" = v3.0.5
+          test "$(gh api repos/$GH_REPO/actions/runs/50521802906 --jq '.head_sha + ":" + .conclusion')" = "$sha:success"
+          test "$(gh api repos/$GH_REPO/actions/runs/50521846388 --jq '.head_sha + ":" + .conclusion')" = "e464e9dca3999b8dc4bb240f5dd33f7e48cc0680:success"
+          gh api repos/$GH_REPO/actions/artifacts/17323059285/zip > win.zip
+          echo '9a7281bf9531777757ea2eb835c0d792d150dfe87e2a7f47d485ec64fac10ff8  win.zip' | sha256sum --check
+          test "$(unzip -Z1 win.zip)" = "$name"
+          unzip -p win.zip "$name" > "$name"
+          printf '%s *%s' '910af8c75c8dacbca6a6fd453f257701791d04c41d56376b868a994d152a6787' "$name" > "$name.sha256"
+          sha256sum --check "$name.sha256"
+          printf '%s' 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4tsNozJrEr11M9TagqvvkZNFRHUovbwGz0QFMs0wz2KrqMvJKaCRIoBfwxHMtzv1/uV59O7z8u77G60F9BwqSA==' | base64 -d > pub.der
+          openssl pkey -pubin -inform DER -in pub.der -out public.pem
+          printf '%s' 'MEUCIQD6fNkSf4X8CU18ICSzBdosjQiAorRELuh6yKeub/bZKAIgMoO7Tq0PbOyPaiaPYqO7fZdi0WIUCxVJtyNCSy1Y518=' > "$name.sig"
+          printf '%s' 'MEUCIQCRt1SiFBCUveaO5Iv6W/gxpPPXaUn5GQRBZn/dcDSeggIgQa/O2DvNzu7wnz336MLYvqQw6BZn2WDI7mWqVbmaBMQ=' > "$name.sig2"
+          base64 -d "$name.sig" > sig
+          base64 -d "$name.sig2" > sig2
+          openssl dgst -sha256 -verify public.pem -signature sig "$name"
+          printf 'Aura release 3.0.6\n%s' '910af8c75c8dacbca6a6fd453f257701791d04c41d56376b868a994d152a6787' | openssl dgst -sha256 -verify public.pem -signature sig2
+          cat > notes.md <<'END'
+          ## Aura 3.0.6 для Windows x64
+
+          * Исправили утечку памяти при неудачном расширении буфера повтора и сократили объём копирования звука при сохранении.
+          * При долгом ожидании ключевого кадра Aura запрашивает новый кадр для повтора и чаще записывает готовые фрагменты MP4 на диск.
+          * Сжатие клипа можно отменить и после первых десяти секунд. Оригинал сохраняется, временные файлы удаляются.
+          * Исправили смещение при сведении звука и потерю звука в конце клипа.
+
+          Профиль NVIDIA и режим «Качество» остались прежними.
+
+          Для установки скачайте **InstantReplaySetup.exe**.
+          END
+          assets=("$name" "$name.sha256" "$name.sig" "$name.sig2")
+          test "$(gh api repos/$GH_REPO/git/matching-refs/tags/$tag --jq '[.[]|select(.ref=="refs/tags/v3.0.6")]|length')" = 0
+          gh release create "$tag" --target "$sha" --draft --title "$tag" --notes-file notes.md "${assets[@]}"
+          mkdir downloaded
+          gh release download "$tag" -D downloaded
+          test "$(find downloaded -type f | wc -l)" = 4
+          for asset in "${assets[@]}"; do cmp "$asset" "downloaded/$asset"; done
+          echo 'Verified all four draft assets'
+          test "$(gh api repos/$GH_REPO/commits/main --jq .sha)" = "$sha"
+          gh release edit "$tag" --target "$sha" --draft=false --latest
+          test "$(gh api repos/$GH_REPO/commits/$tag --jq .sha)" = "$sha"
+          gh release view "$tag" --json url,tagName,isDraft,isPrerelease
