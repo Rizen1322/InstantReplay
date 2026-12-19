@@ -27,6 +27,13 @@ jobs:
         run: dotnet test tests/InstantReplay.Tests/InstantReplay.Tests.csproj -c Release --nologo
       - name: Build Windows application
         run: dotnet build src/Aura/Aura.csproj -c Release -r win-x64 --nologo
+      - name: Offline comparison and exclusive entry point marker (no GPU)
+        working-directory: tests/ReplaySoak.SelfCheck
+        shell: pwsh
+        run: |
+          python -B test_nvenc_ab.py -v
+          if ($LASTEXITCODE) { throw 'Offline comparison failed.' }
+          python -B -c "import nvenc_ab as ab; print(ab.supported_build(ab.Path('../../src/Aura/bin/Release/net10.0-windows10.0.22621.0/win-x64/Aura.dll')))"
       - name: NVENC shim with synthetic SDK callbacks (no GPU)
         shell: pwsh
         run: |
@@ -138,14 +145,17 @@ jobs:
           $inputFile = Get-ChildItem -Path $env:GITHUB_WORKSPACE -File -Filter 'source.mp4' -Recurse |
             Where-Object { $_.Directory.Name -like 'assembly-*' } | Select-Object -First 1
           if (!$inputFile) { throw 'Synthetic input not found.' }
-          $argsList = '--dev --selftest-encode-file "' + $inputFile.FullName + '" 0 10 Quality 720'
-          $probe = Start-Process $app -ArgumentList $argsList -PassThru
+          $dll = [IO.Path]::ChangeExtension($app.Path, '.dll')
+          $report = Join-Path $env:AURA_LOG_DIR 'check.json'
+          $argsList = '"' + $dll + '" --dev --selftest-encode-file "' + $inputFile.FullName + '" 0 30 Quality 1440 --encode-codec HEVC --encode-bits 10 --encode-clip --encode-report "' + $report + '"'
+          $probe = Start-Process dotnet -ArgumentList $argsList -PassThru
           if (!$probe.WaitForExit(30000)) { $probe.Kill($true); throw 'Probe failed to exit.' }
           $log = Get-ChildItem $env:AURA_LOG_DIR -Filter '*.log' | Get-Content
           if ($probe.ExitCode -ne 1 -or !($log -match 'AURA_SELFTEST_FFMPEG.*rawvideo')) {
             $log
             throw 'Missing muxer was not diagnosed.'
           }
+          if (Get-ChildItem $env:AURA_LOG_DIR -Filter 'check.*') { throw 'Failed probe left an output file.' }
           Write-Host 'PASS: Aura reported missing rawvideo before GPU startup.'
       - name: Packaged FFmpeg preview, trim and render
         if: always() && !cancelled()

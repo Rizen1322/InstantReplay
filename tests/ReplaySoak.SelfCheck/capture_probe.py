@@ -10,22 +10,30 @@ import subprocess
 from verify import ffmpeg, ffprobe, require, samples
 
 
-def make(root, seconds):
+def make(root, seconds, height=720):
     require(3 <= seconds <= 600, "Expected 3..600 seconds")
+    require(height in (720, 1440), "Target height must be 720 or 1440")
     root.mkdir(parents=True)
     # Black strip, white reference, black reference, 16 bits LSB first, check bit, beat.
-    bars = ["drawbox=0:0:1280:80:black:t=fill", "drawbox=0:8:56:64:white:t=fill"]
+    scale = height // 720
+    width, side = 1280 * scale, 64 * scale
+
+    def bar(column):
+        return f"drawbox={column * side}:{8 * scale}:{56 * scale}:{side}:white:t=fill"
+
+    bars = [f"drawbox=0:0:{width}:{80 * scale}:black:t=fill", bar(0)]
     for bit in range(16):
-        bars.append(f"drawbox={(bit + 2) * 64}:8:56:64:white:t=fill:enable='bitand(n,{1 << bit})'")
-    bars.append("drawbox=1152:8:56:64:white:t=fill:enable='mod(n,2)'")
-    bars.append("drawbox=1216:8:56:64:white:t=fill:enable='not(mod(n,60))'")
-    bars.append("drawtext=text='%{n}':x=28:y=110:fontsize=62:fontcolor=white:box=1:boxcolor=black")
-    graph = ("[0:v][1:v]overlay=x='600+540*sin(t*4)':y='350+180*cos(t*5)':shortest=1,"
+        bars.append(bar(bit + 2) + f":enable='bitand(n,{1 << bit})'")
+    bars.append(bar(18) + ":enable='mod(n,2)'")
+    bars.append(bar(19) + ":enable='not(mod(n,60))'")
+    bars.append("drawtext=text='%{n}':" + f"x={28 * scale}:y={110 * scale}:fontsize={62 * scale}"
+                ":fontcolor=white:box=1:boxcolor=black")
+    graph = (f"[0:v][1:v]overlay=x='{scale}*(600+540*sin(t*4))':y='{scale}*(350+180*cos(t*5))':shortest=1,"
              + ",".join(bars) + "[v]")
     tone = ("aevalsrc='0.16*sin(2*PI*440*t)+0.50*lt(mod(t,1),0.012)*sin(2*PI*3000*t)'"
             f":s=48000:d={seconds}")
-    ffmpeg("-f", "lavfi", "-i", f"testsrc2=s=1280x720:r=60:d={seconds}",
-           "-f", "lavfi", "-i", f"color=white:s=64x64:r=60:d={seconds}",
+    ffmpeg("-f", "lavfi", "-i", f"testsrc2=s={width}x{height}:r=60:d={seconds}",
+           "-f", "lavfi", "-i", f"color=white:s={side}x{side}:r=60:d={seconds}",
            "-f", "lavfi", "-i", tone, "-filter_complex", graph, "-map", "[v]", "-map", "2:a",
            "-threads", "3", "-c:v", "libx264", "-crf", "15", "-preset", "veryfast", "-g", "60",
            "-bf", "0", "-pix_fmt", "yuv420p", "-ac", "2", "-c:a", "aac", "-b:a", "192k", root / "target.mp4")
@@ -45,6 +53,16 @@ def level(pcm, hz):
         y = sum(v * math.sin(w * i) for i, v in enumerate(frame))
         levels.append(math.hypot(x, y) * 2 / len(frame))
     return round(max(levels, default=0), 5)
+
+
+def marker(frame):
+    """Read the 16-bit frame ID, reference levels, parity and flash at 160x90."""
+    cells = [frame[5 * 160 + i * 8 + 3] for i in range(20)]
+    bits = [x > 128 for x in cells]
+    number = sum(1 << i for i in range(16) if bits[i + 2])
+    if cells[0] < 190 or cells[1] > 65 or bits[18] != bits[2] or bits[19] != (number % 60 == 0):
+        return None
+    return number
 
 
 def inspect(path, crop):
@@ -70,10 +88,8 @@ def inspect(path, crop):
         for record in times:
             frame = process.stdout.read(160 * 90)
             require(len(frame) == 160 * 90, "Incomplete decoded frame")
-            cells = [frame[5 * 160 + i * 8 + 3] for i in range(20)]
-            bits = [x > 128 for x in cells]
-            number = sum(1 << i for i in range(16) if bits[i + 2])
-            if cells[0] < 190 or cells[1] > 65 or bits[18] != bits[2] or bits[19] != (number % 60 == 0):
+            number = marker(frame)
+            if number is None:
                 unreadable += 1
                 if max(frame) < 32:
                     black += 1
@@ -84,7 +100,7 @@ def inspect(path, crop):
                 duplicates += delta == 0
                 back += delta < 0
                 missing += max(0, delta - 1)
-            if bits[19] and number != previous:
+            if number % 60 == 0 and number != previous:
                 flashes.append(float(record["best_effort_timestamp_time"]))
             previous = number
         require(not process.stdout.read(1) and process.wait() == 0, "Video decode failed")
@@ -126,9 +142,10 @@ if __name__ == "__main__":
     mode.add_argument("--make", metavar="NEW_DIR", type=Path)
     mode.add_argument("--check", metavar="VIDEO", type=Path)
     parser.add_argument("--seconds", type=int, default=122)
+    parser.add_argument("--height", choices=[720, 1440], type=int, default=720)
     parser.add_argument("--crop", help="width:height:x:y of the unobscured target")
     options = parser.parse_args()
     if options.make:
-        make(options.make, options.seconds)
+        make(options.make, options.seconds, options.height)
     else:
         inspect(options.check.resolve(strict=True), options.crop)

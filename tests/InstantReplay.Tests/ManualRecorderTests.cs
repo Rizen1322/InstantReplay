@@ -27,6 +27,25 @@ public sealed class ManualRecorderTests : IDisposable
         recorder.OnFrame(new EncodedFrame(KeyFrame, 0, KeyFrame.Length, pts, FrameTicks, true));
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Encode_file_probe_publishes_only_after_validation(bool valid)
+    {
+        string path = Path.Combine(_dir, "probe.mp4");
+        int headers = 0;
+        using (var output = new Aura.Core.Diagnostics.EncodeFileRecording(path, Aura.Core.Settings.VideoCodec.H264,
+                   1280, 720, 10, () => { headers++; return null; }))
+        {
+            for (int i = 0; i < 40; i++)
+                output.OnFrame(new EncodedFrame(KeyFrame, 0, KeyFrame.Length, i * FrameTicks, FrameTicks, true));
+            if (valid) output.Complete();
+        }
+        Assert.Equal(1, headers);
+        Assert.Equal(valid, File.Exists(path));
+        Assert.False(File.Exists(path + ".part"));
+    }
+
+    [Theory]
     [InlineData(false, 1400)] // Заголовок + неполный первый фрагмент, больше старого порога 1024.
     [InlineData(true, 10000)] // Первый фрагмент цел, второй рвётся при Finish.
     public void Publishes_only_if_a_complete_video_fragment_survived(bool firstSurvives, long failAt)
