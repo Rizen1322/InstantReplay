@@ -70,6 +70,13 @@ public sealed class VideoSnapshot : IReadOnlyList<BufferedFrame>, IDisposable
 public sealed class ReplayVideoBuffer
 {
     private const int ChunkBytes = ArenaStorage.ChunkBytes;
+    private readonly Func<long, string?, ArenaStorage> _createStorage;
+
+    public ReplayVideoBuffer() : this(static (capacity, directory) => directory is null
+        ? new NativeArenaStorage(capacity)
+        : new FileArenaStorage(directory, capacity)) { }
+
+    internal ReplayVideoBuffer(Func<long, string?, ArenaStorage> createStorage) => _createStorage = createStorage;
 
     /// <summary>
     /// Потолок арены в оперативной памяти. Раньше это были жёсткие 4 ГБ — предел,
@@ -261,9 +268,7 @@ public sealed class ReplayVideoBuffer
         long wanted = RequiredCapacityBytes(bitrateBps, seconds);
         long capacity = AllocatedCapacityBytes(bitrateBps, seconds, onDisk);
 
-        ArenaStorage storage = onDisk
-            ? new FileArenaStorage(diskDirectory!, capacity)
-            : new NativeArenaStorage(capacity);
+        ArenaStorage storage = _createStorage(capacity, diskDirectory);
 
         ArenaStorage? old;
         lock (_sync)
@@ -328,19 +333,33 @@ public sealed class ReplayVideoBuffer
     {
         bool onDisk = diskDirectory is not null;
         long capacity = AllocatedCapacityBytes(bitrateBps, seconds, onDisk);
-        ArenaStorage storage;
         lock (_sync)
         {
             if (_storage is null || _reserved > 0) return false;
             if (capacity == _capacity && _storage.OnDisk == onDisk) return true;
         }
 
-        storage = onDisk ? new FileArenaStorage(diskDirectory!, capacity) : new NativeArenaStorage(capacity);
+        var candidate = _createStorage(capacity, diskDirectory);
+        ArenaStorage? old = null;
+        try { old = TryReplaceStorage(candidate, bitrateBps); }
+        finally
+        {
+            // До завершения копирования буфер владеет старой ареной. При отказе
+            // EnsureChunk или появлении снимка освобождаем только новую.
+            (old ?? candidate).Release();
+        }
+        if (old is null) return false;
+        Log.Info("Buffer", $"Арена буфера пересоздана: {capacity / (1024 * 1024)} МБ " +
+                           $"{(onDisk ? "на диске" : "в памяти")}, повтор сохранён ({TotalBytes / (1024 * 1024)} МБ)");
+        return true;
+    }
 
-        ArenaStorage? old;
+    private ArenaStorage? TryReplaceStorage(ArenaStorage storage, long bitrateBps)
+    {
         lock (_sync)
         {
-            if (_storage is null || _reserved > 0) { storage.Release(); return false; }
+            if (_storage is null || _reserved > 0) return null;
+            long capacity = storage.Capacity;
 
             // Сколько самых свежих кадров помещается, начиная с ключевого
             long total = 0;
@@ -371,7 +390,7 @@ public sealed class ReplayVideoBuffer
                 }
             }
 
-            old = _storage;
+            var old = _storage;
             _storage = storage;
             _capacity = capacity;
             _ring = entries;
@@ -384,11 +403,8 @@ public sealed class ReplayVideoBuffer
             _lastHeadChunk = -1;
             _lastTailChunk = -1;
             _awaitKeyframe = count == 0;
+            return old;
         }
-        old.Release();
-        Log.Info("Buffer", $"Арена буфера пересоздана: {capacity / (1024 * 1024)} МБ " +
-                           $"{(onDisk ? "на диске" : "в памяти")}, повтор сохранён ({TotalBytes / (1024 * 1024)} МБ)");
-        return true;
     }
 
     private static int NextPow2(int value)
@@ -822,7 +838,7 @@ public sealed class ReplayVideoBuffer
             if (old is null) { ResetLocked(); return; }
             _storage = old.OnDisk
                 ? CreateSameDisk(old)
-                : new NativeArenaStorage(_capacity);
+                : _createStorage(_capacity, null);
             // При отказе диска запасная RAM-арена может быть меньше файла.
             _capacity = _storage.Capacity;
             ResetLocked();
@@ -832,11 +848,11 @@ public sealed class ReplayVideoBuffer
 
     private ArenaStorage CreateSameDisk(ArenaStorage old)
     {
-        try { return new FileArenaStorage(DiskDirectory, _capacity); }
+        try { return _createStorage(_capacity, DiskDirectory); }
         catch (Exception ex)
         {
             Log.Warn("Buffer", $"Новый файл буфера не создан ({ex.Message}) — беру оперативную память");
-            return new NativeArenaStorage(Math.Min(_capacity, MaximumCapacityBytes));
+            return _createStorage(Math.Min(_capacity, MaximumCapacityBytes), null);
         }
     }
 
