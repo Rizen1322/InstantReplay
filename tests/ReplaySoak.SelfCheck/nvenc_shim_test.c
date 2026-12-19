@@ -6,7 +6,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 #define API static NVENCSTATUS NVENCAPI
 static int attempt, fallback, released, registered;
-static NVENCSTATUS mapStatus, pictureStatus, reconfigureStatus;
+static NVENCSTATUS mapStatus, pictureStatus, reconfigureStatus, unmapStatus;
 
 API open_device(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS* p, void** encoder) {
     CHECK(p->apiVersion == NVENCAPI_VERSION && p->deviceType == NV_ENC_DEVICE_TYPE_DIRECTX);
@@ -48,7 +48,8 @@ API map_input(void* e, NV_ENC_MAP_INPUT_RESOURCE* p) {
     p->mappedResource = p->registeredResource;
     return mapStatus;
 }
-API unmap(void* e, NV_ENC_INPUT_PTR b) { ++released; return NV_ENC_SUCCESS; }
+API unmap(void* e, NV_ENC_INPUT_PTR b) { ++released; return unmapStatus; }
+API lock_busy(void* e, NV_ENC_LOCK_BITSTREAM* p) { return NV_ENC_ERR_LOCK_BUSY; }
 API picture(void* e, NV_ENC_PIC_PARAMS* p) { CHECK(p->inputTimeStamp == 123); return pictureStatus; }
 API reconfigure(void* e, NV_ENC_RECONFIGURE_PARAMS* p) { return reconfigureStatus; }
 
@@ -66,6 +67,7 @@ static int fake_api(Session* s, char* err, int cap) {
     s->api.nvEncMapInputResource = map_input;
     s->api.nvEncUnmapInputResource = unmap;
     s->api.nvEncEncodePicture = picture;
+    s->api.nvEncLockBitstream = lock_busy;
     s->api.nvEncReconfigureEncoder = reconfigure;
     return 1;
 }
@@ -164,7 +166,51 @@ static void probe_modes(void) {
     puts("PASS rc_probe: eight RC variants, rejected reconfigurations, reordered packets and warmup boundary");
 }
 
+static void failed_unmap(void) {
+    AuraNvencConfig c = { .codec = 1, .width = 2560, .height = 1440, .fps = 60, .bitrate = 30000000,
+                          .gopLength = 120, .preset = 4, .tenBit = 1, .bufferCount = 8 };
+    for (int path = 0; path < 3; path++) {
+        AuraNvencApplied a = { 0 };
+        void* handle = NULL;
+        char error[512] = {0};
+        fallback = attempt = registered = released = 0;
+        mapStatus = NV_ENC_SUCCESS;
+        unmapStatus = NV_ENC_ERR_RESOURCE_NOT_MAPPED;
+        CHECK(create_with_api(&c, &c, &a, &handle, error, sizeof(error), fake_api));
+        Session* s = handle;
+        int64_t m, p;
+        if (path == 0) {
+            pictureStatus = NV_ENC_ERR_ENCODER_BUSY;
+            CHECK(aura_nvenc_encode_timed(s, &c, 123, 0, &m, &p) == -1001);
+            CHECK(m >= 0 && p >= 0 && !s->sent);
+        } else if (path == 1) {
+            // A retained mapping in the next slot. Stop before registering a new texture.
+            s->slots[0].mapped = &a;
+            CHECK(aura_nvenc_encode_timed(s, &c, 123, 0, &m, &p) == -1001);
+            CHECK(!registered && m == -1 && p == -1);
+        } else {
+            pictureStatus = NV_ENC_SUCCESS;
+            CHECK(aura_nvenc_encode(s, &c, 123, 0) == 1);
+            CHECK(aura_nvenc_encode(s, &a, 123, 0) == 1);
+            const uint8_t* data;
+            int size, type;
+            int64_t pts;
+            CHECK(SetEvent(s->slots[0].event) && SetEvent(s->slots[1].event));
+            CHECK(aura_nvenc_get(s, 0, &data, &size, &pts, &type) == -3 - NV_ENC_ERR_LOCK_BUSY);
+            CHECK(aura_nvenc_get(s, 0, &data, &size, &pts, &type) == -3 - 1001);
+        }
+        CHECK(released == 1 && strstr(s->lastError, "nvEncUnmapInputResource"));
+        unmapStatus = pictureStatus = NV_ENC_SUCCESS;
+        CHECK(aura_nvenc_encode_timed(s, &c, 123, 0, &m, &p) == -1001);
+        CHECK(m == -1 && p == -1 && released == 1);
+        aura_nvenc_destroy(s);
+        CHECK(released == (path == 2 ? 2 : 1));
+    }
+    puts("PASS failed unmap: busy, retained slot and skipped output cannot retry or map a new input");
+}
+
 int main(void) {
+    failed_unmap();
     probe_modes();
     for (int q = 0; q <= 1; ++q) for (int r = 0; r <= 1; ++r) run(q, r);
     puts("PASS synthetic SDK table: HEVC P4/P5, CQ/CBR, retry, 8/10-bit, reconfigure, timed and legacy encode");

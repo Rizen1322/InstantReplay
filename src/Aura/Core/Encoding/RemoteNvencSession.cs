@@ -264,7 +264,8 @@ internal sealed unsafe class RemoteNvencSession : INvencSession
         {
             int status = -(result + 3);
             LastSkipFatal = !NvencSession.IsTransient(status);
-            LastSkipReason = $"nvEncLockBitstream → {NvencSession.StatusName(status)}";
+            LastSkipReason = status == NvencSession.StatusUnmapFailed
+                ? NvencSession.StatusName(status) : $"nvEncLockBitstream → {NvencSession.StatusName(status)}";
         }
         return (default, pts, NvencSession.SkippedPicture);
     }

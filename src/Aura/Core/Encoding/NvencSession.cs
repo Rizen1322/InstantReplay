@@ -300,6 +300,8 @@ internal sealed partial class NvencSession : INvencSession
     public const int StatusLockBusy = 13;
     public const int StatusNeedMoreInput = 17;
     public const int StatusEncoderBusy = 18;
+    // Ошибка прослойки, включая отказ Unmap после временного ENCODER_BUSY.
+    public const int StatusUnmapFailed = 1001;
 
     /// <summary>Encode: кадр принят, но NVENC ждёт ещё входов (NEED_MORE_INPUT).</summary>
     public const int AcceptedNeedMoreInput = 2;
@@ -325,6 +327,7 @@ internal sealed partial class NvencSession : INvencSession
         20 => "GENERIC", 21 => "INCOMPATIBLE_CLIENT_KEY", 22 => "UNIMPLEMENTED", 23 => "RESOURCE_REGISTER_FAILED",
         24 => "RESOURCE_NOT_REGISTERED", 25 => "RESOURCE_NOT_MAPPED", 26 => "NEED_MORE_OUTPUT",
         1000 => "регистрация текстуры не удалась",
+        StatusUnmapFailed => "nvEncUnmapInputResource не отпустил вход",
         _ => status.ToString()
     };
 
@@ -386,7 +389,7 @@ internal sealed partial class NvencSession : INvencSession
         {
             int status = -(result + 3);
             LastSkipFatal = !IsTransient(status);
-            LastSkipReason = $"nvEncLockBitstream → {StatusName(status)}";
+            LastSkipReason = status == StatusUnmapFailed ? StatusName(status) : $"nvEncLockBitstream → {StatusName(status)}";
         }
         return (default, pts, SkippedPicture);
     }

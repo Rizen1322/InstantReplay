@@ -112,6 +112,7 @@ typedef struct Session {
     CRITICAL_SECTION lock;     // счётчики: отправка и выдача идут из разных потоков
     CRITICAL_SECTION apiLock;  // регистрация, отображение входа и его снятие — строго по одному
     int eosSent;
+    int unmapFailed;           // под apiLock. Повтор или новый вход больше небезопасен
     TraceEntry trace[TRACE_SIZE];
     volatile LONG traceNext;
     char lastError[256];
@@ -572,19 +573,28 @@ AURA_EXPORT int aura_nvenc_reconfigure(void* handle, int multipass, int spatialA
     return st == NV_ENC_SUCCESS ? 0 : -(int)st;
 }
 
+// Код прослойки вне NVENCSTATUS. Команда Get дополнительно сдвигает ошибку на 3.
+// Не возвращать ENCODER_BUSY, если предыдущая попытка не отпустила вход.
+enum { AURA_UNMAP_FAILED = 1001 };
+
+static int unmap_slot(Session* s, Slot* slot) {
+    int t = trace_begin(s, API_UNMAP, slot->mappedSeq);
+    NVENCSTATUS st = s->api.nvEncUnmapInputResource(s->encoder, slot->mapped);
+    trace_end(s, t, st);
+    slot->mapped = NULL;
+    if (st == NV_ENC_SUCCESS) return 1;
+    remember_error(s, "nvEncUnmapInputResource", st);
+    s->unmapFailed = 1;
+    return 0;
+}
+
 static int unmap_completed_inputs(Session* s, int64_t completedPts, int hasCompletedPts, int64_t gotIndex) {
     int releaseFailed = 0;
     for (int i = 0; i < s->slotCount; i++) {
         if (!s->slots[i].mapped) continue;
         int matchPts = hasCompletedPts && s->slots[i].mappedPts == completedPts;
         int pastReorderWindow = s->slots[i].mappedSeq + s->bFrames < gotIndex;
-        if (matchPts || pastReorderWindow) {
-            int t = trace_begin(s, API_UNMAP, s->slots[i].mappedSeq);
-            NVENCSTATUS st = s->api.nvEncUnmapInputResource(s->encoder, s->slots[i].mapped);
-            trace_end(s, t, st);
-            if (st != NV_ENC_SUCCESS) releaseFailed = 1;
-            s->slots[i].mapped = NULL;
-        }
+        if ((matchPts || pastReorderWindow) && !unmap_slot(s, &s->slots[i])) releaseFailed = 1;
     }
     return releaseFailed;
 }
@@ -617,9 +627,9 @@ AURA_EXPORT int aura_nvenc_encode_timed(void* handle, void* texture, int64_t pts
     // Поток выдачи снимает отображение входа — отображение и отправка идут под
     // тем же замком: NVENC не обещает, что эти вызовы можно смешивать из двух потоков.
     EnterCriticalSection(&s->apiLock);
-    if (slot->mapped) {
-        s->api.nvEncUnmapInputResource(s->encoder, slot->mapped);
-        slot->mapped = NULL;
+    if (s->unmapFailed || (slot->mapped && !unmap_slot(s, slot))) {
+        LeaveCriticalSection(&s->apiLock);
+        return -AURA_UNMAP_FAILED;
     }
     NV_ENC_REGISTERED_PTR reg = register_texture(s, texture);
     if (!reg) { LeaveCriticalSection(&s->apiLock); return -1000; }
@@ -654,10 +664,9 @@ AURA_EXPORT int aura_nvenc_encode_timed(void* handle, void* texture, int64_t pts
     if (pictureTicks) *pictureTicks = elapsed;
     if (st != NV_ENC_SUCCESS && st != NV_ENC_ERR_NEED_MORE_INPUT) {
         remember_error(s, "nvEncEncodePicture", st);
-        s->api.nvEncUnmapInputResource(s->encoder, map.mappedResource);
-        slot->mapped = NULL;
+        int released = unmap_slot(s, slot);
         LeaveCriticalSection(&s->apiLock);
-        return -(int)st;
+        return released ? -(int)st : -AURA_UNMAP_FAILED;
     }
     LeaveCriticalSection(&s->apiLock);
 
@@ -727,12 +736,12 @@ AURA_EXPORT int aura_nvenc_get(void* handle, uint32_t timeoutMs, const uint8_t**
         // вышедших за окно переупорядочивания, и идём к следующему.
         remember_error(s, "nvEncLockBitstream", st);
         EnterCriticalSection(&s->apiLock);
-        (void)unmap_completed_inputs(s, 0, 0, gotIndex);
+        int unmapFailed = unmap_completed_inputs(s, 0, 0, gotIndex);
         LeaveCriticalSection(&s->apiLock);
         EnterCriticalSection(&s->lock);
         s->got++;
         LeaveCriticalSection(&s->lock);
-        return -(int)st - 3;
+        return -(unmapFailed ? AURA_UNMAP_FAILED : (int)st) - 3;
     }
 
     int bytes = (int)lock.bitstreamSizeInBytes;

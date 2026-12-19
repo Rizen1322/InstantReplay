@@ -69,6 +69,15 @@ public sealed class EncoderSessionInfoTests
     }
 
     [Fact]
+    public void A_busy_encoder_can_retry_only_after_releasing_the_input()
+    {
+        Assert.True(NvencSession.IsTransient(NvencSession.StatusEncoderBusy));
+        Assert.Equal(1001, NvencSession.StatusUnmapFailed);
+        Assert.False(NvencSession.IsTransient(NvencSession.StatusUnmapFailed));
+        Assert.Contains("nvEncUnmapInputResource", NvencSession.StatusName(NvencSession.StatusUnmapFailed));
+    }
+
+    [Fact]
     public void Selection_changes_rc_not_preset_or_hq_tuning()
     {
         var applied = new NvencSession.Applied { TenBit = 1, BufferCount = 8 };
