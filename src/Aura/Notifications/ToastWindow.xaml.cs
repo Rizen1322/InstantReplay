@@ -44,9 +44,11 @@ public partial class ToastWindow : Window
 
     private void CancelClick(object sender, RoutedEventArgs e)
     {
+        if (CancelAction is null || CancelButton.Visibility != Visibility.Visible) return;
         CancelButton.Visibility = Visibility.Collapsed;
         SubText.Text = "Отменяю…";
-        CancelAction?.Invoke();
+        SubText.Visibility = Visibility.Visible;
+        CancelAction();
     }
 
     public ToastWindow()
@@ -109,11 +111,12 @@ public partial class ToastWindow : Window
         _pendingSeconds = seconds;
         _pendingThumb = thumbnailSource;
 
-        if (busy)
-            // Ждём CompleteToast, но не дольше отведённого срока: молча висеть нельзя
-            _expandTimer = StartTimer(maxWaitSeconds, () => Finish(_pending!, seconds, thumbnailSource));
-        else
+        if (!busy)
             Finish(content, seconds, thumbnailSource);
+        else if (CancelAction is null)
+            // Обычное сохранение имеет страховочный таймер. Уведомление с кнопкой
+            // отмены закрывает владелец операции в finally, сколько бы она ни шла.
+            _expandTimer = StartTimer(maxWaitSeconds, () => Finish(_pending!, seconds, thumbnailSource));
     }
 
     /// <summary>Снимок вёрстки в режиме --dev: содержимое без показа и анимаций.</summary>
@@ -143,7 +146,8 @@ public partial class ToastWindow : Window
     {
         var tint = Tint(content).Color;
         TitleText.Text = busy ? content.BusyTitle! : content.Title;
-        SubText.Text = busy ? "секунду…" : content.Subtitle;
+        CancelButton.Visibility = busy && CancelAction is not null ? Visibility.Visible : Visibility.Collapsed;
+        SubText.Text = busy && CancelAction is null ? "секунду…" : content.Subtitle;
         SubText.Visibility = string.IsNullOrWhiteSpace(SubText.Text) ? Visibility.Collapsed : Visibility.Visible;
         TitleText.FontSize = SubText.Visibility == Visibility.Visible ? 13 : 13.5;
         HintText.Text = busy ? "" : content.Hint ?? "";

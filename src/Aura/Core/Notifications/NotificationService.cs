@@ -56,12 +56,7 @@ public sealed class NotificationService(SettingsManager settings, UiDispatcher d
         });
     }
 
-    /// <summary>
-    /// Первый этап работы: капсула с индикатором. Разворачивается по CompleteSaving,
-    /// а если его не дождались — по истечении maxWaitSeconds (сохранение повтора —
-    /// это секунды, пережатие клипа — минуты).
-    /// </summary>
-    // Сохранение повтора не должно заменять кнопку отмены.
+    /// <summary>Отдельное окно до конца сжатия. Сохранение повтора не заменяет кнопку отмены.</summary>
     public ToastWindow? ShowCompression(string title, Action cancel)
     {
         var s = settings.Current;
