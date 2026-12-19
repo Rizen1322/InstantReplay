@@ -33,12 +33,15 @@ internal static class Program
             {
                 var info = new ProcessStartInfo(Environment.ProcessPath!)
                 {
-                    UseShellExecute = false, WorkingDirectory = AppContext.BaseDirectory
+                    UseShellExecute = false, WorkingDirectory = AppContext.BaseDirectory,
+                    RedirectStandardError = layout
                 };
                 foreach (string arg in layout ? visual : launch) info.ArgumentList.Add(arg);
                 using var child = Process.Start(info) ?? throw new IOException("Не удалось запустить Aura Test.");
                 if (!layout) return 0;
+                var errors = child.StandardError.ReadToEndAsync();
                 if (!child.WaitForExit(60000)) return 30;
+                if (child.ExitCode != 0) Console.Error.Write(errors.GetAwaiter().GetResult());
                 return child.ExitCode;
             }
             if (!args.SequenceEqual(layout ? visual : launch)) return 2;
@@ -99,7 +102,12 @@ internal static class Program
     // come from the pinned release-mode publish. No code changes inside Aura.dll.
     private static void RunAura()
     {
-        Application.ResourceAssembly = typeof(Aura.App).Assembly;
+        // A managed host has its own non-null entry assembly. WPF disallows
+        // replacing ResourceAssembly in that case. Select the actual application
+        // via the .NET host API before WPF resolves the first pack URI.
+        System.Reflection.Assembly.SetEntryAssembly(typeof(Aura.App).Assembly);
+        if (Application.ResourceAssembly != typeof(Aura.App).Assembly)
+            throw new InvalidOperationException("Не удалось открыть ресурсы Aura.");
         EventManager.RegisterClassHandler(typeof(Aura.MainWindow), FrameworkElement.LoadedEvent,
             new RoutedEventHandler((sender, _) =>
             {

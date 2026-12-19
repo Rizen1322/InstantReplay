@@ -25,8 +25,14 @@ $before = (Get-FileHash $settings).Hash
 $beforeMedia = (Get-FileHash $sentinel).Hash
 
 function Invoke-Checked([string]$Program,[string]$Arguments,[int]$Expected=0) {
-    $p = Start-Process $Program -ArgumentList $Arguments -PassThru
-    if (!$p.WaitForExit(90000) -or $p.ExitCode -ne $Expected) { throw "$Program $Arguments returned $($p.ExitCode), expected $Expected" }
+    $errFile = Join-Path $env:RUNNER_TEMP ("aura-" + [Guid]::NewGuid().ToString('N') + ".txt")
+    $p = Start-Process $Program -ArgumentList $Arguments -RedirectStandardError $errFile -PassThru
+    if (!$p.WaitForExit(90000) -or $p.ExitCode -ne $Expected) {
+        if (Test-Path $errFile) { Get-Content $errFile -Tail 30 }
+        Get-ChildItem "$profileDir\logs" -Filter 'app-*-dev*.log' -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-Content $_.FullName -Encoding UTF8 -Tail 30 }
+        throw "$Program $Arguments returned $($p.ExitCode), expected $Expected"
+    }
 }
 function Confirm-Layout([string]$FileName) {
     $bitmap = [Drawing.Bitmap]::new($FileName)
@@ -102,7 +108,7 @@ try {
     if (!$first) { throw 'Unexpected existing process' }
     Invoke-Checked $program '--check-layout' 21
     if (Test-Path $profileDir) { throw 'Started a second instance' }
-} finally { $gate.Dispose() }
+} finally { if ($first) { $gate.ReleaseMutex() }; $gate.Dispose() }
 Write-Host 'PASS concurrent production instance refused before opening profile'
 Invoke-Checked $program '--check-layout'
 Confirm-Layout "$profileDir\layout.png"
@@ -112,6 +118,22 @@ foreach ($name in 'AutoStartReplayBuffer','AutoStartWithWindows','CheckForUpdate
 }
 if ($config.SaveRootPath -ne "$profileDir\Clips" -or $config.ScreenshotFolder -ne "$profileDir\Shots") { throw 'Wrong media location' }
 if ((Get-ChildItem $profileDir -Filter '*.mp4' -Recurse) -or !(Get-ChildItem "$profileDir\logs" -Filter 'app-*-dev*.log')) { throw 'Unexpected media or missing test log' }
+# Exercise a real Start Menu launch with the same capture-disabled profile.
+Start-Process -FilePath $link
+$window = $null
+for ($i=0; $i -lt 120 -and !$window; $i++) {
+    Start-Sleep -Milliseconds 250
+    $window = Get-Process -Name AuraTest -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $program -and $_.MainWindowTitle -eq $edition } | Select-Object -First 1
+}
+if (!$window) { throw 'Test shortcut did not open the branded main window' }
+$null = $window.Handle # retain an open process handle so Windows PowerShell can read ExitCode
+Invoke-Checked $program '--check-layout' 21
+$quit = [Threading.EventWaitHandle]::OpenExisting('Global\Aura.Quit.dev')
+try { $null = $quit.Set() } finally { $quit.Dispose() }
+if (!$window.WaitForExit(45000) -or $window.ExitCode -ne 0) { throw 'Normal exit failed' }
+if (Get-ChildItem $profileDir -Filter '*.mp4' -Recurse) { throw 'Shortcut started a recording' }
+Write-Host 'PASS normal Start Menu launch, title, duplicate guard and clean exit without recording'
 Set-Content "$profileDir\Clips\keep.mp4" 'simulated saved test clip'
 $testSettingsHash = (Get-FileHash "$profileDir\settings.json").Hash
 Write-Host 'PASS installed Aura WPF entry, separate profile and logs, capture and startup off'
