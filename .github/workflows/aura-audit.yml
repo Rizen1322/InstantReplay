@@ -1,0 +1,34 @@
+name: Aura branch checks
+on:
+  push:
+    branches: [audit/aura-capture-performance]
+    paths: ['src/**', 'tests/**', '.github/workflows/aura-audit.yml']
+permissions:
+  contents: read
+
+jobs:
+  synthetic:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Tests
+        run: dotnet test tests/InstantReplay.Tests/InstantReplay.Tests.csproj -c Release --nologo
+      - name: Build Windows application
+        run: dotnet build src/Aura/Aura.csproj -c Release -r win-x64 --nologo
+      - name: Check packaged FFmpeg filters and muxers
+        shell: pwsh
+        run: |
+          tools/ffmpeg/ffmpeg.exe -hide_banner -h filter=alimiter
+          tools/ffmpeg/ffmpeg.exe -hide_banner -muxers
+          tools/ffmpeg/ffmpeg.exe -hide_banner -filters
+      - name: Synthetic lifecycle
+        run: dotnet run --project tests/Lifecycle.SelfCheck -c Release -p:Platform=x64
+      - name: Synthetic AAC mixdown
+        if: always() && !cancelled()
+        run: dotnet run --project tests/AudioMixdown.SelfCheck -c Release -p:Platform=x64
