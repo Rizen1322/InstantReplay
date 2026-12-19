@@ -21,7 +21,56 @@ jobs:
         run: dotnet test tests/InstantReplay.Tests/InstantReplay.Tests.csproj -c Release --nologo
       - name: Build Windows application
         run: dotnet build src/Aura/Aura.csproj -c Release -r win-x64 --nologo
+      - name: First and repeated offscreen launches of Aura
+        shell: pwsh
+        run: |
+          # --snapshot renders only Aura's WPF visual tree. Its 3 s timer runs before exit.
+          $app = Resolve-Path src/Aura/bin/Release/net10.0-windows10.0.22621.0/win-x64/Aura.exe
+          $data = Join-Path $env:RUNNER_TEMP ("Aura-Layout-" + [guid]::NewGuid().ToString("N"))
+          $env:AURA_LOG_DIR = Join-Path $data 'logs'
+          $media = Join-Path $data 'out'
+          New-Item -ItemType Directory -Path $media -Force | Out-Null
+          @{
+            AutoStartReplayBuffer = $false
+            AutoStartWithWindows = $false
+            CheckForUpdates = $false
+            CaptureGameAudio = $false
+            CaptureMicrophone = $false
+            ShowNotifications = $false
+            SaveRootPath = $media
+            ScreenshotFolder = $media
+          } | ConvertTo-Json | Set-Content -Encoding utf8 -Path (Join-Path $data 'settings.json')
+          Add-Type -AssemblyName System.Drawing
+          foreach ($trial in 1..3) {
+            $png = Join-Path $data "layout-$trial.png"
+            $arguments = '--dev --data-dir "' + $data + '" --snapshot "' + $png + '" --page overview'
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $probe = Start-Process $app -ArgumentList $arguments -PassThru
+            $windowMs = 'N/A'
+            while (!$probe.WaitForExit(20)) {
+              if ($timer.ElapsedMilliseconds -gt 45000) { $probe.Kill($true); throw 'Snapshot timeout.' }
+              if ($windowMs -eq 'N/A') {
+                $probe.Refresh()
+                if (!$probe.HasExited -and $probe.MainWindowHandle -ne [IntPtr]::Zero) {
+                  $windowMs = $timer.ElapsedMilliseconds
+                }
+              }
+            }
+            $timer.Stop()
+            if ($probe.ExitCode -ne 0 -or !(Test-Path $png)) { throw 'Aura did not render its layout.' }
+            $image = [Drawing.Bitmap]::new($png)
+            try {
+              if ($image.Width -lt 600 -or $image.Height -lt 400) { throw 'Unexpected layout dimensions.' }
+              $colors = @(for ($y=0; $y -lt $image.Height; $y+=17) {
+                for ($x=0; $x -lt $image.Width; $x+=17) { $image.GetPixel($x,$y).ToArgb() }
+              }) | Sort-Object -Unique
+              if ($colors.Count -lt 5) { throw 'Blank layout.' }
+              Write-Host "PASS: Aura layout #$trial $($image.Width)x$($image.Height) HWND $windowMs ms, exit $($timer.ElapsedMilliseconds) ms including timer"
+            } finally { $image.Dispose(); $probe.Dispose() }
+          }
+          if (Get-ChildItem $media -Recurse -File) { throw 'Unexpected media from an offscreen launch.' }
       - name: Exclusive diagnostic startup without capture
+        if: always() && !cancelled()
         shell: pwsh
         run: |
           $env:AURA_LOG_DIR = Join-Path $env:RUNNER_TEMP ("Aura-Probe-" + [guid]::NewGuid().ToString("N"))
@@ -70,6 +119,7 @@ jobs:
         if: always() && !cancelled()
         run: dotnet run --project tests/VideoAssembly.SelfCheck -c Release -p:Platform=x64 -- --compression-check "$env:AURA_SELFTEST_FFMPEG"
       - name: Reject packaged FFmpeg without rawvideo before GPU startup
+        if: always() && !cancelled()
         shell: pwsh
         run: |
           $env:AURA_LOG_DIR = Join-Path $env:RUNNER_TEMP ("Aura-Probe-" + [guid]::NewGuid().ToString("N"))
