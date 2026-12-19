@@ -45,6 +45,9 @@
     <Compile Include="..\..\src\Aura\Core\Buffering\ReplayBuffers.cs" Link="App\ReplayBuffers.cs" />
     <Compile Include="..\..\src\Aura\Core\Encoding\NvencLoadAdapter.cs" Link="App\NvencLoadAdapter.cs" />
     <Compile Include="..\..\src\Aura\Core\Encoding\RateControlPolicy.cs" Link="App\RateControlPolicy.cs" />
+    <Compile Include="..\..\src\Aura\Core\Encoding\NvencSession.cs" Link="App\NvencSession.cs" />
+    <Compile Include="..\..\src\Aura\Core\Encoding\EncoderSessionInfo.cs" Link="App\EncoderSessionInfo.cs" />
+    <Compile Include="..\..\src\Aura\Core\Engine\FrameFlow.cs" Link="App\FrameFlow.cs" />
     <Compile Include="..\..\src\Aura\Core\Buffering\ReplayVideoBuffer.cs" Link="App\ReplayVideoBuffer.cs" />
     <Compile Include="..\..\src\Aura\Core\Buffering\ArenaStorage.cs" Link="App\ArenaStorage.cs" />
     <Compile Include="..\..\src\Aura\Core\Saving\Mp4\*.cs" Link="App\Mp4\%(Filename)%(Extension)" />

@@ -162,8 +162,9 @@
                         <Grid.RowDefinitions>
                             <RowDefinition/><RowDefinition/><RowDefinition/>
                         </Grid.RowDefinitions>
-                        <TextBlock Text="Кодирует" Style="{StaticResource KvKey}"/>
-                        <TextBlock x:Name="KvEncoder" Grid.Column="1" Style="{StaticResource KvVal}"/>
+                        <TextBlock Text="Оценка" Style="{StaticResource KvKey}"/>
+                        <TextBlock x:Name="KvEncoder" Grid.Column="1" Style="{StaticResource KvVal}"
+                                   ToolTip="Оценка для выбранных настроек. Текущий режим кодировщика виден в разделе «Система»."/>
                         <TextBlock Grid.Row="1" Text="Минута записи" Style="{StaticResource KvKey}"/>
                         <TextBlock x:Name="KvMinute" Grid.Row="1" Grid.Column="1" Style="{StaticResource KvVal}"/>
                         <TextBlock Grid.Row="2" Text="Файл повтора" Style="{StaticResource KvKey}"/>

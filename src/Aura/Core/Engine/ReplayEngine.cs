@@ -169,6 +169,7 @@ public sealed partial class ReplayEngine : IDisposable
 
     /// <summary>Метка активного энкодера для шапки UI, напр. "h264_nvenc".</summary>
     public string EncoderLabel => _pipeline.Encoder?.EncoderLabel ?? "";
+    internal EncoderSessionInfo? ActiveEncoder => _pipeline.Encoder?.SessionInfo;
     /// <summary>Вендор активного энкодера (NVIDIA/AMD/Intel).</summary>
     public string EncoderVendor => _pipeline.Encoder?.EncoderVendor ?? "";
     public CaptureBackend ActiveCaptureBackend => _captureBackend;
@@ -179,6 +180,20 @@ public sealed partial class ReplayEngine : IDisposable
     public (long Received, long Accepted, long Encoded, long Dropped, long Duplicated) FrameCounters =>
         (_pipeline.Capture?.FramesReceived ?? 0, _pipeline.Capture?.FramesAccepted ?? 0,
          _pipeline.Encoder?.FramesEncoded ?? 0, _pipeline.Encoder?.FramesDroppedRealQueue ?? 0, _pipeline.Encoder?.FramesDuplicated ?? 0);
+
+    internal FrameFlow CurrentFlow
+    {
+        get
+        {
+            var pipeline = _pipeline;
+            var capture = pipeline.Capture;
+            var e = pipeline.Encoder;
+            return new(pipeline.Id, capture?.FramesReceived ?? 0, capture?.FramesAccepted ?? 0,
+                e?.FramesEncoded ?? 0, e?.FramesDroppedRealQueue ?? 0, e?.FramesDuplicated ?? 0,
+                pipeline.FrameBroker?.FramesDroppedNoSlot ?? 0, e?.FramesSkippedBeforeConvert ?? 0,
+                e?.FramesSkippedSameSlot ?? 0, e?.FramesDroppedLate ?? 0, e?.FramesDroppedNoSlot ?? 0);
+        }
+    }
 
     /// <summary>Размер кадра, который реально уходит в энкодер (после масштабирования).</summary>
     public (int Width, int Height) OutputSize => (_pipeline.Processor?.OutWidth ?? 0, _pipeline.Processor?.OutHeight ?? 0);

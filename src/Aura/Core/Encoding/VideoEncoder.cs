@@ -88,6 +88,12 @@ public sealed class VideoEncoder : IDisposable
     /// <summary>Вендор выбранного энкодера: NVIDIA / AMD / Intel / GPU.</summary>
     public string EncoderVendor { get; private set; } = "";
 
+    // Потоки интерфейса и диагностики читают только неизменяемый снимок.
+    // Ни одного вызова драйвера с потока окна.
+    private volatile EncoderSessionInfo? _sessionInfo;
+    internal EncoderSessionInfo? SessionInfo => _sessionInfo;
+    internal bool PullPacingEnabled => _pullPacing;
+
     private IMFTransform? _transform;
     private IMFMediaEventGenerator? _eventGen;
     private IMFDXGIDeviceManager? _deviceManager;
@@ -411,6 +417,12 @@ public sealed class VideoEncoder : IDisposable
         _running = true;
         _transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, UIntPtr.Zero);
         _transform.ProcessMessage(TMessageType.MessageNotifyStartOfStream, UIntPtr.Zero);
+        uint? rc = _codecApi is not null &&
+                   _codecApi.TryReadUInt(CodecApiGuids.AVEncCommonRateControlMode, out uint readback)
+            ? readback : null;
+        _sessionInfo = EncoderSessionInfo.Windows(codec, TenBit, width, height, fps, BitrateMode, bitrateBps,
+                                                  rc, AdapterDescriptionOf(device));
+        Log.Info("Encoder", _sessionInfo.Details);
 
         _eventThread = new Thread(EventLoop) { IsBackground = true, Name = "VideoEncoder.Events", Priority = ThreadPriority.AboveNormal };
         _eventThread.Start();
@@ -491,7 +503,7 @@ public sealed class VideoEncoder : IDisposable
         var submit = _submitSession.Summary();
         var encode = _encodeSession.Summary();
         return $"REPLAY_HEALTH длительность {_sessionClock.Elapsed:hh\\:mm\\:ss}, {Width}x{Height}@{Fps}, " +
-               $"{(NvencDescription is { Length: > 0 } d ? d : "MFT")}; {f}; " +
+               $"{(NvencDescription is { Length: > 0 } d ? d : _sessionInfo?.Label ?? "MFT")}; {f}; " +
                $"отправка в NVENC p50/p95/p99 {submit.P50:F1}/{submit.P95:F1}/{submit.P99:F1} мс (макс {submit.Max:F0}), " +
                $"до выхода p95 {encode.P95:F0} мс; очередь до {_maxQueueDepthSession} кадров, " +
                $"самый старый ждал {_maxPendingAgeSession:F0} мс; ступень нагрузки до {_adapterMaxLevel}, снижений {_adapterDowngrades}";
@@ -501,19 +513,15 @@ public sealed class VideoEncoder : IDisposable
     private (int Multipass, bool Aq)? _pendingReconfigure;
 
     /// <summary>Настройки NVENC сейчас, коротко для строки провала; пусто — кодирует MFT.</summary>
-    public string NvencDescription
-    {
-        get
-        {
-            if (_nvenc is not { } session) return "";
-            var (multipass, aq) = _nvencAdapter?.Current ?? (session.Settings.Multipass, session.Settings.SpatialAq == 1);
-            return $"NVENC, B-кадров {session.Settings.BFrames}, второй проход {(multipass > 0 ? "вкл" : "выкл")}, " +
-                   $"AQ {(aq ? "вкл" : "выкл")}";
-        }
-    }
+    public string NvencDescription => _sessionInfo?.Nvenc is { } n
+        ? $"{_sessionInfo.Label}, B-кадров {n.BFrames}, lookahead {n.Lookahead}, " +
+          $"второй проход {(n.Multipass == 0 ? "выкл" : n.Multipass == 1 ? "¼" : "полный")}, " +
+          $"AQ {(n.SpatialAq ? "вкл" : "выкл")}/{(n.TemporalAq ? "вкл" : "выкл")}"
+        : "";
 
-    /// <summary>Ступень снижения нагрузки NVENC для логов: «полное качество», «без второго прохода»…</summary>
-    public string NvencLoadLevel => _nvencAdapter is { CanAdapt: true } a ? a.LevelName : "";
+    public string NvencLoadLevel => _nvencAdapter is { CanAdapt: true } a && _sessionInfo?.Nvenc is { } n
+        ? a.Current == (n.Multipass, n.SpatialAq) ? a.LevelName : "смена не подтверждена"
+        : "";
     private long _nvencLastDts = long.MinValue;
     private byte[]? _nvencHeader;
     private ID3D11Device? _nvencDevice;
@@ -587,6 +595,7 @@ public sealed class VideoEncoder : IDisposable
         ID3D11Device? encoderDevice = null;
         ID3D11DeviceContext? encoderContext = null;
         NvencSession? session = null;
+        NvencSession.Config config;
         ID3D11Texture2D[] inputs = [];
         EncoderTexturePool? pool = null;
         try
@@ -599,7 +608,7 @@ public sealed class VideoEncoder : IDisposable
             encoderDevice = device.QueryInterface<ID3D11Device>();
             encoderContext = encoderDevice.ImmediateContext;
 
-            var config = NvencSession.ConfigFor(codec, width, height, fps, bitrateBps, TenBit, BitrateMode);
+            config = NvencSession.ConfigFor(codec, width, height, fps, bitrateBps, TenBit, BitrateMode);
             session = NvencSession.TryCreate(encoderDevice.NativePointer, config, out string error);
             if (session is null)
             {
@@ -663,14 +672,15 @@ public sealed class VideoEncoder : IDisposable
             return false;
         }
 
-        StartNvenc(session, width, height, fps, bitrateBps, codec, "на устройстве захвата, один поток");
+        StartNvenc(session, config, codec, "на устройстве захвата, один поток");
         return true;
     }
 
     /// <summary>Общий хвост запуска NVENC: заголовок кодека, потоки, строки лога.</summary>
-    private void StartNvenc(INvencSession session, int width, int height, int fps, long bitrateBps,
-                            VideoCodec codec, string where)
+    private void StartNvenc(INvencSession session, NvencSession.Config config, VideoCodec codec, string where)
     {
+        _sessionInfo = EncoderSessionInfo.Direct(config, session.Settings, BitrateMode,
+            session is RemoteNvencSession, AdapterDescriptionOf(_device!));
         _maxInputQueue = Math.Max(8, _copyPool!.Slots - 4);
         _nvencHeader = session.SequenceHeader();
 
@@ -684,12 +694,9 @@ public sealed class VideoEncoder : IDisposable
         _pacerThread = new Thread(PacerLoop) { IsBackground = true, Name = "VideoEncoder.Pacer", Priority = ThreadPriority.AboveNormal };
         _pacerThread.Start();
 
-        long frameBytes = TenBit ? (long)width * height * 3 : (long)width * height * 3 / 2;
+        long frameBytes = TenBit ? (long)Width * Height * 3 : (long)Width * Height * 3 / 2;
         int inputs = session is RemoteNvencSession ? session.Settings.BufferCount : _nvencInputs.Length;
-        Log.Info("Encoder", $"HW-энкодер: NVENC напрямую ({where}), {codec}, " +
-                            $"{width}x{height}@{fps}, {bitrateBps / 1_000_000} Мбит/с " +
-                            $"({RateControlPolicy.For(BitrateMode, codec, width, height, fps, bitrateBps, NvencSession.UsesExtras(width, height, fps))}); " +
-                            session.Describe());
+        Log.Info("Encoder", $"HW-энкодер: NVENC напрямую ({where}), {_sessionInfo.Details} " + session.Describe());
         if (session.RcInfo() is { Length: > 0 } rc) Log.Info("Encoder", $"NVENC, битрейт: {rc}");
         Log.Info("Encoder", $"Очередь кодирования: {_maxInputQueue} кадров, общий пул {_copyPool.Slots} " +
                             $"+ входов энкодера {inputs} = " +
@@ -798,7 +805,7 @@ public sealed class VideoEncoder : IDisposable
             return false;
         }
 
-        StartNvenc(session, width, height, fps, bitrateBps, codec, $"отдельный процесс PID {session.ProcessId}, один поток");
+        StartNvenc(session, config, codec, $"отдельный процесс PID {session.ProcessId}, один поток");
         return true;
     }
 
@@ -950,6 +957,17 @@ public sealed class VideoEncoder : IDisposable
     /// под ключом. Остальное — как в процессе Aura: метки времени, повторы при
     /// ENCODER_BUSY, перенастройка ступени нагрузки.
     /// </summary>
+    private void ApplyPendingReconfigure(INvencSession session)
+    {
+        if (_pendingReconfigure is not { } wanted) return;
+        _pendingReconfigure = null;
+        int status = session.Reconfigure(wanted.Multipass, wanted.Aq);
+        _sessionInfo = _sessionInfo?.AfterReconfigure(wanted.Multipass, wanted.Aq, status);
+        Log.Info("Encoder", status == 0
+            ? $"NVENC перенастроен на ходу. {NvencDescription}"
+            : $"NVENC не перенастроился ({NvencSession.StatusName(-status)}), оставляю как было");
+    }
+
     private void SubmitToHost(RemoteNvencSession session, EncoderInputFrame item)
     {
         var pool = _copyPool!;
@@ -963,14 +981,7 @@ public sealed class VideoEncoder : IDisposable
         bool forceIdr = _keyframeRequested;
         if (forceIdr) _keyframeRequested = false;
 
-        if (_pendingReconfigure is { } wanted)
-        {
-            _pendingReconfigure = null;
-            int status = session.Reconfigure(wanted.Multipass, wanted.Aq);
-            Log.Info("Encoder", status == 0
-                ? $"NVENC перенастроен на ходу: второй проход {(wanted.Multipass > 0 ? "вкл" : "выкл")}, AQ {(wanted.Aq ? "вкл" : "выкл")}"
-                : $"NVENC не перенастроился ({NvencSession.StatusName(-status)}), оставляю как было");
-        }
+        ApplyPendingReconfigure(session);
 
         long start = Diagnostics.PipelineProbe.Now();
         int result;
@@ -1079,14 +1090,7 @@ public sealed class VideoEncoder : IDisposable
 
         // Ступень нагрузки меняется здесь, с потока отправки: API NVENC не терпит
         // перенастройку параллельно с кодированием
-        if (_pendingReconfigure is { } wanted)
-        {
-            _pendingReconfigure = null;
-            int status = session.Reconfigure(wanted.Multipass, wanted.Aq);
-            Log.Info("Encoder", status == 0
-                ? $"NVENC перенастроен на ходу: второй проход {(wanted.Multipass > 0 ? "вкл" : "выкл")}, AQ {(wanted.Aq ? "вкл" : "выкл")}"
-                : $"NVENC не перенастроился ({NvencSession.StatusName(-status)}), оставляю как было");
-        }
+        ApplyPendingReconfigure(session);
 
         int result;
         for (int busyRetries = 0; ; busyRetries++)
@@ -2422,7 +2426,7 @@ public sealed class VideoEncoder : IDisposable
         if (level > before) _adapterDowngrades++;
         if (level > _adapterMaxLevel) _adapterMaxLevel = level.Value;
         _pendingReconfigure = adapter.Current;
-        Log.Warn("Encoder", $"Нагрузка NVENC: ступень {level}/{adapter.MaxLevel} «{adapter.LevelName}» ({reason})");
+        Log.Warn("Encoder", $"Нагрузка NVENC: запрошена ступень {level}/{adapter.MaxLevel} «{adapter.LevelName}» ({reason})");
     }
 
     private long _nextAdapterCheck = NvencLoadAdapter.WindowMs;

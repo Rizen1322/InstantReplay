@@ -4,6 +4,24 @@ using Aura.Core.Settings;
 
 namespace Aura.Core.Encoding;
 
+/// <summary>Сессия NVENC: в процессе Aura (<see cref="NvencSession"/>) или в хосте (<see cref="RemoteNvencSession"/>).</summary>
+internal interface INvencSession : IDisposable
+{
+    NvencSession.Applied Settings { get; }
+    int PendingCount { get; }
+    (ArraySegment<byte> Data, long Pts, int PictureType)? TryGet(uint timeoutMs);
+    int Reconfigure(int multipass, bool spatialAq);
+    byte[]? SequenceHeader();
+    string Trace();
+    void EndOfStream();
+    string Describe();
+    /// <summary>Управление битрейтом, в принятой конфигурации при запуске.</summary>
+    string RcInfo();
+    bool LastSkipFatal { get; }
+    string LastSkipReason { get; }
+    bool ReleaseFailed { get; }
+}
+
 /// <summary>
 /// Прямое кодирование через NVENC (прослойка Aura.Media64.dll, см.
 /// src/native/Aura.Media).
@@ -71,7 +89,7 @@ internal sealed partial class NvencSession : INvencSession
     [LibraryImport(Dll, EntryPoint = "aura_nvenc_rc_info")]
     private static unsafe partial int RcInfoNative(IntPtr session, byte* buffer, int capacity);
 
-    /// <summary>Управление битрейтом, как его применил драйвер.</summary>
+    /// <summary>Принятая при запуске конфигурация RC из прослойки, без чтения настроек обратно из драйвера.</summary>
     public unsafe string RcInfo()
     {
         if (_session == IntPtr.Zero) return "";
@@ -116,18 +134,12 @@ internal sealed partial class NvencSession : INvencSession
         Environment.GetEnvironmentVariable("AURA_NO_NVENC") != "1" &&
         File.Exists(Path.Combine(AppContext.BaseDirectory, Dll));
 
-    /// <summary>
-    /// Настройки качества под разрешение и частоту. Чем больше пикселей в секунду,
-    /// тем легче пресет: NVENC обязан успевать за 60+ кадрами, пока игра грузит
-    /// видеокарту. Проверено на RTX 3070: 1440p60 на P5 с просмотром вперёд
-    /// держит темп с запасом, 4K60 — на P4 без двух проходов.
-    /// </summary>
-    /// <summary>B-кадры и второй проход включаются только ниже 1440p60 (см. ConfigFor).</summary>
+    /// <summary>Порог по фактическому потоку пикселей, а не по размеру монитора.</summary>
     public static bool UsesExtras(int width, int height, int fps) =>
         (double)width * height * fps < 2560.0 * 1440 * 60 * 0.95;
 
     public static Config ConfigFor(VideoCodec codec, int width, int height, int fps, long bitrateBps, bool tenBit,
-                                   BitrateMode mode = BitrateMode.Quality)
+                                   BitrateMode mode = BitrateMode.Quality, Func<string, string?>? environment = null)
     {
         double pixelRate = (double)width * height * fps;           // пикселей в секунду
         // 1440p60 и больше: рядом с RE4 на P5 NVENC давал провалы отправки до 2,4 с (8 ноября 2026)
@@ -160,13 +172,10 @@ internal sealed partial class NvencSession : INvencSession
             // оказались повторной блокировкой выхода в прослойке (см. aura_nvenc_get);
             // после её исправления просмотр вперёд 16 с B-кадрами прошёл 10 минут без
             // единого эпизода. Включим по умолчанию после проверки в настоящей игре;
-            // до тех пор — AURA_NVENC_LOOKAHEAD. Временной AQ без него не работает.
+            // до тех пор — AURA_NVENC_LOOKAHEAD. Временной AQ отдельно выключен в Aura.
             Lookahead = 0,
-            // Два B-кадра (опорные «в середине», где карта умеет) и второй проход в
-            // четверть разрешения: так по умолчанию кодирует OBS, и это почти всё
-            // качество, которое NVENC вообще может дать при том же битрейте. Работу
-            // делает отдельный блок NVENC, шейдеры игры он не отнимает. На потоках
-            // 1440p60 и тяжелее не включаем: там NVENC рядом с игрой на пределе темпа.
+            // Второй проход может снизить пропускную способность. На тяжёлых
+            // потоках штатно отключены и он, и переупорядочивание B-кадров.
             // Переменные AURA_NVENC_BFRAMES / AURA_NVENC_MULTIPASS для проверок.
             BFrames = extras ? 2 : 0,
             // На 1440p60 и тяжелее без AQ: его возврат регулятором нагрузки совпадал с провалами
@@ -179,14 +188,13 @@ internal sealed partial class NvencSession : INvencSession
             // Запас кадров в полёте, как у OBS (buf_count ~12): с четырьмя одна задержка
             // видеокарты под игрой сразу останавливала подачу новых кадров
             BufferCount = 8,
-        });
+        }, environment ?? Environment.GetEnvironmentVariable);
     }
 
     /// <summary>Переопределения для проверочных прогонов: AURA_NVENC_LOOKAHEAD, _BFRAMES, _MULTIPASS.</summary>
-    private static Config WithOverrides(Config c)
+    private static Config WithOverrides(Config c, Func<string, string?> environment)
     {
-        static int? Env(string name) =>
-            int.TryParse(Environment.GetEnvironmentVariable(name), out int v) ? v : null;
+        int? Env(string name) => int.TryParse(environment(name), out int v) ? v : null;
         if (Env("AURA_NVENC_LOOKAHEAD") is int lookahead) { c.Lookahead = lookahead; if (lookahead == 0) c.TemporalAq = 0; }
         if (Env("AURA_NVENC_BFRAMES") is int bFrames) c.BFrames = bFrames;
         if (Env("AURA_NVENC_MULTIPASS") is int multipass) c.Multipass = multipass;

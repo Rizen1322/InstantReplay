@@ -1,0 +1,65 @@
+using Aura.Core.Settings;
+
+namespace Aura.Core.Encoding;
+
+/// <summary>
+/// Снимок открытой сессии. Из Config берём только поля, которые прослойка
+/// передаёт в NVENC без замены даже на второй попытке. Глубина, AQ, проходы,
+/// B-кадры и очередь берутся из Applied после согласования с устройством.
+/// Фактический профиль битового потока проверяется при разборе клипа.
+/// </summary>
+internal sealed record EncoderSessionInfo(
+    string Backend, string Adapter, string Codec, int Bits, string Profile,
+    int Width, int Height, int Fps, string RequestedMode, long RequestedBps, string RateControl,
+    uint? MftRateMode, EncoderSessionInfo.NvencParameters? Nvenc)
+{
+    internal sealed record NvencParameters(
+        int Preset, string Tuning, int Gop, int AverageBps, int MaxBps, int VbvBits, double? TargetQuality,
+        int BFrames, bool BFrameRef, int Lookahead, int Multipass, bool SpatialAq, bool TemporalAq,
+        int Buffers, int AcceptedChanges = 0, int RejectedChanges = 0);
+
+    internal static EncoderSessionInfo Direct(NvencSession.Config c, NvencSession.Applied applied,
+                                                BitrateMode requested, bool host, string adapter)
+    {
+        bool cq = c.RateMode == 1;
+        bool ten = applied.TenBit == 1;
+        return new(host ? "NVENC-host" : "NVENC", adapter,
+            c.Codec switch { 1 => "HEVC", 2 => "AV1", _ => "H264" }, ten ? 10 : 8,
+            c.Codec == 1 ? (ten ? "Main10" : "Main") : "preset",
+            c.Width, c.Height, c.Fps, requested.ToString(), c.Bitrate, cq ? "VBR-CQ" : "CBR", null,
+            new NvencParameters(c.Preset, "HQ", c.GopLength, cq ? 0 : c.Bitrate,
+                cq ? c.MaxBitrate : c.Bitrate, c.VbvBuffer, cq ? c.TargetQuality / 256.0 : null,
+                applied.BFrames, applied.BFrameRef != 0, applied.Lookahead, applied.Multipass,
+                applied.SpatialAq != 0, applied.TemporalAq != 0, applied.BufferCount));
+    }
+
+    internal static EncoderSessionInfo Windows(VideoCodec codec, bool tenBit, int width, int height, int fps,
+                                                BitrateMode requested, long bitrate, uint? readback, string adapter) =>
+        new("MFT", adapter, codec.ToString(), tenBit ? 10 : 8,
+            codec == VideoCodec.H264 ? "High" : tenBit ? "Main10" : "Main",
+            width, height, fps, requested.ToString(), bitrate,
+            readback switch { 0 => "CBR", null => "RC ?", _ => $"RC {readback}" }, readback, null);
+
+    internal EncoderSessionInfo AfterReconfigure(int multipass, bool aq, int status)
+    {
+        if (Nvenc is not { } n) return this;
+        // Запрос регулятора нагрузки мог быть отклонён драйвером.
+        return this with { Nvenc = status == 0
+            ? n with { Multipass = multipass, SpatialAq = aq, AcceptedChanges = n.AcceptedChanges + 1 }
+            : n with { RejectedChanges = n.RejectedChanges + 1 } };
+    }
+
+    internal string Label => $"{Backend} · {Codec} {Bits} бит · {RateControl}" +
+                             (Nvenc is { } n ? $" · P{n.Preset}" : "");
+
+    internal string Details =>
+        $"{Label} · {Width}×{Height}@{Fps} · {Adapter}\n" +
+        $"Выбрано {RequestedMode}, {RequestedBps / 1_000_000.0:0.##} Мбит/с. " +
+        (Nvenc is { } n
+            ? $"Профиль {Profile}, {n.Tuning}, B {n.BFrames}, lookahead {n.Lookahead}, " +
+              $"проходы {(n.Multipass == 0 ? "1" : n.Multipass == 1 ? "2 (¼)" : "2 (полный)")}, " +
+              $"AQ {(n.SpatialAq ? "вкл" : "выкл")}/{(n.TemporalAq ? "вкл" : "выкл")}. " +
+              (n.TargetQuality is { } q ? $"CQ {q:F2}, до {n.MaxBps / 1_000_000.0:0.##} Мбит/с." : "")
+            : MftRateMode is null ? "Кодировщик Windows не подтвердил режим битрейта."
+            : "Используется кодировщик Windows.");
+}

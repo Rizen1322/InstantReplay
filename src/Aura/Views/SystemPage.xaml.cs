@@ -6,7 +6,6 @@ using Aura.Controls;
 using Aura.Core.Encoding;
 using Aura.Core.Hardware;
 using Aura.Core.Logging;
-using Aura.Core.Settings;   // VideoCodec
 using Aura.Core.SystemIntegration;   // TrustedUrl
 
 namespace Aura.Views;
@@ -63,7 +62,7 @@ public partial class SystemPage : PageBase
 
         var gpu = MainGpu(_info);
         GpuName.Text = gpu?.Name ?? "Видеокарта не определена";
-        GpuSub.Text = gpu is null ? "" : GpuLine(gpu);
+        UpdateEncoderLine();
         // У NVIDIA — её логотип: приложение кодирует прямо через NVENC, и это
         // главная карта в системе. У остальных — нейтральный значок чипа.
         bool nvidia = gpu?.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) == true;
@@ -103,19 +102,15 @@ public partial class SystemPage : PageBase
         return $"{tail[..3]}.{tail[3..]}";
     }
 
-    private static string GpuLine(GpuInfo gpu)
+    private void UpdateEncoderLine()
     {
-        bool nvidia = gpu.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase);
-        string driver = nvidia ? NvidiaDriver(gpu.DriverVersion) : gpu.DriverVersion;
-        var codec = Services.Settings.Current.Codec;
-        string encodes = codec switch
-        {
-            VideoCodec.HEVC => "HEVC",
-            VideoCodec.AV1 => "AV1",
-            _ => "H.264"
-        };
-        string bits = Core.Encoding.VideoEncoder.SupportsTenBit(codec) ? ", 10 бит" : "";
-        return $"Драйвер {driver}. Пишет в {encodes}{bits}";
+        var gpu = _info is null ? null : MainGpu(_info);
+        string driver = gpu is null ? "" : gpu.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase)
+            ? NvidiaDriver(gpu.DriverVersion) : gpu.DriverVersion;
+        var live = Services.Engine.ActiveEncoder;
+        string prefix = driver.Length == 0 ? "" : $"Драйвер {driver}. ";
+        GpuSub.Text = prefix + (live?.Label ?? "Кодировщик не запущен");
+        GpuSub.ToolTip = live?.Details;
     }
 
     /// <summary>«AMD Ryzen 5 9600X 6-Core Processor» — число ядер и так стоит рядом.</summary>
@@ -173,7 +168,7 @@ public partial class SystemPage : PageBase
     private readonly System.Windows.Threading.DispatcherTimer _load =
         new() { Interval = TimeSpan.FromSeconds(1) };
 
-    private (long Received, long Accepted, long Encoded, long Dropped, long Duplicated) _prevFrames;
+    private Core.Engine.FrameFlow _prevFrames;
     private TimeSpan _prevCpu;
     private long _prevStamp;
 
@@ -286,12 +281,13 @@ public partial class SystemPage : PageBase
     }
 
     /// <summary>spark меньше нуля: точку в линию не добавляем.</summary>
-    private void Show(string name, string value, string unit, string sub, double spark, bool alarm = false)
+    private void Show(string name, string value, string unit, string sub, double spark, bool alarm = false, string? details = null)
     {
         if (!_tiles.TryGetValue(name, out var tile)) return;
         tile.Value.Text = value;
         tile.Unit.Text = unit;
         tile.Sub.Text = sub;
+        tile.Sub.ToolTip = details;
         tile.Value.Foreground = (Brush)FindResource(alarm ? "RecBrush" : "TxBrush");
 
         if (spark >= 0)
@@ -305,13 +301,15 @@ public partial class SystemPage : PageBase
 
     private void ResetLoadBaseline()
     {
-        _prevFrames = Services.Engine.FrameCounters;
-        _prevCpu = Process.GetCurrentProcess().TotalProcessorTime;
+        _prevFrames = Services.Engine.CurrentFlow;
+        using var process = Process.GetCurrentProcess();
+        _prevCpu = process.TotalProcessorTime;
         _prevStamp = Stopwatch.GetTimestamp();
     }
 
     private void ShowLoad()
     {
+        UpdateEncoderLine();
         bool running = Services.Engine.State is not (Core.Engine.EngineState.Stopped
                                                     or Core.Engine.EngineState.CaptureBlocked);
         LoadHint.Text = Services.Engine.State == Core.Engine.EngineState.CaptureBlocked
@@ -330,11 +328,8 @@ public partial class SystemPage : PageBase
         double seconds = (stamp - _prevStamp) / (double)Stopwatch.Frequency;
         if (seconds < 0.2) return;   // тик пришёл слишком рано — числа были бы шумом
 
-        var frames = Services.Engine.FrameCounters;
-        // Захват или энкодер пересоздан (смена разрешения) — его счётчики начались с нуля,
-        // разница вышла бы отрицательной. Этот тик пропускаем, отсчёт заново.
-        if (frames.Accepted < _prevFrames.Accepted || frames.Encoded < _prevFrames.Encoded ||
-            frames.Dropped < _prevFrames.Dropped || frames.Duplicated < _prevFrames.Duplicated)
+        var frames = Services.Engine.CurrentFlow;
+        if (frames.Since(_prevFrames) is not { } delta)
         {
             ResetLoadBaseline();
             return;
@@ -342,14 +337,12 @@ public partial class SystemPage : PageBase
 
         // Один снимок процесса на тик: и время процессора, и память берём из него,
         // чтобы числа в плитках относились к одному и тому же моменту.
-        var process = Process.GetCurrentProcess();
+        using var process = Process.GetCurrentProcess();
         var cpu = process.TotalProcessorTime;
         var s = Services.Settings.Current;
 
-        double capture = (frames.Accepted - _prevFrames.Accepted) / seconds;
-        double encoded = (frames.Encoded - _prevFrames.Encoded) / seconds;
-        long dropped = frames.Dropped - _prevFrames.Dropped;
-        long duplicated = frames.Duplicated - _prevFrames.Duplicated;
+        double capture = delta.Accepted / seconds;
+        double encoded = delta.Encoded / seconds;
 
         // Доля одного ядра была бы бессмысленной на 12 потоках: делим на все.
         double cpuPercent = Math.Max(0, (cpu - _prevCpu).TotalSeconds / seconds / Environment.ProcessorCount * 100);
@@ -358,17 +351,12 @@ public partial class SystemPage : PageBase
         _prevCpu = cpu;
         _prevStamp = stamp;
 
-        double target = Math.Max(1, s.Fps);
-
-        // Дубликаты — не ошибка: на статичной картинке система новых кадров не даёт,
-        // и конвейер повторяет последний, чтобы поток остался ровным.
-        Show("Захват", $"{capture:0}", "кадр/с",
-             duplicated > 0 ? $"из {s.Fps}, повторов кадра {duplicated}" : $"из {s.Fps} запрошенных",
-             capture);
-
-        Show("Кодирование", $"{encoded:0}", "кадр/с",
-             dropped > 0 ? $"потеряно {dropped}, не успевает" : "без потерь",
-             encoded, alarm: dropped > 0 || encoded < target * 0.9);
+        double target = Math.Max(1, Services.Engine.ActiveEncoder?.Fps ?? s.Fps);
+        string details = $"За {seconds:0.00} с. " + delta.Details;
+        Show("Захват", $"{capture:0}", "кадр/с", delta.CaptureNote, capture,
+             alarm: delta.CapturePressure, details: details);
+        Show("Кодирование", $"{encoded:0}", "кадр/с", delta.EncoderNote, encoded,
+             alarm: delta.EncoderPressure || encoded < target * 0.9, details: details);
 
         // Рабочий набор — то же число, что показывает диспетчер задач в столбце
         // «Память». Именно оно волнует: буфер повтора живёт в оперативной памяти,

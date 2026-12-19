@@ -5,24 +5,6 @@ using Aura.Core.Logging;
 
 namespace Aura.Core.Encoding;
 
-/// <summary>Сессия NVENC: в процессе Aura (<see cref="NvencSession"/>) или в хосте (<see cref="RemoteNvencSession"/>).</summary>
-internal interface INvencSession : IDisposable
-{
-    NvencSession.Applied Settings { get; }
-    int PendingCount { get; }
-    (ArraySegment<byte> Data, long Pts, int PictureType)? TryGet(uint timeoutMs);
-    int Reconfigure(int multipass, bool spatialAq);
-    byte[]? SequenceHeader();
-    string Trace();
-    void EndOfStream();
-    string Describe();
-    /// <summary>Управление битрейтом, как его применил драйвер (для лога).</summary>
-    string RcInfo();
-    bool LastSkipFatal { get; }
-    string LastSkipReason { get; }
-    bool ReleaseFailed { get; }
-}
-
 /// <summary>
 /// Сессия NVENC в отдельном процессе Aura.EncoderHost.exe (src/native/Aura.Media/encoder_host.c).
 ///

@@ -161,7 +161,7 @@ public partial class CapturePage : PageBase
         bool supported = Core.Encoding.VideoEncoder.SupportsTenBit(CurrentCodec());
         TenBitSwitch.IsEnabled = supported;
         TenBitSub.Text = supported
-            ? "Меньше полос на небе и в тёмных сценах. Размер файла не меняется"
+            ? "Меньше полос на градиентах. Если кодировщик поддерживает 10 бит, потребуется больше видеопамяти"
             : "Доступно с кодеками HEVC и AV1";
     }
 
@@ -171,7 +171,7 @@ public partial class CapturePage : PageBase
         (VideoCodec Codec, string Name, string Detail, string Tile, string Color)[] all =
         [
             (VideoCodec.H264, "H.264", "Открывается везде и всегда", "Ico.Film", "BlueBrush"),
-            (VideoCodec.HEVC, "HEVC", "Файлы вдвое меньше при том же качестве", "Ico.Film", "PurpleBrush"),
+            (VideoCodec.HEVC, "HEVC", "Для той же чёткости часто хватает меньшего битрейта", "Ico.Film", "PurpleBrush"),
             (VideoCodec.AV1, "AV1", "Самые лёгкие файлы, нужна новая видеокарта", "Ico.Cpu", "GrayBrush")
         ];
 
@@ -336,7 +336,7 @@ public partial class CapturePage : PageBase
     {
         if (BitrateModeSub is null) return;
         BitrateModeSub.Text = SelectedBitrateMode() == BitrateMode.Economy
-            ? "Ровно заданный битрейт: размер клипа предсказуем"
+            ? "Целевой битрейт задан ползунком. На спокойных сценах файл может быть меньше"
             : !QualityModeActive()
                 ? "Для этого кодека или видеокарты пока только ровный битрейт, как в экономии"
                 : "Заданный битрейт ориентир, а не среднее: спокойные сцены легче, в динамике до двух заданных";
@@ -386,6 +386,7 @@ public partial class CapturePage : PageBase
         _selectedCodec = codec;
         BuildCodecs();
         UpdateTenBitRow();
+        ShowBitrate();   // кодек меняет оценку режима и размера и без движения ползунка
         // Битрейт не трогаем: человек выбрал число сам или взял его из набора,
         // и подмена под другой кодек ломала бы подсветку набора без спроса.
         HighlightPreset();
@@ -438,25 +439,28 @@ public partial class CapturePage : PageBase
     }
 
     /// <summary>Чем кодируется видео: прямой NVENC или энкодер Windows от производителя.</summary>
+    private bool DirectAvailable => !VideoEncoder.DirectNvencDisabled && NvencSession.Available(_vendor);
+
     private string EncoderName()
     {
         string codec = _selectedCodec switch { VideoCodec.HEVC => "HEVC", VideoCodec.AV1 => "AV1", _ => "H.264" };
         string vendor = _vendor switch
         {
             "" => "видеокарта",
-            _ when _vendor.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) => "NVENC",
+            _ when DirectAvailable => "NVENC",
+            "NVIDIA" => "MFT",
             _ => _vendor
         };
         return $"{codec} на {vendor}, {(QualityModeActive() ? "качество" : "ровный битрейт")}";
     }
 
     /// <summary>
-    /// Работает ли «Качество» на самом деле: CQ есть только у прямого NVENC и не для
+    /// Оценка до запуска. CQ есть только у прямого NVENC и не для
     /// AV1. Кодировщики Windows (AMD, Intel, запасной путь) и AV1 пишут CBR.
     /// </summary>
     private bool QualityModeActive() =>
         SelectedBitrateMode() == BitrateMode.Quality && _selectedCodec != VideoCodec.AV1
-        && _vendor.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase);
+        && DirectAvailable;
 
     private void HighlightLength(int seconds)
     {
