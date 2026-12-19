@@ -106,10 +106,11 @@ def verify_clip(path, reference, start, count):
           [s["start_time"] for s in streams])
 
 
-def check(out):
+def check(out, expected, minutes):
     with (out / "metrics.csv").open(encoding="utf-8-sig") as file:
         rows = [{k: float(v) for k, v in r.items()} for r in csv.DictReader(file)]
     seconds = len(rows)
+    require(expected is None or seconds == expected, f"Expected {expected} seconds, found {seconds}")
     require(seconds >= 12 and (seconds % 60 == 0 or seconds % 60 >= 12), "Incomplete minute of operations")
     require(all(r["frames"] == (i + 1) * 60 and r["drops"] == 0 for i, r in enumerate(rows)),
             "Missing metrics or dropped video")
@@ -130,10 +131,33 @@ def check(out):
         verified.add(key)
     print(f"PASS: {len(clips)} files, {len(verified)} distinct file/phase combinations decoded")
     summarize(rows)
+    if minutes:
+        minute_samples(rows, minutes)
+
+
+def minute_samples(rows, destination):
+    with destination.open("x", encoding="utf-8", newline="") as out:
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow("minute,frames,elapsed_s,cpu_s,rss_median_B,rss_max_B,handles_low,handles_high,"
+                        "managed_median_B,ring_max_B,audio_max_B,drops,add_max_us,late_max_ms,"
+                        "finish_ms,discard_ms,save_ms".split(","))
+        for start in range(0, len(rows), 60):
+            part = rows[start:start+60]
+            last = part[-1]
+            def values(k):
+                return [int(r[k]) for r in part]
+
+            writer.writerow([1+start//60, int(last["frames"]), last["elapsed_s"], last["cpu_s"],
+                             int(statistics.median(values("rss_bytes"))), max(values("rss_bytes")),
+                             min(values("handles")), max(values("handles")),
+                             int(statistics.median(values("managed_bytes"))),
+                             max(values("ring_bytes")), max(values("audio_bytes")), int(last["drops"]),
+                             max(r["max_add_us"] for r in part), max(r["max_late_ms"] for r in part),
+                             part[5]["finish_ms"], part[9]["finish_ms"], part[11]["save_ms"]])
 
 
 def summarize(rows):
-    warmup = 600 if len(rows) >= 1200 else 0
+    warmup = 600 if len(rows) >= 900 else 0
     data = rows[warmup:]
     first, last = data[0], data[-1]
     wall = last["elapsed_s"] - first["elapsed_s"]
@@ -147,8 +171,13 @@ def summarize(rows):
         n = min(300, len(data) // 2)
         print(key, f"first/last {n}s median", statistics.median(values[:n]), statistics.median(values[-n:]),
               "min/max", min(values), max(values))
-    for key in ["max_add_us", "max_late_ms", "finish_ms", "save_ms"]:
-        values = sorted(r[key] for r in data if r[key] > 0)
+    for key in ["max_add_us", "max_late_ms", "finish_ms", "discard_ms", "save_ms"]:
+        if key in ("finish_ms", "discard_ms", "save_ms"):
+            phase = {"finish_ms": 6, "discard_ms": 10, "save_ms": 12}[key]
+            column = "save_ms" if key == "save_ms" else "finish_ms"
+            values = sorted(r[column] for r in data if r["frames"] % 3600 == phase * 60)
+        else:
+            values = sorted(r[key] for r in data)
         if values:
             print(key, "n/p50/p95/max", len(values), statistics.median(values),
                   values[math.ceil(.95 * len(values)) - 1], values[-1])
@@ -160,10 +189,14 @@ if __name__ == "__main__":
     mode.add_argument("--make", metavar="NEW_DIR", type=Path)
     mode.add_argument("--check", metavar="SOAK_DIR", type=Path)
     mode.add_argument("--impulses", action="store_true")
+    parser.add_argument("--seconds", type=int, help="Require this many media seconds when checking")
+    parser.add_argument("--minutes", type=Path, help="Write a new per-minute CSV when checking")
     args = parser.parse_args()
+    if not args.check and (args.seconds is not None or args.minutes):
+        parser.error("--seconds and --minutes require --check")
     if args.make:
         make(args.make)
     elif args.check:
-        check(args.check)
+        check(args.check, args.seconds, args.minutes)
     else:
         impulses()

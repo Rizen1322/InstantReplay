@@ -15,7 +15,7 @@ internal static class CompressionCheck
 {
     // Только окно уведомления и штатная команда меню. Не запускаем App.OnStartup,
     // захват, проверку обновлений, установку хоткеев или загрузку настроек.
-    internal static async Task Run(string root)
+    internal static async Task Run(string root, string? ffmpeg)
     {
         Environment.SetEnvironmentVariable("AURA_DATA_DIR", root);
         string source = Path.Combine(root, "source.mp4");
@@ -29,7 +29,7 @@ internal static class CompressionCheck
             var dispatcher = Dispatcher.CurrentDispatcher;
             dispatcher.BeginInvoke(async () =>
             {
-                try { await CheckControls(source, root); done.SetResult(); }
+                try { await CheckControls(source, root, ffmpeg); done.SetResult(); }
                 catch (Exception e) { done.TrySetException(e); }
                 finally { dispatcher.BeginInvokeShutdown(DispatcherPriority.Background); }
             });
@@ -37,7 +37,7 @@ internal static class CompressionCheck
         }) { IsBackground = true };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
-        await done.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(60));
         if (!thread.Join(5000)) throw new Exception("UI dispatcher did not stop.");
 
         VideoSegment[] parts = [new(source, TimeSpan.Zero, TimeSpan.FromSeconds(4))];
@@ -150,7 +150,7 @@ internal static class CompressionCheck
         }
     }
 
-    private static async Task CheckControls(string source, string root)
+    private static async Task CheckControls(string source, string root, string? ffmpeg)
     {
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         foreach (string resource in new[] { "Palette.Dark", "Icons", "Base", "Controls", "Clips" })
@@ -175,10 +175,53 @@ internal static class CompressionCheck
         finally { toast.Close(); }
         Console.WriteLine("PASS: compression toast still cancellable after 12 s, callback invoked once");
 
+        var field = typeof(ClipCommands).GetField("_compression", BindingFlags.Static | BindingFlags.NonPublic)!;
+        if (ffmpeg is not null)
+        {
+            if (Ffmpeg.Find(ffmpeg, null) != ffmpeg) throw new Exception("Test FFmpeg path is not protected.");
+            settings.Current.FfmpegPath = ffmpeg;
+            settings.Current.AttachmentSizeMb = 2;
+            settings.Current.SaveSound = Aura.Core.Settings.SaveSound.None;
+            using var storage = new Aura.Core.Storage.StorageManager(settings);
+            typeof(Aura.Services).GetProperty("Storage")!.SetValue(null, storage);
+            typeof(Aura.Services).GetProperty("Notifications")!.SetValue(null, notifications);
+            var original = SHA256.HashData(File.ReadAllBytes(source));
+            var item = new ClipItem(source, root) { Duration = TimeSpan.FromSeconds(4) };
+            int published = 0;
+            void OnSaved() => published++;
+            async Task WaitIdle()
+            {
+                for (int i = 0; i < 400 && field.GetValue(null) is not null; i++) await Task.Delay(20);
+                if (field.GetValue(null) is not null) throw new Exception("Clip compression did not return to idle.");
+            }
+            ClipCommands.LibraryChanged += OnSaved;
+            try
+            {
+                ClipCommands.Compress.Execute(item);
+                var busy = app.Windows.OfType<Aura.Notifications.ToastWindow>().Single(w => w.CancelAction is not null);
+                if (field.GetValue(null) is not CancellationTokenSource job) throw new Exception("No running job.");
+                ((Button)busy.FindName("CancelButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                if (!job.IsCancellationRequested) throw new Exception("Click did not cancel the job.");
+                await WaitIdle();
+                if (busy.IsVisible || published != 0 || Directory.GetFiles(root, "*.mp4").Length != 1 ||
+                    Directory.GetFiles(root, ".aura-*").Length != 0) throw new Exception("Cancelled job left output.");
+                settings.Current.ShowNotifications = false;
+                ClipCommands.Compress.Execute(item);
+                await WaitIdle();
+                string output = Directory.GetFiles(root, "*.mp4").Single(f => f != source);
+                if (published != 1 || new FileInfo(output).Length > 2 * 1024 * 1024 ||
+                    !original.SequenceEqual(SHA256.HashData(File.ReadAllBytes(source))) ||
+                    Math.Abs((await VideoAssembly.ReadInfoAsync(output)).Duration.TotalSeconds - 4) > .05)
+                    throw new Exception("Clip command retry failed.");
+                Console.WriteLine("PASS: real clip command cancelled from its own toast, idle, intact source and one successful retry");
+            }
+            finally { ClipCommands.LibraryChanged -= OnSaved; }
+        }
+
         settings.Current.ShowNotifications = false;
         using var active = new CancellationTokenSource();
         if (notifications.ShowCompression("Сжатие", active.Cancel) is not null) throw new Exception("Muted toast shown.");
-        var field = typeof(ClipCommands).GetField("_compression", BindingFlags.Static | BindingFlags.NonPublic)!;
+        // Держим отдельную задачу активной всё время, пока открыт модальный диалог.
         field.SetValue(null, active);
         var poll = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
         poll.Tick += (_, _) =>

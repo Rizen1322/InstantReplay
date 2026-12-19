@@ -22,9 +22,9 @@ if (args is ["--ffmpeg-check", var executable])
     finally { MediaFactory.MFShutdown(); }
     return;
 }
-if (args is ["--compression-check"])
+if (args is ["--compression-check"] or ["--compression-check", _])
 {
-    await CompressionCheck.Run(root);
+    await CompressionCheck.Run(root, args.ElementAtOrDefault(1));
     return;
 }
 MediaFactory.MFStartup();

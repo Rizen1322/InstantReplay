@@ -31,6 +31,7 @@ if (args.Contains("--desktop-session"))
     await DesktopSessionCheck.CheckAsync();
     return;
 }
+StorageCycleCheck.Run();
 // Замедляем именно диск. Подготовка второго снимка должна начаться
 // немедленно, а публикация и ожидание последней задачи остаются FIFO.
 {

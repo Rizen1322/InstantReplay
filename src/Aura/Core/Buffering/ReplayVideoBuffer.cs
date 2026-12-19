@@ -433,7 +433,14 @@ public sealed class ReplayVideoBuffer
             if (_capacity == 0 || _storage is null) return;              // арена ещё не задана
             if (!frame.IsKeyframe)
             {
-                if (_ringCount == 0 && !_awaitKeyframe) return;
+                if (_ringCount == 0 && !_awaitKeyframe)
+                {
+                    // После запуска или сохранения первый пакет может прийти
+                    // с произвольным DTS. Начинаем отсчёт с него.
+                    _awaitKeyframe = true;
+                    _lastKeyframeOrRequestDts = frame.Dts;
+                    return;
+                }
                 // Если обычные IDR пропали, просим новый ещё до того, как
                 // страховка вытеснит последний пригодный для сохранения GOP.
                 needKeyframe = frame.Dts - _lastKeyframeOrRequestDts >= KeyframeSafetyTicks;

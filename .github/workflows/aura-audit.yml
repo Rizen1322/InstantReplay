@@ -52,10 +52,7 @@ jobs:
       - name: Synthetic AAC mixdown
         if: always() && !cancelled()
         run: dotnet run --project tests/AudioMixdown.SelfCheck -c Release -p:Platform=x64
-      - name: WPF compression controls and export cancellation
-        if: always() && !cancelled()
-        run: dotnet run --project tests/VideoAssembly.SelfCheck -c Release -p:Platform=x64 -- --compression-check
-      - name: Packaged FFmpeg preview, trim and render
+      - name: Prepare protected packaged FFmpeg
         if: always() && !cancelled()
         shell: pwsh
         run: |
@@ -68,6 +65,32 @@ jobs:
           icacls $bin /setowner '*S-1-5-32-544' /T
           if ($LASTEXITCODE) { throw 'Failed to set test owner.' }
           if ((Get-FileHash $exe).Hash -ne 'B145404C349D50BC4336B85D694E064D25B5635B3C32D10DDBD8941D0A427D60') { throw 'Unexpected FFmpeg binary.' }
+          "AURA_SELFTEST_FFMPEG=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: WPF compression controls and export cancellation
+        if: always() && !cancelled()
+        run: dotnet run --project tests/VideoAssembly.SelfCheck -c Release -p:Platform=x64 -- --compression-check "$env:AURA_SELFTEST_FFMPEG"
+      - name: Reject packaged FFmpeg without rawvideo before GPU startup
+        shell: pwsh
+        run: |
+          $env:AURA_LOG_DIR = Join-Path $env:RUNNER_TEMP ("Aura-Probe-" + [guid]::NewGuid().ToString("N"))
+          $app = Resolve-Path src/Aura/bin/Release/net10.0-windows10.0.22621.0/win-x64/Aura.exe
+          $inputFile = Get-ChildItem -Path $env:GITHUB_WORKSPACE -File -Filter 'source.mp4' -Recurse |
+            Where-Object { $_.Directory.Name -like 'assembly-*' } | Select-Object -First 1
+          if (!$inputFile) { throw 'Synthetic input not found.' }
+          $argsList = '--dev --selftest-encode-file "' + $inputFile.FullName + '" 0 10 Quality 720'
+          $probe = Start-Process $app -ArgumentList $argsList -PassThru
+          if (!$probe.WaitForExit(30000)) { $probe.Kill($true); throw 'Probe failed to exit.' }
+          $log = Get-ChildItem $env:AURA_LOG_DIR -Filter '*.log' | Get-Content
+          if ($probe.ExitCode -ne 1 -or !($log -match 'AURA_SELFTEST_FFMPEG.*rawvideo')) {
+            $log
+            throw 'Missing muxer was not diagnosed.'
+          }
+          Write-Host 'PASS: Aura reported missing rawvideo before GPU startup.'
+      - name: Packaged FFmpeg preview, trim and render
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          $exe = $env:AURA_SELFTEST_FFMPEG
           dotnet run --project tests/VideoAssembly.SelfCheck -c Release -p:Platform=x64 -- --ffmpeg-check "$exe"
       - name: Windows telemetry smoke and soak harness build
         if: always() && !cancelled()

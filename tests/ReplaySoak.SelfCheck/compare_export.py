@@ -62,7 +62,7 @@ def compare(source):
                     wall, used = time.monotonic() - t, (cpu() - c if c is not None else None)
                     if trial:
                         rows[name].append((used, wall, dest.stat().st_size))
-                    if trial:
+                        require(dest.stat().st_size <= 2 * 1024**2, "Exceeded 2 MiB limit")
                         hashes[name] = frame_hashes(dest)
                         require(len(hashes[name]) == 360, "Incomplete video")
                     if trial == 3:

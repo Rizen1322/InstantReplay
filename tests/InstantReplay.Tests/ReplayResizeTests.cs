@@ -130,6 +130,41 @@ public sealed class ReplayResizeTests
         finally { buffer.Release(); }
     }
 
+    [Theory]
+    [InlineData("start")]
+    [InlineData("commit")]
+    [InlineData("take")]
+    public void Empty_buffer_retries_a_missing_keyframe_after_ten_seconds_of_new_input(string mode)
+    {
+        var buffer = new ReplayVideoBuffer((capacity, _) => new TestArena(capacity))
+            { MaxDurationTicks = 15 * Second };
+        int requests = 0;
+        buffer.KeyframeNeeded += () => requests++;
+        try
+        {
+            buffer.Allocate(1_000_000, 15, "test");
+            if (mode != "start")
+            {
+                buffer.Add(new EncodedFrame([1], 0, 1, 200 * Second, Second, true));
+                long token;
+                using var snapshot = mode == "take" ? buffer.TakeSnapshot(Second, out token) :
+                    buffer.PinReplay(Second, long.MaxValue, out token);
+                if (mode == "commit") buffer.CommitReplay(token);
+                buffer.ReleaseSnapshot(token);
+            }
+            int initial = requests;
+            for (int i = 0; i < 21; i++)
+            {
+                buffer.Add(new EncodedFrame([1], 0, 1, (201 + i) * Second, Second, false));
+                Assert.Equal(initial + i / 10, requests);
+                Assert.Equal(0, buffer.TotalBytes);
+            }
+            buffer.Add(new EncodedFrame([2], 0, 1, 222 * Second, Second, true));
+            Assert.Equal(1, buffer.TotalBytes);
+        }
+        finally { buffer.Release(); }
+    }
+
     // Кадры теста однобайтные, реальных файлов, фоновой подготовки и Win32 здесь нет.
     private sealed class TestArena(long capacity) : ArenaStorage(capacity)
     {

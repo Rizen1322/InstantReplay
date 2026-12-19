@@ -245,6 +245,10 @@ public static partial class VideoAssembly
         using var media = new Media(vlc, new Uri(input));
         media.AddOption(":no-video");
         media.AddOption(":no-sout-video");
+        // По умолчанию VLC 3 отдаёт в sout все дорожки. В этом режиме
+        // :audio-track не участвует в выборе и в M4A попадает ещё и микрофон.
+        media.AddOption(":no-sout-all");
+        media.AddOption(":no-sout-spu");
         media.AddOption($":audio-track={track}");
         media.AddOption(":sout=#transcode{acodec=mp4a,ab=192,channels=2,samplerate=48000}:std{access=file,mux=mp4,dst=" + ChainValue(output) + "}");
         using var player = new MediaPlayer(vlc);
