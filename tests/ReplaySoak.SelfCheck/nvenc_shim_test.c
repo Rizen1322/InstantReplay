@@ -1,6 +1,7 @@
 // Synthetic NVENC function table. No D3D device, NVIDIA DLL, capture or GPU.
 #include "../../src/native/Aura.Media/nvenc_shim.c"
 #include <stdlib.h>
+#include "../../src/native/Aura.Media/rc_probe_policy.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 #define API static NVENCSTATUS NVENCAPI
@@ -74,7 +75,7 @@ static void run(int quality, int retry) {
     attempt = registered = released = 0;
     int32_t max = quality ? 60000000 : 30000000;
     AuraNvencConfig c = { 1, retry ? 1920 : 2560, retry ? 1080 : 1440, 60, 30000000, max, max,
-        1, 120, retry ? 5 : 4, retry ? 16 : 0, retry ? 2 : 0, retry, 0, 8, retry, 8, quality, 25 * 256 + 104 };
+        1, 120, retry ? 5 : 4, retry ? 16 : 0, retry ? 2 : 0, retry, 0, 8, retry, 8, quality, 25 * 256 + 105 };
     AuraNvencApplied a = {0};
     void* handle = NULL;
     char err[512] = {0};
@@ -88,7 +89,7 @@ static void run(int quality, int retry) {
     CHECK(rc->rateControlMode == (quality ? NV_ENC_PARAMS_RC_VBR : NV_ENC_PARAMS_RC_CBR));
     CHECK(rc->averageBitRate == (quality ? 0 : 30000000));
     CHECK(rc->maxBitRate == (uint32_t)max && rc->vbvBufferSize == (uint32_t)max);
-    CHECK(!quality || (rc->targetQuality == 25 && rc->targetQualityLSB == 104));
+    CHECK(!quality || (rc->targetQuality == 25 && rc->targetQualityLSB == 105));
     CHECK(a.multipass == 0 && a.lookahead == 0 && !a.temporalAq && a.spatialAq == retry);
     CHECK(!rc->enableLookahead && !rc->multiPass && !rc->enableTemporalAQ && rc->enableAQ == retry);
     reconfigureStatus = NV_ENC_ERR_UNSUPPORTED_PARAM;
@@ -111,7 +112,60 @@ static void run(int quality, int retry) {
     CHECK(released == 3);
 }
 
+static void probe_modes(void) {
+    AuraNvencConfig c = { .codec = 1, .width = 2560, .height = 1440, .fps = 60, .bitrate = 30000000,
+                          .gopLength = 120, .preset = 4, .tenBit = 1, .bufferCount = 8 };
+    ProbeMode mode;
+    CHECK(!probe_prepare("unknown", &c, &mode) && !probe_prepare("cq", &c, &mode));
+    CHECK(!probe_prepare("cq0", &c, &mode) && !probe_prepare("cqp-1", &c, &mode));
+    const char* names[] = {"cbr", "cbr2", "cq25.41", "cqp23", "vbr2", "vbr15", "vbrvbv1", "vbrreset"};
+    for (int i = 0; i < 8; i++) {
+        CHECK(probe_prepare(names[i], &c, &mode));
+        AuraNvencApplied a = { 0 };
+        void* handle = NULL;
+        char error[512] = {0};
+        fallback = attempt = 0;
+        CHECK(create_with_api(&c, &c, &a, &handle, error, sizeof(error), fake_api));
+        Session* s = handle;
+        const NV_ENC_RC_PARAMS* rc = &s->config.rcParams;
+        if (i >= 3) {
+            reconfigureStatus = NV_ENC_ERR_UNSUPPORTED_PARAM;
+            CHECK(probe_apply(s, &c, mode) == NV_ENC_ERR_UNSUPPORTED_PARAM);
+            CHECK(rc->rateControlMode == NV_ENC_PARAMS_RC_CBR);
+        }
+        reconfigureStatus = NV_ENC_SUCCESS;
+        CHECK(probe_apply(s, &c, mode) == NV_ENC_SUCCESS);
+        CHECK(a.bufferCount == 8 && a.spatialAq == 0 && a.multipass == 0);
+        if (i < 2) {
+            CHECK(rc->rateControlMode == NV_ENC_PARAMS_RC_CBR && rc->averageBitRate == 30000000);
+            CHECK(rc->vbvBufferSize == (i ? 60000000u : 30000000u));
+        } else if (i == 2) {
+            CHECK(rc->rateControlMode == NV_ENC_PARAMS_RC_VBR && rc->averageBitRate == 0);
+            CHECK(rc->targetQuality == 25 && rc->targetQualityLSB == 105 && rc->maxBitRate == 60000000);
+        } else if (i == 3) {
+            CHECK(rc->rateControlMode == NV_ENC_PARAMS_RC_CONSTQP && rc->constQP.qpInterP == 23);
+        } else {
+            CHECK(rc->rateControlMode == NV_ENC_PARAMS_RC_VBR && rc->averageBitRate == 30000000);
+            CHECK(!rc->targetQuality && !rc->targetQualityLSB);
+            CHECK(rc->maxBitRate == (i == 5 ? 45000000u : 60000000u));
+            CHECK(rc->vbvBufferSize == (i == 6 ? 30000000u : rc->maxBitRate));
+        }
+        aura_nvenc_destroy(s);
+    }
+    ProbeOutput stats = { .first = 10000000, .fps = 60, .frames = 1800 };
+    CHECK(probe_packet(&stats, 10000000, 11, NV_ENC_PIC_TYPE_IDR));
+    CHECK(probe_packet(&stats, 9999999, 20, NV_ENC_PIC_TYPE_I));
+    CHECK(probe_packet(&stats, 210000000, 37, NV_ENC_PIC_TYPE_P));
+    CHECK(probe_packet(&stats, 110000000, 31, NV_ENC_PIC_TYPE_B));
+    CHECK(!probe_packet(&stats, 310000000, 42, NV_ENC_PIC_TYPE_I));
+    CHECK(stats.warm == 1 && stats.warmBytes == 20 && stats.got == 3 && stats.bytes == 79 && stats.keys == 1);
+    CHECK(stats.part[0] == 11 && stats.part[1] == 31 && stats.part[2] == 37);
+    CHECK(stats.seg[0] == 11 && stats.seg[1] == 31 && stats.seg[2] == 37);
+    puts("PASS rc_probe: eight RC variants, rejected reconfigurations, reordered packets and warmup boundary");
+}
+
 int main(void) {
+    probe_modes();
     for (int q = 0; q <= 1; ++q) for (int r = 0; r <= 1; ++r) run(q, r);
     puts("PASS synthetic SDK table: HEVC P4/P5, CQ/CBR, retry, 8/10-bit, reconfigure, timed and legacy encode");
     return 0;

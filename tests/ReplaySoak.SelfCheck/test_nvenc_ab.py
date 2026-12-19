@@ -20,7 +20,7 @@ def sample(mode="Quality"):
                     Nvenc=dict(Preset=4, Tuning="HQ", Gop=120, BFrames=0, BFrameRef=False, Lookahead=0,
                                Multipass=0, SpatialAq=False, TemporalAq=False, Buffers=8,
                                AverageBps=0 if q else 30000000, MaxBps=60000000 if q else 30000000,
-                               VbvBits=60000000 if q else 30000000, TargetQuality=25.3984375 if q else None))
+                               VbvBits=60000000 if q else 30000000, TargetQuality=25.41015625 if q else None))
     times = dict(Count=3599, P99=1.0, Max=5.0)
     return dict(Schema=ab.SCHEMA, Source="file", SourceSha256="A", SeekSeconds=60, DurationSeconds=60,
                 Warmup=10, RequestedBits=10, RecordMp4=False, PullPacingEnabled=True,

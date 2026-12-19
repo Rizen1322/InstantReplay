@@ -43,6 +43,10 @@ jobs:
           if ($LASTEXITCODE) { throw 'Native callback test failed to compile.' }
           & $exe
           if ($LASTEXITCODE) { throw 'Native callback assertion failed.' }
+          # Compile the lab tool only. Its real device path never runs here.
+          $probe = Join-Path $env:RUNNER_TEMP "rc_probe.exe"
+          & $zig cc -std=c11 -Wall -Werror -Ithird_party/nvenc src/native/Aura.Media/rc_probe.c -ld3d11 -ldxgi -o $probe
+          if ($LASTEXITCODE) { throw 'rc_probe failed to compile.' }
       - name: First and repeated offscreen launches of Aura
         shell: pwsh
         run: |

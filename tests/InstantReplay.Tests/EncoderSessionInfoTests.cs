@@ -83,7 +83,7 @@ public sealed class EncoderSessionInfoTests
         Assert.Equal(30_000_000, q.RequestedBps);
         Assert.Equal((0, 60_000_000, 60_000_000), (q.Nvenc.AverageBps, q.Nvenc.MaxBps, q.Nvenc.VbvBits));
         Assert.Equal((30_000_000, 30_000_000, 30_000_000), (e.Nvenc.AverageBps, e.Nvenc.MaxBps, e.Nvenc.VbvBits));
-        Assert.InRange(q.Nvenc.TargetQuality!.Value, 25, 26);
+        Assert.Equal(25.41015625, q.Nvenc.TargetQuality!.Value);
         Assert.Null(e.Nvenc.TargetQuality);
     }
 
