@@ -29,6 +29,45 @@ public sealed class EncoderSessionInfoTests
         }
     }
 
+    [Theory]
+    [InlineData(2430, 5, 1, 2)]
+    [InlineData(2432, 4, 0, 0)]
+    [InlineData(2434, 4, 0, 0)]
+    public void Exact_pixel_rate_boundary_agrees_with_pool_size_and_CQ_calibration(int width, int preset, int aq, int b)
+    {
+        foreach (var mode in new[] { BitrateMode.Quality, BitrateMode.Economy })
+        {
+            var c = NvencSession.ConfigFor(VideoCodec.HEVC, width, 1440, 60, 30_000_000, true, mode, _ => null);
+            Assert.Equal((preset, aq, b, aq), (c.Preset, c.SpatialAq, c.BFrames, c.Multipass));
+            Assert.Equal(preset == 5, NvencSession.UsesExtras(width, 1440, 60));
+        }
+    }
+
+    [Fact]
+    public void Invalid_developer_overrides_do_not_produce_unsigned_depth_or_mixed_profiles()
+    {
+        var c = Make(BitrateMode.Quality, 1080, env: name => name.EndsWith("MULTIPASS") ? "9" : "-1");
+        Assert.Equal((0, 2, 1), (c.Lookahead, c.BFrames, c.Multipass));
+        var manual = Make(BitrateMode.Quality, 1440, env: _ => "1");
+        Assert.Equal((1, 1, 1), (manual.Lookahead, manual.BFrames, manual.Multipass));
+    }
+
+    [Fact]
+    public void Sps_is_separate_from_the_preset_and_missing_headers_are_not_invented()
+    {
+        var c = Make(BitrateMode.Quality, codec: VideoCodec.H264);
+        var info = EncoderSessionInfo.Direct(c, default, BitrateMode.Quality, false, "test");
+        Assert.Null(info.WithSequenceHeader([0, 0, 1, 0x67, 100]).SpsProfile);
+        Assert.Null(info.WithSequenceHeader(null).SpsProfile);
+        var high = info.WithSequenceHeader([0, 0, 0, 1, 0x67, 100, 0, 41, 0x80]);
+        Assert.Equal("High", high.SpsProfile);
+        Assert.Equal("preset", high.Profile);
+        var hevc = EncoderSessionInfo.Direct(Make(BitrateMode.Quality),
+            new NvencSession.Applied { TenBit = 1 }, BitrateMode.Quality, false, "test");
+        Assert.Equal("Main10", hevc.WithSequenceHeader([0, 0, 1, 0x42, 1, 1, 2, 0x20]).SpsProfile);
+        Assert.Null(hevc.WithSequenceHeader([0, 0, 1, 0x40, 1, 1, 2, 0x20]).SpsProfile);
+    }
+
     [Fact]
     public void Selection_changes_rc_not_preset_or_hq_tuning()
     {

@@ -504,10 +504,11 @@ public sealed class VideoEncoder : IDisposable
         var f = _freezeSession;
         var submit = _submitSession.Summary();
         var encode = _encodeSession.Summary();
+        string timings = submit.Count == 0 ? "" : $"отправка в NVENC p50/p95/p99 {submit.P50:F1}/{submit.P95:F1}/{submit.P99:F1} мс (макс {submit.Max:F0}), ";
+        if (encode.Count > 0) timings += $"до выхода p95 {encode.P95:F0} мс, ";
         return $"REPLAY_HEALTH длительность {_sessionClock.Elapsed:hh\\:mm\\:ss}, {Width}x{Height}@{Fps}, " +
                $"{(NvencDescription is { Length: > 0 } d ? d : _sessionInfo?.Label ?? "MFT")}; {f}; " +
-               $"отправка в NVENC p50/p95/p99 {submit.P50:F1}/{submit.P95:F1}/{submit.P99:F1} мс (макс {submit.Max:F0}), " +
-               $"до выхода p95 {encode.P95:F0} мс; очередь до {_maxQueueDepthSession} кадров, " +
+               $"{timings}очередь до {_maxQueueDepthSession} кадров, " +
                $"самый старый ждал {_maxPendingAgeSession:F0} мс; ступень нагрузки до {_adapterMaxLevel}, снижений {_adapterDowngrades}";
     }
 
@@ -681,11 +682,11 @@ public sealed class VideoEncoder : IDisposable
     /// <summary>Общий хвост запуска NVENC: заголовок кодека, потоки, строки лога.</summary>
     private void StartNvenc(INvencSession session, NvencSession.Config config, VideoCodec codec, string where)
     {
+        _nvencHeader = session.SequenceHeader();
         _sessionInfo = EncoderSessionInfo.Direct(config, session.Settings, BitrateMode,
-            session is RemoteNvencSession, AdapterDescriptionOf(_device!));
+            session is RemoteNvencSession, AdapterDescriptionOf(_device!)).WithSequenceHeader(_nvencHeader);
         if (session is NvencSession) _callTimes = new NvencCallTimes();
         _maxInputQueue = Math.Max(8, _copyPool!.Slots - 4);
-        _nvencHeader = session.SequenceHeader();
 
         EncoderName = "NVIDIA NVENC (напрямую)";
         EncoderVendor = "NVIDIA";

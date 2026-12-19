@@ -120,7 +120,9 @@ def read_counters(path, start_ms):
     if path.exists():
         with path.open(encoding="utf-8-sig", newline="") as data:
             for row in csv.DictReader(data):
-                t = datetime.datetime.fromisoformat(row["utc"].replace("Z", "+00:00")).timestamp() * 1000
+                # Windows round-trip timestamps have seven decimal places, Python 3.10 reads six.
+                utc = re.sub(r"(\.\d{6})\dZ$", r"\1Z", row["utc"])
+                t = datetime.datetime.fromisoformat(utc.replace("Z", "+00:00")).timestamp() * 1000
                 if not start_ms + 1000 <= t <= start_ms + 60000:
                     continue
                 for col in columns:
@@ -159,7 +161,8 @@ def accepted(report, plan, mode):
             "Encoder profile mismatch")
     return {key: nv[key] for key in ("Preset", "Tuning", "Gop", "BFrames", "BFrameRef", "Lookahead",
                                       "Multipass", "SpatialAq", "TemporalAq", "Buffers")} | {
-        "profile": s["Profile"], "highResolutionTimer": report["Feed"]["IsHighResolution"]}
+        "profile": s["Profile"], "spsProfile": s.get("SpsProfile"),
+        "highResolutionTimer": report["Feed"]["IsHighResolution"]}
 
 
 def check_stream(video, session):
@@ -167,8 +170,11 @@ def check_stream(video, session):
     require((video["width"], video["height"]) == (session["Width"], session["Height"])
             and video["codec_name"] == codec.lower(), "Decoded codec or geometry mismatch")
     require(video["pix_fmt"] == ("yuv420p10le" if bits == 10 else "yuv420p"), "Decoded depth mismatch")
+    profile = video["profile"].replace(" ", "").removeprefix("Constrained")
     if codec == "HEVC":
-        require(video["profile"].replace(" ", "") == session["Profile"], "HEVC profile mismatch")
+        require(profile == session["Profile"], "HEVC profile mismatch")
+    if session.get("SpsProfile"):
+        require(profile == session["SpsProfile"], "SPS differs from decoded profile")
 
 
 def summarize(root):
@@ -229,7 +235,8 @@ def summarize(root):
         require(len(group) == plan["pairs"], "Incomplete pair")
         keys = set.intersection(*(set(s) for s in group))
         medians[mode] = {k: round(statistics.median(s[k] for s in group), 4) for k in sorted(keys)}
-    return dict(plan=plan, tools=tools, targetQuality=cq, medians=medians, trials=rows,
+    return dict(plan=plan, tools=tools, targetQuality=cq, decodedProfile=stream["profile"] if stream else None,
+                medians=medians, trials=rows,
                 feedLateInTrials=[r["index"] for r in rows if r["metrics"]["feedMisses"]],
                 note="Compare trials, input misses and frame IDs. No automatic diagnosis. "
                      "CPU call times include scheduling. Missing GPU counters stay unavailable.")

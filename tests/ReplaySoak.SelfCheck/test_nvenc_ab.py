@@ -79,7 +79,9 @@ class Comparison(unittest.TestCase):
 
     def test_check_stream_against_accepted_settings(self):
         video = dict(codec_name="hevc", profile="Main 10", pix_fmt="yuv420p10le", width=2560, height=1440)
-        ab.check_stream(video, sample()["Opened"])
+        ab.check_stream(video, sample()["Opened"] | {"SpsProfile": "Main10"})
+        with self.assertRaisesRegex(ValueError, "SPS"):
+            ab.check_stream(video, sample()["Opened"] | {"SpsProfile": "Main"})
         for field, value in (("pix_fmt", "yuv420p"), ("profile", "Main"), ("codec_name", "h264")):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 ab.check_stream(video | {field: value}, sample()["Opened"])

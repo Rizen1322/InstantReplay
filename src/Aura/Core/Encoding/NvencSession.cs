@@ -147,12 +147,14 @@ internal sealed partial class NvencSession : INvencSession
     {
         double pixelRate = (double)width * height * fps;           // пикселей в секунду
         // 1440p60 и больше: рядом с RE4 на P5 NVENC давал провалы отправки до 2,4 с (8 ноября 2026)
-        bool heavy = pixelRate > 2560.0 * 1440 * 60 * 0.95;
+        // На самой границе (например, 2432×1440@60) раньше получались
+        // маленький пул и калибровка без доп. проходов, но P5 с AQ.
+        bool extras = UsesExtras(width, height, fps);
+        bool heavy = !extras;
         // B-кадры и второй проход — только ниже 1440p60. На 2560×1440@60 рядом с
         // CS2 NVENC с ними не успевал: отправка кадра в среднем 5–11 мс, пики до
         // 350 мс, и за полчаса игры 51 провал записи до 33–60 кадров. Без них в
         // том же разрешении 27.09 за 8 часов не было ни одного.
-        bool extras = UsesExtras(width, height, fps);
         bool veryHeavy = pixelRate > 3840.0 * 2160 * 60 * 1.05;    // больше 4K60
         var rate = RateControlPolicy.For(mode, codec, width, height, fps, bitrateBps, extras);
 
@@ -199,9 +201,14 @@ internal sealed partial class NvencSession : INvencSession
     private static Config WithOverrides(Config c, Func<string, string?> environment)
     {
         int? Env(string name) => int.TryParse(environment(name), out int v) ? v : null;
-        if (Env("AURA_NVENC_LOOKAHEAD") is int lookahead) { c.Lookahead = lookahead; if (lookahead == 0) c.TemporalAq = 0; }
-        if (Env("AURA_NVENC_BFRAMES") is int bFrames) c.BFrames = bFrames;
-        if (Env("AURA_NVENC_MULTIPASS") is int multipass) c.Multipass = multipass;
+        // Отрицательная глубина превращалась в 65535 в uint16_t прослойки.
+        if (Env("AURA_NVENC_LOOKAHEAD") is int lookahead and >= 0)
+        {
+            c.Lookahead = lookahead;
+            if (lookahead == 0) c.TemporalAq = 0;
+        }
+        if (Env("AURA_NVENC_BFRAMES") is int bFrames and >= 0) c.BFrames = bFrames;
+        if (Env("AURA_NVENC_MULTIPASS") is int multipass and >= 0 and <= 2) c.Multipass = multipass;
         return c;
     }
 

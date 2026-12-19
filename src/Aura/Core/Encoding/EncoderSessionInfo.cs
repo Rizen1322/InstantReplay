@@ -1,3 +1,4 @@
+using Aura.Core.Saving.Mp4;
 using Aura.Core.Settings;
 
 namespace Aura.Core.Encoding;
@@ -13,6 +14,24 @@ internal sealed record EncoderSessionInfo(
     int Width, int Height, int Fps, string RequestedMode, long RequestedBps, string RateControl,
     uint? MftRateMode, EncoderSessionInfo.NvencParameters? Nvenc)
 {
+    // Профиль из заголовка потока, отдельно от запрошенного GUID профиля.
+    // Заголовок может ещё не быть готов, в этом случае его не угадываем.
+    public string? SpsProfile { get; init; }
+
+    internal EncoderSessionInfo WithSequenceHeader(byte[]? header)
+    {
+        if (header is not { Length: > 0 } || Codec is not ("H264" or "HEVC")) return this;
+        var format = Codec == "H264" ? Mp4VideoCodec.H264 : Mp4VideoCodec.Hevc;
+        var sps = NalUnits.ExtractParameterSets(format, header).Sps.FirstOrDefault();
+        if (sps is not { Length: >= 4 }) return this;
+        // AVC profile_idc идёт сразу за NAL-заголовком. В HEVC после
+        // двух байт заголовка и одного байта SPS начинается profile_tier_level.
+        string? profile = format == Mp4VideoCodec.H264
+            ? sps[1] switch { 66 => "Baseline", 77 => "Main", 100 => "High", _ => null }
+            : (sps[3] >> 6, sps[3] & 31) switch { (0, 1) => "Main", (0, 2) => "Main10", _ => null };
+        return this with { SpsProfile = profile };
+    }
+
     internal sealed record NvencParameters(
         int Preset, string Tuning, int Gop, int AverageBps, int MaxBps, int VbvBits, double? TargetQuality,
         int BFrames, bool BFrameRef, int Lookahead, int Multipass, bool SpatialAq, bool TemporalAq,
@@ -56,7 +75,9 @@ internal sealed record EncoderSessionInfo(
         $"{Label} · {Width}×{Height}@{Fps} · {Adapter}\n" +
         $"Выбрано {RequestedMode}, {RequestedBps / 1_000_000.0:0.##} Мбит/с. " +
         (Nvenc is { } n
-            ? $"Профиль {Profile}, {n.Tuning}, B {n.BFrames}, lookahead {n.Lookahead}, " +
+            ? (SpsProfile is { } actual ? $"Профиль по SPS {actual}, " :
+               Profile == "preset" ? "Профиль не прочитан, " : $"Выбран профиль {Profile}, ") +
+              $"{n.Tuning}, B {n.BFrames}, lookahead {n.Lookahead}, " +
               $"проходы {(n.Multipass == 0 ? "1" : n.Multipass == 1 ? "2 (¼)" : "2 (полный)")}, " +
               $"AQ {(n.SpatialAq ? "вкл" : "выкл")}/{(n.TemporalAq ? "вкл" : "выкл")}. " +
               (n.TargetQuality is { } q ? $"CQ {q:F2}, до {n.MaxBps / 1_000_000.0:0.##} Мбит/с." : "")
