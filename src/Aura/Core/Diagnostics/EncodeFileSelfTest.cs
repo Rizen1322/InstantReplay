@@ -19,25 +19,52 @@ namespace Aura.Core.Diagnostics;
 /// </summary>
 internal static class EncodeFileSelfTest
 {
-    public static void Run(string file, int warmupSeconds, int mbps, BitrateMode mode, int height = 1440)
+    public static int RunCommand(string[] args)
     {
-        string ffmpegPath = Tools.Ffmpeg.Find(null, null) ??
-            throw new InvalidOperationException("Для самопроверки нужен ffmpeg.exe в защищённой папке (например, Program Files).");
-        const int fps = 60;
+        try
+        {
+            Log.Init(fileSuffix: "-encode-test");
+            var input = EncodeFileInput.Parse(args);
+            if (!File.Exists(input.Path)) throw new FileNotFoundException("Не найден файл проверки.", input.Path);
+            string? custom = Environment.GetEnvironmentVariable("AURA_SELFTEST_FFMPEG");
+            string? ffmpeg = string.IsNullOrWhiteSpace(custom) ? Tools.Ffmpeg.Find(null, null)
+                : Tools.ExecutableTrust.RequireProtected(custom);
+            if (ffmpeg is null || !Tools.Ffmpeg.SupportsRawVideoOutput(ffmpeg))
+                throw new NotSupportedException("Для проверки укажите AURA_SELFTEST_FFMPEG с полным ffmpeg.exe (rawvideo) в защищённой папке.");
+            if (args.Contains("--force-mft")) VideoEncoder.DirectNvencDisabled = true;
+            if (args.Contains("--nvenc-host")) Environment.SetEnvironmentVariable("AURA_NVENC_HOST", "1");
+            Vortice.MediaFoundation.MediaFactory.MFStartup();
+            try { Task.Run(() => Run(input, ffmpeg)).GetAwaiter().GetResult(); }
+            finally { Vortice.MediaFoundation.MediaFactory.MFShutdown(); }
+            return 0;
+        }
+        catch (Exception ex) { Log.Error("SelfTest", ex); return 1; }
+        finally { Log.Shutdown(); }
+    }
+
+    private static void Run(EncodeFileInput input, string ffmpegPath)
+    {
+        var (file, warmupSeconds, mbps, mode, height) = input;
+        const int fps = EncodeFileInput.Fps;
         int width = height * 16 / 9;
         D3D11.D3D11CreateDevice(null, Vortice.Direct3D.DriverType.Hardware,
             DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport,
             [Vortice.Direct3D.FeatureLevel.Level_11_1, Vortice.Direct3D.FeatureLevel.Level_11_0],
             out ID3D11Device? device, out _, out ID3D11DeviceContext? context).CheckError();
+        using var ownedDevice = device;
+        using var ownedContext = context;
         using (var mt = device!.QueryInterface<ID3D11Multithread>()) mt.SetMultithreadProtected(true);
 
         using var encoder = new VideoEncoder { BitrateMode = mode };
-        long encodedBytes = 0;
+        string? failure = null;
+        encoder.Failed += message => Interlocked.CompareExchange(ref failure, message, null);
+        long encodedBytes = 0, gameBytes = 0, gameStart = long.MaxValue, lastSubmit = 0;
         var perTen = new Dictionary<long, long>();
         long baseTicks = -1;
         encoder.FrameEncoded += f =>
         {
             Interlocked.Add(ref encodedBytes, f.Length);
+            if (f.PtsTicks >= Interlocked.Read(ref gameStart)) Interlocked.Add(ref gameBytes, f.Length);
             if (baseTicks < 0) baseTicks = f.PtsTicks;
             long bucket = (f.PtsTicks - baseTicks) / 100_000_000;   // 10 с
             lock (perTen) perTen[bucket] = perTen.GetValueOrDefault(bucket) + f.Length;
@@ -61,7 +88,7 @@ internal static class EncodeFileSelfTest
 
         long interval = Stopwatch.Frequency / fps;
         long next = Stopwatch.GetTimestamp();
-        void Submit()
+        void Submit(bool firstGameFrame = false)
         {
             unsafe
             {
@@ -69,6 +96,13 @@ internal static class EncodeFileSelfTest
                     lock (device) context!.UpdateSubresource(texture, 0, null, (IntPtr)p, (uint)(width * bpp), 0);
             }
             long ticks = (long)(Stopwatch.GetTimestamp() * (10_000_000.0 / Stopwatch.Frequency));
+            if (Volatile.Read(ref failure) is { } error) throw new InvalidOperationException(error);
+            if (firstGameFrame)
+            {
+                Interlocked.Exchange(ref gameStart, ticks);
+                next = Stopwatch.GetTimestamp();
+            }
+            lastSubmit = ticks;
             encoder.SubmitFrame(texture, ticks, context!);
             next += interval;
             long wait = next - Stopwatch.GetTimestamp();
@@ -85,44 +119,43 @@ internal static class EncodeFileSelfTest
             Environment = { ["PATH"] = Path.GetDirectoryName(ffmpegPath) + Path.PathSeparator + Environment.SystemDirectory },
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
         };
-        foreach (string a in new[] { "-v", "error", "-ss", "60", "-t", "60", "-i", file, "-f", "rawvideo",
-                                     "-pix_fmt", tenBit ? "p010le" : "nv12", "-s", $"{width}x{height}", "-" })
-            psi.ArgumentList.Add(a);
-        using var ffmpeg = Process.Start(psi)!;
-        // stderr читаем всегда: иначе на битом файле ffmpeg встаёт на полном канале
-        ffmpeg.ErrorDataReceived += (_, a) => { if (a.Data is not null) Log.Warn("SelfTest", $"ffmpeg: {a.Data}"); };
-        ffmpeg.BeginErrorReadLine();
-        var stdout = ffmpeg.StandardOutput.BaseStream;
-        int frames = 0;
-        long gameStart = Interlocked.Read(ref encodedBytes);
-        while (ReadExactly(stdout, frame))
+        foreach (string arg in EncodeFileInput.Arguments(file, width, height, tenBit)) psi.ArgumentList.Add(arg);
+        using var ffmpeg = Process.Start(psi) ?? throw new InvalidOperationException("Не удалось запустить ffmpeg.");
+        void StopDecoder()
         {
-            Submit();
-            if (++frames % (fps * 10) == 0) Log.Info("SelfTest", $"подано {frames} кадров игры");
+            try { if (!ffmpeg.HasExited) ffmpeg.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { }
         }
-        Thread.Sleep(500);
-        long gameBytes = Interlocked.Read(ref encodedBytes) - gameStart;
+        int frames = 0;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        using var stop = timeout.Token.Register(StopDecoder);
+        try
+        {
+            // stderr нужно вычитывать параллельно с кадрами, даже при ошибке декодера.
+            ffmpeg.ErrorDataReceived += (_, a) => { if (a.Data is not null) Log.Warn("SelfTest", $"ffmpeg: {a.Data}"); };
+            ffmpeg.BeginErrorReadLine();
+            while (EncodeFileInput.ReadFrame(ffmpeg.StandardOutput.BaseStream, frame))
+            {
+                Submit(firstGameFrame: frames == 0);
+                if (++frames % (fps * 10) == 0) Log.Info("SelfTest", $"подано {frames} кадров при 60 Гц");
+            }
+            if (!ffmpeg.WaitForExit(5000) || timeout.IsCancellationRequested)
+                throw new TimeoutException("ffmpeg не завершился вовремя.");
+        }
+        finally { StopDecoder(); }
+
+        if (frames > 0) encoder.WaitForOutputThrough(lastSubmit);
+        // Пейсер дублирует кадры через контекст. Сначала завершаем его и дочитываем выход.
+        encoder.Dispose();
+        if (Volatile.Read(ref failure) is { } error) throw new InvalidOperationException(error);
+        EncodeFileInput.Validate(ffmpeg.ExitCode, frames, Interlocked.Read(ref gameBytes));
+        Log.Info("SelfTest", $"кодировано {encoder.FramesEncoded}, дубли {encoder.FramesDuplicated}, " +
+                             $"потери очереди {encoder.FramesDroppedRealQueue}, опоздания {encoder.FramesDroppedLate}");
 
         string buckets;
         lock (perTen) buckets = string.Join(" ", perTen.OrderBy(kv => kv.Key).Select(kv => $"{kv.Value * 8 / 10 / 1_000_000}"));
         using var self = Process.GetCurrentProcess();
         Log.Info("SelfTest", $"кадры игры: {frames}, средний {gameBytes * 8.0 / Math.Max(1, frames / (double)fps) / 1e6:F1} Мбит/с; " +
                              $"по 10 с от начала: {buckets}; частная память Aura {self.PrivateMemorySize64 >> 20} МБ");
-        // Кодировщик раньше контекста: его пейсер дублирует кадры через контекст
-        encoder.Dispose();
-        context!.Dispose();
-        device.Dispose();
-    }
-
-    private static bool ReadExactly(Stream stream, byte[] buffer)
-    {
-        int done = 0;
-        while (done < buffer.Length)
-        {
-            int n = stream.Read(buffer, done, buffer.Length - done);
-            if (n <= 0) return false;
-            done += n;
-        }
-        return true;
     }
 }

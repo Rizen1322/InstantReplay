@@ -119,7 +119,7 @@ internal sealed class WgcCaptureSession : IScreenCapture
             _framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
                 _winrtDevice,
                 DirectXPixelFormat.B8G8R8A8UIntNormalized,
-                _poolSize = PoolSizeFor(Height),
+                _poolSize = PoolSizeFor(Width, Height),
                 _item.Size);
             _framePool.FrameArrived += OnFrameArrived;
 
@@ -280,7 +280,7 @@ internal sealed class WgcCaptureSession : IScreenCapture
 
     private int _poolSize;
 
-    private int PoolSizeFor(int height)
+    private int PoolSizeFor(int width, int height)
     {
         // Под тяжёлой игрой (RE4, 3D 87%) наша копия из буфера выполняется через
         // 57–82 мс (пик 365): она ждёт и готовность кадра у DWM, и нашу очередь. При
@@ -291,7 +291,7 @@ internal sealed class WgcCaptureSession : IScreenCapture
         int generous = 6;
         if (GpuInfo.Usage(D3DDevice) is not { } vram || vram.BudgetMb <= 0) return generous;
 
-        long frameMb = Math.Max((long)Math.Max(Width, 1) * height * 4 >> 20, 1);
+        long frameMb = Math.Max((long)Math.Max(width, 1) * height * 4 >> 20, 1);
         int affordable = (int)Math.Max(2, vram.BudgetMb / 10 / frameMb);
         int chosen = Math.Min(generous, affordable);
         if (chosen < generous)
@@ -370,22 +370,7 @@ internal sealed class WgcCaptureSession : IScreenCapture
 
             if (frame.ContentSize.Width != Width || frame.ContentSize.Height != Height)
             {
-                int previousWidth = Width;
-                int previousHeight = Height;
-                Width = frame.ContentSize.Width;
-                Height = frame.ContentSize.Height;
-                if (Width <= 0 || Height <= 0)
-                {
-                    ReportFormatChange(previousWidth, previousHeight);
-                    return;
-                }
-
-                sender.Recreate(
-                    _winrtDevice,
-                    DirectXPixelFormat.B8G8R8A8UIntNormalized,
-                    _poolSize = PoolSizeFor(Height),
-                    new SizeInt32 { Width = Width, Height = Height });
-                ReportFormatChange(previousWidth, previousHeight);
+                ResizeFramePool(sender, frame.ContentSize);
                 return;
             }
 
@@ -509,6 +494,28 @@ internal sealed class WgcCaptureSession : IScreenCapture
                                 $"после своей метки (пик {_lagMax / 10_000.0:F1} мс)");
             _lagSum = _lagMax = _lagCount = 0;
         }
+    }
+
+    private void ResizeFramePool(Direct3D11CaptureFramePool sender, SizeInt32 size)
+    {
+        int count = size.Width > 0 && size.Height > 0 ? PoolSizeFor(size.Width, size.Height) : _poolSize;
+        ApplyFrameSize(size.Width, size.Height, count, () => sender.Recreate(
+            _winrtDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, count, size));
+    }
+
+    private void ApplyFrameSize(int width, int height, int count, Action recreate)
+    {
+        int previousWidth = Width, previousHeight = Height;
+        // При исключении остаётся прежний формат. Следующий кадр того же
+        // нового размера снова попадёт в ResizeFramePool, а не в старый конвейер.
+        if (width > 0 && height > 0)
+        {
+            recreate();
+            _poolSize = count;
+        }
+        Width = width;
+        Height = height;
+        ReportFormatChange(previousWidth, previousHeight);
     }
 
     private void ReportFormatChange(int previousWidth, int previousHeight)

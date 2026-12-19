@@ -21,6 +21,21 @@ jobs:
         run: dotnet test tests/InstantReplay.Tests/InstantReplay.Tests.csproj -c Release --nologo
       - name: Build Windows application
         run: dotnet build src/Aura/Aura.csproj -c Release -r win-x64 --nologo
+      - name: Exclusive diagnostic startup without capture
+        shell: pwsh
+        run: |
+          $env:AURA_LOG_DIR = Join-Path $env:RUNNER_TEMP ("Aura-Probe-" + [guid]::NewGuid().ToString("N"))
+          $app = Resolve-Path src/Aura/bin/Release/net10.0-windows10.0.22621.0/win-x64/Aura.exe
+          $cases = @('--dev --selftest-encode-file missing.mp4 0 10 Quality 720', '--dev --selftest-encode-file', '--selftest-encode-file missing.mp4 0 10 Quality')
+          foreach ($case in $cases) {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $probe = Start-Process $app -ArgumentList $case -PassThru
+            if (!$probe.WaitForExit(30000)) { $probe.Kill($true); throw 'Probe failed to exit.' }
+            if ($probe.ExitCode -ne 1) { throw "Nonexistent or invalid input returned $($probe.ExitCode)" }
+            Write-Host "PASS failed-input startup $($timer.ElapsedMilliseconds) ms exit $($probe.ExitCode)"
+          }
+          $log = Get-ChildItem $env:AURA_LOG_DIR -Filter '*.log' | Get-Content
+          if (!($log -match 'SelfTest') -or ($log -match '\[(Engine|Capture|Audio|Update|App)\]')) { throw 'Unexpected normal startup.' }
       - name: Check packaged FFmpeg filters and muxers
         shell: pwsh
         run: |

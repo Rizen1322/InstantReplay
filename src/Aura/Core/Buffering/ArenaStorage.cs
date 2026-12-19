@@ -250,6 +250,58 @@ public sealed class NativeArenaStorage : ArenaStorage
 }
 
 /// <summary>
+/// Медленный диск не должен задерживать захват или создавать новую задачу
+/// на каждый оборот кольца. Одна ссылка держит отображение до конца очереди.
+/// </summary>
+internal sealed class ArenaFlushQueue(ArenaStorage storage, Action<int> flush)
+{
+    private readonly Queue<int> _queue = new(storage.ChunkCount);
+    private readonly bool[] _pending = new bool[storage.ChunkCount];
+    private bool _running;
+
+    public void Enqueue(int index)
+    {
+        lock (_queue)
+        {
+            if (_pending[index]) return;
+            if (!_running)
+            {
+                storage.AddRef();
+                try { _ = Task.Run(Drain); }
+                catch { storage.Release(); throw; }
+                _running = true;
+            }
+            _pending[index] = true;
+            _queue.Enqueue(index);
+        }
+    }
+
+    private void Drain()
+    {
+        try
+        {
+            while (true)
+            {
+                int index;
+                lock (_queue)
+                {
+                    if (!_queue.TryDequeue(out index))
+                    {
+                        _running = false;
+                        return;
+                    }
+                    // Если запись обгонит уже начатый сброс, повторим его один раз.
+                    _pending[index] = false;
+                }
+                try { flush(index); }
+                catch (Exception ex) { Log.Info("Buffer", $"Блок буфера на диске не сброшен: {ex.Message}"); }
+            }
+        }
+        finally { storage.Release(); }
+    }
+}
+
+/// <summary>
 /// Арена в файле на диске, отображённом в память целиком.
 ///
 /// Файл удаляется системой при закрытии (в том числе при падении процесса),
@@ -271,9 +323,11 @@ public sealed class FileArenaStorage : ArenaStorage
     private readonly IntPtr _mapping;
     private IntPtr _view;
     private readonly string _path;
+    private readonly ArenaFlushQueue _flushes;
 
     public FileArenaStorage(string directory, long capacity) : base(capacity)
     {
+        _flushes = new ArenaFlushQueue(this, FlushChunk);
         Directory.CreateDirectory(directory);
         _path = Path.Combine(directory, $"replay-{Environment.ProcessId}-{Guid.NewGuid():N}.buffer");
 
@@ -315,25 +369,15 @@ public sealed class FileArenaStorage : ArenaStorage
 
     public override void ReleaseChunk(int index) { }
 
-    public override void Seal(int index)
+    public override void Seal(int index) => _flushes.Enqueue(index);
+
+    private void FlushChunk(int index)
     {
         IntPtr at = _view + index * (nint)ChunkBytes;
-        // Фоновая задача держит хранилище живым: иначе снос буфера отобразил бы
-        // файл обратно раньше, чем она дойдёт до этих адресов.
-        AddRef();
-        Task.Run(() =>
-        {
-            try
-            {
-                // Сначала на диск, потом из рабочего набора: VirtualUnlock на
-                // незаблокированных страницах выталкивает их из рабочего набора, и
-                // чистые (уже записанные) страницы уходят в резервный список кэша.
-                FlushViewOfFile(at, ChunkBytes);
-                VirtualUnlock(at, ChunkBytes);
-            }
-            catch (Exception ex) { Log.Info("Buffer", $"Блок буфера на диске не сброшен: {ex.Message}"); }
-            finally { Release(); }
-        });
+        // Сначала на диск, потом из рабочего набора. VirtualUnlock выталкивает
+        // незаблокированные страницы, чистые страницы остаются в кэше системы.
+        FlushViewOfFile(at, ChunkBytes);
+        VirtualUnlock(at, ChunkBytes);
     }
 
     protected override void Free()

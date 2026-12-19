@@ -118,6 +118,10 @@ public static class Ffmpeg
         }
     }
 
+    internal static bool SupportsRawVideoOutput(string ffmpeg) =>
+        CodecsOf(ffmpeg, "-muxers", new()).Any(line =>
+            line.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries) is [_, "rawvideo", ..]);
+
     private static bool Has(string ffmpeg, string encoder) =>
         EncodersOf(ffmpeg).Any(line => line.Contains(encoder, StringComparison.OrdinalIgnoreCase));
 

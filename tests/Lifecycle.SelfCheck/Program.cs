@@ -281,6 +281,35 @@ onClosed.Invoke(wgc, [null, null]);
 Require(closures == 1, "Monitor close did not report exactly one failure");
 Console.WriteLine("PASS: closed WGC monitor reports recovery once without starting desktop capture");
 
+// Используем тот же обработчик размера без создания окна, D3D и пула WGC.
+{
+    var applySize = wgcType.GetMethod("ApplyFrameSize", Private)!;
+    var width = wgcType.GetProperty("Width")!;
+    var height = wgcType.GetProperty("Height")!;
+    var poolSize = wgcType.GetField("_poolSize", Private)!;
+    width.SetValue(wgc, 1920);
+    height.SetValue(wgc, 1080);
+    poolSize.SetValue(wgc, 6);
+    int changes = 0, recreates = 0;
+    wgcType.GetField("Failed", Private)!.SetValue(wgc, (Action<Aura.Core.Capture.CaptureFailure>)(failure =>
+    {
+        Require(failure.Generation == 9 && failure.Kind == Aura.Core.Capture.CaptureFailureKind.CaptureFormatChanged,
+            "Format change lost source identity");
+        changes++;
+    }));
+    (int, int, int) State() => ((int)width.GetValue(wgc)!, (int)height.GetValue(wgc)!, (int)poolSize.GetValue(wgc)!);
+    void Resize(Action action) => applySize.Invoke(wgc, [3840, 2160, 3, action]);
+    var injected = new InvalidOperationException("Failed WGC Recreate");
+    try { Resize(() => throw injected); throw new Exception("Recreate error swallowed"); }
+    catch (TargetInvocationException e) when (e.InnerException == injected) { }
+    Require(changes == 0 && State() == (1920, 1080, 6), "Failed recreate published a new format");
+    Resize(() => { Require(State() == (1920, 1080, 6), "Format changed too early"); recreates++; });
+    Require(changes == 1 && recreates == 1 && State() == (3840, 2160, 3), "Retry did not publish the new format");
+    applySize.Invoke(wgc, [0, 0, 3, (Action)(() => recreates++)]);
+    Require(changes == 2 && recreates == 1 && State() == (0, 0, 3), "Empty frame was sent to Recreate");
+    Console.WriteLine("PASS: WGC resize fault, unchanged format, retry and empty surface without desktop capture");
+}
+
 // HRESULT ошибки выходного MFT не должны выглядеть как законное ожидание входа.
 var acceptOutput = encoderType.GetMethod("AcceptMftOutputResult", Private)!;
 foreach (var error in new[] { Vortice.MediaFoundation.ResultCode.TransformStreamChange,
