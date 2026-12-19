@@ -405,8 +405,10 @@ public static partial class VideoAssembly
         }
         Logging.Log.Info("Editor", "Windows: подготовка звуковых источников");
         foreach (string path in audioSegments.Select(p => p.Path).Concat(audioSegments.SelectMany(p => p.AudioEvents).Select(e => e.SourcePath).OfType<string>()).Distinct(StringComparer.OrdinalIgnoreCase))
-            if (!sources.ContainsKey(path)) sources[path] = await MediaClip.CreateFromFileAsync(await StorageFile.GetFileFromPathAsync(Path.GetFullPath(path)));
-        int TrackCount(string path) => sources[path].EmbeddedAudioTracks.Count;
+            if (!sources.ContainsKey(path) && !string.Equals(Path.GetExtension(path), ".m4a", StringComparison.OrdinalIgnoreCase))
+                sources[path] = await MediaClip.CreateFromFileAsync(await StorageFile.GetFileFromPathAsync(Path.GetFullPath(path)));
+        // Нормализованные VLC дорожки M4A открываем как звук, без MediaClip.
+        int TrackCount(string path) => sources.TryGetValue(path, out var video) ? video.EmbeddedAudioTracks.Count : 1;
         foreach (var part in audioSegments)
             if (part.AudioTrack >= TrackCount(part.Path) && part.AudioTrack >= 0 ||
                 part.AudioEvents.Any(e => e.Track >= TrackCount(e.SourcePath ?? part.Path)))
@@ -418,10 +420,12 @@ public static partial class VideoAssembly
         {
             string path = sound.Path;
             string fullPath = Path.GetFullPath(path);
-            var source = sources[path];
+            sources.TryGetValue(path, out var source);
             var audioTimings = TimingsOf(fullPath).Where(t => t.Audio).ToArray();
             var aTiming = sound.Track >= 0 && sound.Track < audioTimings.Length ? audioTimings[sound.Track] : null;
-            BackgroundAudioTrack? audio = null;
+            BackgroundAudioTrack? audio = source is null
+                ? await BackgroundAudioTrack.CreateFromFileAsync(await StorageFile.GetFileFromPathAsync(fullPath))
+                : null;
             double trackOffset = 0;
             if (aTiming is { HasGaps: true } or { EmptySeconds: > 0.005 } or { MediaStartSeconds: > 0.005 })
             {
@@ -445,6 +449,7 @@ public static partial class VideoAssembly
             }
             if (audio is null)
             {
+                if (source is null) throw new InvalidDataException("Не удалось открыть звуковую дорожку.");
                 int nativeTrack = (int)VideoEditor.WindowsAudioTrackIndex(path, source.EmbeddedAudioTracks.Count, sound.Track);
                 audio = BackgroundAudioTrack.CreateFromEmbeddedAudioTrack(source.EmbeddedAudioTracks[nativeTrack]);
                 if (aTiming is not null &&
@@ -719,7 +724,7 @@ public static partial class VideoAssembly
                 }
                 if (!softwareEncoder && encoder != "libx264")
                 {
-                    Logging.Log.Info("Editor", $"Аппаратный энкодер {encoder} не подошёл, повторяю на libx264: {string.Join(" ", errors.TakeLast(2))}");
+                    Logging.Log.Info("Editor", $"Аппаратный энкодер {encoder} не подошёл, повторяю на {Ffmpeg.SelectSoftwareEncoder(ffmpeg)}: {string.Join(" ", errors.TakeLast(2))}");
                     File.Delete(temp);
                     scriptLock.Dispose(); File.Delete(script);
                     await RenderFfmpegAsync(segments, temp, ffmpeg, targetMegabytes, progress, ct, legacyScript, softwareEncoder: true, bitrateScale);

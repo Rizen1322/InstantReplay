@@ -318,6 +318,45 @@ public class Mp4MuxerTests
         Assert.True(nal + 4 <= firstSize, $"NAL {nal} не лезет в сэмпл {firstSize}");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Missing_IDR_preserves_the_prefix_without_forging_seek_points(bool resumeKeyframes)
+    {
+        const int fps = 30;
+        var idr = H264Clip(1)[0].Item1;
+        var delta = AnnexB(Slice(0x41, 128, 3));
+        var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 1280, 720, [], idr) with { FrameRate = fps };
+        using var output = new MemoryStream();
+        using var writer = new FragmentedMp4Writer(output, format, []);
+        const int count = 14 * fps;
+        for (int i = 0; i < count; ++i)
+        {
+            bool key = i == 0 || resumeKeyframes && i == 9 * fps;
+            long time = i * TimeSpan.TicksPerSecond / fps;
+            writer.WriteVideo(key ? idr : delta, time, time, key);
+        }
+
+        // Имитируем обрыв до Finish. Продолжения GOP читаются только вместе с началом файла.
+        using var prefix = new MemoryStream(output.ToArray());
+        var track = Assert.Single(Mp4Defragment.ReadFragmented(prefix)!);
+        Assert.InRange(track.Index.Sizes.Count, count - 4 * fps, count - 1);
+        Assert.True(track.Index.Chunks.Count >= 3);
+        Assert.Equal(resumeKeyframes ? new[] { 1, 271 } : new[] { 1 }, track.Index.Sync);
+
+        writer.Finish(TimeSpan.TicksPerSecond / fps);
+        byte[] file = output.ToArray();
+        var sizes = Find(file, "moov/trak/mdia/minf/stbl/stsz");
+        var keys = Find(file, "moov/trak/mdia/minf/stbl/stss");
+        Assert.Equal((uint)count, BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(sizes.Offset + 16)));
+        Assert.Equal(resumeKeyframes ? 2u : 1u, BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(keys.Offset + 12)));
+        if (resumeKeyframes) Assert.Equal(271u, BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(keys.Offset + 20)));
+        // Гибридный файл сохраняет старый tfra внутри mdat. Индексировать можно только IDR.
+        int tfra = file.AsSpan().IndexOf("tfra"u8);
+        Assert.True(tfra > 0);
+        Assert.Equal(resumeKeyframes ? 2u : 1u, BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(tfra + 16)));
+    }
+
     [Fact]
     public void Old_fragmented_file_is_converted_in_place()
     {

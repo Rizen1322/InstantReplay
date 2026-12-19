@@ -167,16 +167,15 @@ public static partial class VideoAssembly
                     var key = keys[k];
                     string audioFile = Path.Combine(work, $"audio-{k}.m4a");
                     files.Add(audioFile);
-                    await NormalizeAudioWithVlcAsync(key.Path, audioFile, key.Track, ct);
-                    var normAudioInfo = await ReadInfoAsync(audioFile, ct);
+                    var audioDuration = await NormalizeAudioWithVlcAsync(key.Path, audioFile, key.Track, ct);
                     double emptyOffset = 0;
                     if (string.Equals(Path.GetExtension(key.Path), ".mp4", StringComparison.OrdinalIgnoreCase))
                     {
                         var aTiming = Mp4Trim.ReadTrackTimings(key.Path).Where(t => t.Audio).ElementAtOrDefault(key.Track);
-                        if (aTiming is not null && VideoSyncTiming.ShouldApplyEmptyEdit(normAudioInfo.Duration.TotalSeconds, aTiming.EmptySeconds, aTiming.MediaDurationSeconds))
+                        if (aTiming is not null && VideoSyncTiming.ShouldApplyEmptyEdit(audioDuration.TotalSeconds, aTiming.EmptySeconds, aTiming.MediaDurationSeconds))
                             emptyOffset = aTiming.EmptySeconds;
                     }
-                    audioCache[key] = (audioFile, normAudioInfo.Duration, emptyOffset);
+                    audioCache[key] = (audioFile, audioDuration, emptyOffset);
                 }
                 var normalizedAudio = parts.Select((p, idx) =>
                 {
@@ -239,7 +238,7 @@ public static partial class VideoAssembly
         finally { player.Stop(); }
     }, ct);
 
-    private static Task NormalizeAudioWithVlcAsync(string input, string output, int track, CancellationToken ct) => Task.Run(async () =>
+    private static Task<TimeSpan> NormalizeAudioWithVlcAsync(string input, string output, int track, CancellationToken ct) => Task.Run(async () =>
     {
         ct.ThrowIfCancellationRequested();
         var vlc = AudioTranscodeEngine.Value;
@@ -260,6 +259,13 @@ public static partial class VideoAssembly
             ct.ThrowIfCancellationRequested();
         }
         finally { player.Stop(); }
+        ct.ThrowIfCancellationRequested();
+        // В M4A нет изображения. Берём длительность тем же API, которое
+        // затем разместит звуковое событие в MediaComposition.
+        var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(Path.GetFullPath(output));
+        var audio = await Windows.Media.Editing.BackgroundAudioTrack.CreateFromFileAsync(file);
+        if (audio.OriginalDuration <= TimeSpan.Zero) throw new InvalidDataException("Пустая звуковая дорожка VLC.");
+        return audio.OriginalDuration;
     }, ct);
 
     /// <summary>

@@ -5,8 +5,8 @@ namespace Aura.Core.Saving.Mp4;
 /// только дорожки, а кадры идут фрагментами (moof + mdat) по мере записи.
 ///
 /// ЗАЧЕМ ФРАГМЕНТЫ. Запись может идти часами, и если процесс упадёт или пропадёт
-/// питание, обычный MP4 без финального moov не откроется вовсе. Каждый дописанный
-/// фрагмент здесь самодостаточен: файл играется до последнего целого фрагмента.
+/// питание, обычный MP4 без финального moov не откроется вовсе. Здесь можно
+/// прочитать файл от начала до последнего целого фрагмента даже при длинном GOP.
 ///
 /// ЗАЧЕМ СВОЙ. Писатель Media Foundation адресует данные 32-битными смещениями,
 /// поэтому запись приходилось резать на части по 3.5 ГБ. Во фрагментах смещения
@@ -18,6 +18,8 @@ public sealed class FragmentedMp4Writer : IDisposable
 {
     /// <summary>Фрагмент закрывается на ключевом кадре, когда накопилось не меньше этого.</summary>
     private const long FragmentTicks = 20_000_000; // 2 с
+    private const long MaxFragmentTicks = 2 * FragmentTicks;
+    private const int MaxVideoPayload = 128 << 20;
 
     private sealed class Pending
     {
@@ -180,15 +182,20 @@ public sealed class FragmentedMp4Writer : IDisposable
         // между кадрами — так сетка остаётся ровной (см. Mp4VideoFormat.FrameRate).
         long units = !_hasVideo ? 0 : _lastVideoUnits + _video.ToUnits(dts - _lastVideoDts);
 
-        // Фрагмент закрываем ПЕРЕД ключевым кадром: каждый фрагмент начинается с
-        // него, и с любого можно начать воспроизведение.
-        if (keyframe && _videoPending.Samples.Count > 0 &&
-            (units - _videoPending.FirstDts) * 10_000_000 / _video.Timescale >= FragmentTicks)
-            Flush(nextVideoDts: units);
-
         if (_scratch.Length < annexB.Length + 64) _scratch = new byte[annexB.Length * 2 + 64];
         int size = VideoSamples.Write(_video.Codec, annexB, _scratch);
         if (size == 0) return;
+
+        if (_videoPending.Samples.Count > 0)
+        {
+            // Обычно начинаем фрагмент с ключевого кадра. Если энкодер перестал
+            // выдавать IDR, пишем продолжение GOP с настоящими флагами trun.
+            // Первый же новый ключевой кадр снова открывает независимый фрагмент.
+            long age = (units - _videoPending.FirstDts) * TimeSpan.TicksPerSecond / _video.Timescale;
+            bool nextGop = keyframe && (age >= FragmentTicks || !_videoPending.Samples[0].Key);
+            if (nextGop || age >= MaxFragmentTicks || _videoPending.Data.Length + size > MaxVideoPayload)
+                Flush(nextVideoDts: units);
+        }
         _videoPending.Data.Write(_scratch, 0, size);
         if (_videoPending.FirstDts < 0) _videoPending.FirstDts = units;
         _videoPending.Samples.Add((size, units, _video.CtsUnits(pts - dts), keyframe));
@@ -323,7 +330,9 @@ public sealed class FragmentedMp4Writer : IDisposable
 
         if (hasVideo)
         {
-            _randomAccess.Add((_videoPending.FirstDts, moofOffset));
+            // tfra всегда указывает на первый сэмпл. Продолжение GOP нельзя
+            // объявлять точкой входа, даже если его данные уже на диске.
+            if (_videoPending.Samples[0].Key) _randomAccess.Add((_videoPending.FirstDts, moofOffset));
             _videoEnd = nextVideoDts;
         }
         Reset(_videoPending);

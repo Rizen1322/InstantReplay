@@ -64,30 +64,70 @@ internal static class CompressionCheck
         string source = Path.Combine(root, "two tracks.mp4");
         var frames = new RedFrames();
         var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 64, 64, [], frames.Data(0)) with { FrameRate = 60 };
-        // Raw stereo AAC-LC silence. The first 187 packets end just short of 4 s.
-        var data = Enumerable.Repeat(Convert.FromHexString("211004608c1c"), 188).ToArray();
-        Mp4AudioInput Track(string name) => new(new Mp4AudioFormat(48000, 2,
-            Mp4AudioFormat.AacLcConfig(48000, 2), 128000, name), data, 0);
-        using (var file = File.Create(source)) Mp4ProgressiveWriter.Write(file, format, frames, [Track("Game"), Track("Mic")]);
+        static Mp4AudioInput Track(string name, int hz)
+        {
+            var (audio, encoded) = SyncCheck.EncodeToneAac(4.0, t => .24 * Math.Sin(2 * Math.PI * hz * t));
+            if (encoded.Count < 187) throw new Exception($"Missing {name} AAC frames: {encoded.Count}");
+            return new(audio with { Name = name }, encoded.Take(188).ToArray(), 0);
+        }
+        using (var file = File.Create(source))
+            Mp4ProgressiveWriter.Write(file, format, frames, [Track("Game", 440), Track("Mic", 880)]);
         var hash = SHA256.HashData(File.ReadAllBytes(source));
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         string preview = Path.Combine(root, "preview.m4a");
         await Ffmpeg.MixAudioAsync(ffmpeg, source, preview, 2, limit.Token);
         if (Mp4Trim.ReadAudio(preview) is not [{ SampleRate: 48000, Channels: 2, Frames.Count: >= 187 and <= 191 }])
             throw new Exception("Audio-only preview is not four seconds of stereo AAC.");
-        Console.WriteLine("PASS: packaged FFmpeg preview with two inputs and one AAC output");
+        CheckMix(preview);
+        Console.WriteLine("PASS: packaged FFmpeg preview with both tones in one AAC output");
         string trim = await Ffmpeg.TrimLosslessAsync(ffmpeg, source, TimeSpan.Zero, TimeSpan.FromSeconds(3),
             audioTrackCount: 2, ct: limit.Token);
         Check(await VideoAssembly.ReadInfoAsync(trim), 3);
+        CheckMix(trim);
         Console.WriteLine("PASS: packaged FFmpeg stream copy with mixed tracks");
         VideoSegment[] parts = [new(source, TimeSpan.Zero, TimeSpan.FromSeconds(4))];
-        var output = await VideoAssembly.RenderAsync(parts, Path.Combine(root, "render.mp4"), ffmpeg,
+        string destination = Path.Combine(root, "render.mp4");
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(limit.Token);
+        try
+        {
+            await VideoAssembly.RenderAsync(parts, destination, ffmpeg, targetMegabytes: 2,
+                progress: new CancelOnProgress(cancel), forceRender: true, ct: cancel.Token);
+            throw new Exception("Cancelled encode was published.");
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested && !limit.IsCancellationRequested) { }
+        if (File.Exists(destination) || Directory.GetFiles(root, ".aura-*").Length != 0 ||
+            !hash.SequenceEqual(SHA256.HashData(File.ReadAllBytes(source)))) throw new Exception("Cancelled encode left artifacts.");
+        Console.WriteLine("PASS: cancelled forced encode on FFmpeg progress, original intact, no partial or filter script");
+        var output = await VideoAssembly.RenderAsync(parts, destination, ffmpeg,
             targetMegabytes: 2, forceRender: true, ct: limit.Token);
         var result = await VideoAssembly.ReadInfoAsync(output);
         Check(result, 4);
+        CheckMix(output);
         if (!hash.SequenceEqual(SHA256.HashData(File.ReadAllBytes(source))) || new FileInfo(output).Length > 2 * 1024 * 1024)
             throw new Exception("Source changed or output exceeds the size limit.");
         Console.WriteLine($"PASS: forced render, {result.VideoCodec}, {result.Duration}, {new FileInfo(output).Length} B, mixed audio");
+
+        // The VLC fallback produces an audio-only file. Keep video validation strict.
+        string normalized = Path.Combine(root, "normalized.m4a");
+        var normalize = typeof(VideoAssembly).GetMethod("NormalizeAudioWithVlcAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var duration = await (Task<TimeSpan>)normalize.Invoke(null, [source, normalized, 0, limit.Token])!;
+        if (Math.Abs(duration.TotalSeconds - 4.0) > .15) throw new Exception("Wrong normalized audio duration " + duration);
+        try { await VideoAssembly.ReadInfoAsync(normalized); throw new Exception("M4A was accepted as video."); }
+        catch (InvalidDataException) { }
+        string assembled = Path.Combine(root, "normalized.mp4");
+        var sound = new AudioEvent(0, TimeSpan.Zero, TimeSpan.FromSeconds(3)) { SourcePath = normalized, Position = TimeSpan.Zero };
+        await SyncCheck.RenderBy("windows", [parts[0] with { AudioDetached = true, AudioEvents = [sound] }], assembled, null);
+        var pcm = SyncCheck.DecodeAudioPcm(assembled, out int rate);
+        if (SyncCheck.Amplitude(pcm, 2, rate, 440, 1) < .05 || SyncCheck.Amplitude(pcm, 2, rate, 880, 1) > .01)
+            throw new Exception("Wrong normalized audio track.");
+        Console.WriteLine("PASS: VLC audio-only normalization, strict video validation and Windows render with 440 Hz only");
+
+        static void CheckMix(string file)
+        {
+            var pcm = SyncCheck.DecodeAudioPcm(file, out int rate);
+            foreach (int hz in new[] { 440, 880 })
+                if (SyncCheck.Amplitude(pcm, 2, rate, hz, 1) < .08) throw new Exception($"Missing {hz} Hz in {file}");
+        }
 
         static void Check(VideoFileInfo info, int seconds)
         {

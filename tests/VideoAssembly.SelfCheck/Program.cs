@@ -17,7 +17,9 @@ string root = uiOnly ? Path.GetFullPath(args[1]) : Path.GetFullPath(Path.Combine
 Directory.CreateDirectory(root);
 if (args is ["--ffmpeg-check", var executable])
 {
-    await CompressionCheck.CheckFfmpeg(root, executable);
+    MediaFactory.MFStartup();
+    try { await CompressionCheck.CheckFfmpeg(root, executable); }
+    finally { MediaFactory.MFShutdown(); }
     return;
 }
 if (args is ["--compression-check"])

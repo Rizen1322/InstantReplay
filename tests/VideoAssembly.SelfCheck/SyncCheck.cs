@@ -122,7 +122,7 @@ internal static class SyncCheck
         Console.WriteLine("PASS: OverviewPage hides SelectItem and ClipsPage ignores foreign ClipItem selection");
     }
 
-    private static Task RenderBy(string renderer, VideoSegment[] segments, string output, string? ffmpeg, int? targetMegabytes = null)
+    internal static Task RenderBy(string renderer, VideoSegment[] segments, string output, string? ffmpeg, int? targetMegabytes = null)
     {
         if (renderer == "ffmpeg")
             return (Task)typeof(VideoAssembly).GetMethod("RenderFfmpegAsync", BindingFlags.Static | BindingFlags.NonPublic)!
@@ -258,7 +258,7 @@ internal static class SyncCheck
         Require(res == Windows.Media.Transcoding.TranscodeFailureReason.None, "Solid color fixture failed: " + res);
     }
 
-    private static (Mp4AudioFormat Format, List<byte[]> Frames) EncodeToneAac(double seconds, Func<double, double> sampleAt)
+    internal static (Mp4AudioFormat Format, List<byte[]> Frames) EncodeToneAac(double seconds, Func<double, double> sampleAt)
     {
         const int rate = 48000;
         const int channels = 2;
@@ -341,7 +341,7 @@ internal static class SyncCheck
         return outBytes.ToArray();
     }
 
-    private static List<float> DecodeAudioPcm(string mp4Path, out int sampleRate)
+    internal static List<float> DecodeAudioPcm(string mp4Path, out int sampleRate)
     {
         var clip = Mp4Trim.ReadAudio(mp4Path).Single();
         sampleRate = clip.SampleRate;
@@ -357,7 +357,7 @@ internal static class SyncCheck
         return pcm;
     }
 
-    private static double Amplitude(IReadOnlyList<float> pcm, int channels, int sampleRate, int frequency, double atSeconds)
+    internal static double Amplitude(IReadOnlyList<float> pcm, int channels, int sampleRate, int frequency, double atSeconds)
     {
         int start = (int)(atSeconds * sampleRate);
         int length = sampleRate / 5;
