@@ -1,0 +1,46 @@
+name: Verify Aura 3.0.6 installer
+on:
+  push:
+    branches: ['build/aura-3.0.6-verify']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 0cce04294e8d5a9ccd2ff5c032c5c60a89074a27
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build stable setup and compare all embedded files using release.ps1 checks
+        shell: pwsh
+        run: |
+          $root = $pwd.Path
+          if ((git rev-parse HEAD) -ne '0cce04294e8d5a9ccd2ff5c032c5c60a89074a27') { throw 'Wrong version' }
+          & ./build_setup.ps1
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          $tag = 'v3.0.6'
+          $assembly = '3.0.6.0'
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          $setupExe = Join-Path $root 'dist/InstantReplaySetup.exe'
+          $publishDir = Join-Path $root 'dist/app_publish'
+          if ((Get-Item "$publishDir/Aura.exe").VersionInfo.FileVersion -ne $assembly) { throw 'Wrong version' }
+          function Fail($msg) { throw $msg }
+          $recipe = Get-Content ./release.ps1 -Raw
+          $start = $recipe.IndexOf('$verificationDir = Join-Path')
+          $end = $recipe.IndexOf('# ---------- Коммит и тег', $start)
+          if ($start -lt 0 -or $end -le $start) { throw 'Missing checks' }
+          . ([scriptblock]::Create($recipe.Substring($start,$end-$start)))
+          if ($packed.Version -ne $assembly -or $sourceFiles.Count -lt 100) { throw 'Incomplete verification' }
+          Write-Host "Verified SHA256=$((Get-FileHash $setupExe).Hash) bytes=$((Get-Item $setupExe).Length)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Aura-3.0.6-for-signing
+          path: dist/InstantReplaySetup.exe
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
