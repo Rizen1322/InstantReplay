@@ -46,7 +46,10 @@ dotnet build src/Aura/Aura.csproj -c Release -r win-x64
 dotnet run --project tests/Lifecycle.SelfCheck -c Release -p:Platform=x64
 dotnet run --project tests/AudioMixdown.SelfCheck -c Release -p:Platform=x64
 dotnet run --project tests/VideoAssembly.SelfCheck -c Release -p:Platform=x64 -- --compression-check
+dotnet run --project tests/VideoAssembly.SelfCheck -c Release -p:Platform=x64 -- --sync-check
 ```
+
+В CI также трижды запускается собранная Aura в режиме `--dev --snapshot` с отдельными настройками и отключёнными автозапуском, захватом звука и обновлениями. Изображение строит WPF из дерева элементов окна. Рабочий стол не читается. Полное время включает ожидание таймера 3 с, рисование и выход. Время первого обнаружения окна через `MainWindowHandle` приблизительно, опрос каждые 20 мс. Это время до появления окна, а готовность захвата измеряется отдельно.
 
 Для запуска сжатия через команду карточки передать дополнительным аргументом после `--compression-check` путь к защищённому FFmpeg. Для проверки предпросмотра, обрезки и точного рендера передать в `--ffmpeg-check` абсолютный путь к защищённой копии `tools/ffmpeg/ffmpeg.exe`. В CI проверяются SHA-256 и ACL отдельной копии во временной папке. Не изменять права системных папок и не ослаблять проверку `ExecutableTrust`. Отдельный стенд `tests/VideoEncoder.SelfCheck` загружает синтетические текстуры в D3D11, ему нужен настоящий аппаратный адаптер. Пропущенный кодек отмечать отдельно.
 

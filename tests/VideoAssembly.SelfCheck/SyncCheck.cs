@@ -68,7 +68,7 @@ internal static class SyncCheck
             Require(trimEarly < 0.01 && trimActive > 0.04,
                 $"{renderer} elst trim [0.5..4]: audio shifted! amp@0.3s={trimEarly:F3}, amp@2.0s={trimActive:F3}");
         }
-        Console.WriteLine("PASS: audio elst empty edit sync preserved in FFmpeg, Windows, and VLC fallback (full & trimmed)");
+        Console.WriteLine($"PASS: audio elst empty edit sync preserved (full and trimmed) in {string.Join(", ", renderers)}");
 
         // 2) Фикстура с внутренним разрывом звука (stts-разрыв 1.0 с между t=1.0 и t=2.0):
         // тон 880 Гц лежит только ПОСЛЕ разрыва (t=2.0..4.0), до разрыва (0..1.0) — тишина.
@@ -86,7 +86,7 @@ internal static class SyncCheck
             Require(inGap < 0.01 && afterGap > 0.04,
                 $"{renderer} audio gap: sound collapsed across gap! amp@1.35s={inGap:F3}, amp@2.6s={afterGap:F3}");
         }
-        Console.WriteLine("PASS: internal audio PTS gap stays synchronized in FFmpeg and Windows");
+        Console.WriteLine("PASS: internal audio PTS gap stays synchronized in " + (ffmpeg is null ? "Windows" : "FFmpeg and Windows"));
 
         // 3) Фикстура VFR MP4: 0..2.0 с чёрное при 30 fps (60 кадров с шагом 1/30),
         //    2.0..4.0 с белое при 60 fps (120 кадров с шагом 1/60), звук 440 Гц на 2.0..4.0 с.
@@ -105,7 +105,7 @@ internal static class SyncCheck
             Require(ampBefore < 0.01 && ampAfter > 0.04,
                 $"{renderer} VFR audio drifted! amp@1.4s={ampBefore:F3}, amp@2.6s={ampAfter:F3}");
         }
-        Console.WriteLine("PASS: VFR video+audio alignment preserved in FFmpeg, Windows, and VLC fallback");
+        Console.WriteLine($"PASS: VFR video+audio alignment preserved in {string.Join(", ", renderers)}");
 
         // 4) Проверка лимита размера через VLC fallback (bitrateScale)
         string outLimited = Path.Combine(root, "elst-limited-fallback.mp4");

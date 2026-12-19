@@ -142,6 +142,10 @@ jobs:
         run: |
           $exe = $env:AURA_SELFTEST_FFMPEG
           dotnet run --project tests/VideoAssembly.SelfCheck -c Release -p:Platform=x64 -- --ffmpeg-check "$exe"
+      - name: Native Windows and VLC audio offsets, gaps and VFR
+        if: always() && !cancelled()
+        timeout-minutes: 3
+        run: dotnet run --project tests/VideoAssembly.SelfCheck -c Release -p:Platform=x64 -- --sync-check
       - name: Windows telemetry smoke and soak harness build
         if: always() && !cancelled()
         shell: pwsh
