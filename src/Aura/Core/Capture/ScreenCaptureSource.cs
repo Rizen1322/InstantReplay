@@ -28,6 +28,7 @@ internal sealed class ScreenCaptureSource : IScreenCapture
     public int Height => _inner.Height;
     public long FramesReceived => _inner.FramesReceived;
     public long FramesAccepted => _inner.FramesAccepted;
+    public CaptureActivity Activity => _inner.Activity;
     public long InvalidCursorShapes => _inner.InvalidCursorShapes;
     public event Action<CapturedSurface>? FrameArrived
     {

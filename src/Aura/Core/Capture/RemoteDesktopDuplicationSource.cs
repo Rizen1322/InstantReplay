@@ -34,6 +34,16 @@ internal sealed class RemoteDesktopDuplicationSource : IScreenCapture
     private volatile bool _stuck;
     private long _generation;
     private long _framesReceived;
+    private long _hostNoSlot = -1;
+    // Только локальная копия. UI не читает отображение воркера одновременно с Dispose.
+    public CaptureActivity Activity
+    {
+        get
+        {
+            long value = Interlocked.Read(ref _hostNoSlot);
+            return value >= 0 ? new(HostNoSlot: value) : default;
+        }
+    }
     private long _framesAccepted;
     private EventWaitHandle? _stopEvent;
     private ID3D11Device? _device;
@@ -138,6 +148,7 @@ internal sealed class RemoteDesktopDuplicationSource : IScreenCapture
             CaptureDiagnosticsSnapshot? relayed = _session.ReadRelayedDiagnostics(now);
             if (relayed is { } snapshot)
             {
+                Interlocked.Exchange(ref _hostNoSlot, _session.ReadDroppedFrames());
                 long lastProgress = snapshot.LastLoopProgressQpc;
                 double stalled = (now - lastProgress) / (double)Stopwatch.Frequency;
                 var verdict = watchdog.Observe(new DdaProgressSample(
@@ -515,6 +526,7 @@ internal sealed class CaptureHostSession : IDisposable
     public ID3D11Texture2D SlotTexture(int slot) => _slots[slot];
     public long LastProcessedSequence(int slot) => _lastProcessed[slot];
     public void MarkProcessed(int slot, long sequence) => _lastProcessed[slot] = sequence;
+    public long ReadDroppedFrames() => _control.ReadLong(CaptureHostProtocol.OffDroppedFrames);
     public long ReadSlotSequence(int slot) => _control.ReadSlotLong(slot, CaptureHostProtocol.SlotOffSequence);
     public long ReadSlotTimestamp(int slot) => _control.ReadSlotLong(slot, CaptureHostProtocol.SlotOffTimestamp);
     public long ReadSlotPublishedFence(int slot) => _control.ReadSlotLong(slot, CaptureHostProtocol.SlotOffPublishedFence);

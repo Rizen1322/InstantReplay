@@ -20,6 +20,7 @@ internal interface IScreenCapture : IDisposable
     long FramesReceived { get; }
     /// <summary>Сколько прошло фильтр и ушло в конвейер.</summary>
     long FramesAccepted { get; }
+    CaptureActivity Activity => default;
     long InvalidCursorShapes { get; }
 
     /// <summary>Кадр BGRA в VRAM, валидный только во время обработчика.</summary>

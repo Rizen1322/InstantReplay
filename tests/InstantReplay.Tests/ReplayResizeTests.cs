@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Aura.Core.Buffering;
+using Aura.Core.Engine;
 using Xunit;
 
 namespace InstantReplay.Tests;
@@ -7,6 +8,55 @@ namespace InstantReplay.Tests;
 public sealed class ReplayResizeTests
 {
     private const long Second = TimeSpan.TicksPerSecond;
+
+    [Fact]
+    public void Availability_requires_a_decodable_start_and_excludes_bytes_held_by_saved_clips()
+    {
+        var buffer = new ReplayVideoBuffer((capacity, _) => new TestArena(capacity)) { MaxDurationTicks = 10 * Second };
+        ReplayAvailability Current(bool format) => ReplayAvailability.From(buffer.CurrentWindow, format, 30);
+        try
+        {
+            buffer.Allocate(1_000_000, 10, "test");
+            buffer.Add(Frame(0)); // Not a key
+            Assert.True(Current(true).WaitingForKey);
+            Assert.False(Current(true).CanSave(30));
+            buffer.Add(Frame(1));
+            Assert.False(Current(false).CanSave(30));
+            Assert.True(Current(true).CanSave(30));
+            Assert.Equal(TimeSpan.Zero, Current(true).Available);
+            buffer.Add(Frame(2));
+            Assert.Equal(TimeSpan.FromSeconds(1), Current(true).Available);
+            Assert.Equal(TimeSpan.FromSeconds(10), Current(true).Limit);
+            using var saved = buffer.PinReplay(Second, long.MaxValue, out long token);
+            try
+            {
+                buffer.CommitReplay(token);
+                Assert.True(buffer.TotalBytes > 0);
+                Assert.False(Current(true).CanSave(30));
+                Assert.Equal(2, saved.Count);
+            }
+            finally { buffer.ReleaseSnapshot(token); }
+        }
+        finally { buffer.Release(); }
+    }
+
+    [Fact]
+    public void A_rescued_part_has_its_own_time_window_and_is_not_added_to_the_timeline()
+    {
+        var ring = new ReplayVideoBuffer.Window(12 * Second, 15 * Second, true, false, true);
+        var both = ReplayAvailability.From(ring, true, 60, 27, 31 * Second);
+        Assert.Equal(TimeSpan.FromSeconds(12), both.Available);
+        Assert.True(both.OnDisk);
+        Assert.True(both.IncludesEarlier(60));
+        Assert.False(both.IncludesEarlier(30));
+        Assert.True(both.CanSave(30));
+        var only = ReplayAvailability.From(default, false, 60, 27, 31 * Second);
+        Assert.True(only.CanSave(60));
+        Assert.False(only.CanSave(30));
+        Assert.Equal(TimeSpan.Zero, only.Available);
+        Assert.True((only with { EarlierAge = 60 * Second }).CanSave(60));
+        Assert.False((only with { EarlierAge = 60 * Second + 1 }).CanSave(60));
+    }
 
     private static EncodedFrame Frame(byte value) => new([value], 0, 1, value * Second, Second, value == 1);
 

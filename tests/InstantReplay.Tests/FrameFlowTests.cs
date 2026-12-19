@@ -1,3 +1,4 @@
+using Aura.Core.Capture;
 using Aura.Core.Engine;
 using Xunit;
 
@@ -5,6 +6,39 @@ namespace InstantReplay.Tests;
 
 public sealed class FrameFlowTests
 {
+    [Fact]
+    public void Dda_updates_and_pointer_events_do_not_count_as_dropped_packets()
+    {
+        var counter = new DdaUpdateCounters();
+        foreach (uint n in new uint[] { 0, 1, 2, 5, 0, 1 }) counter.Observe(n);
+        var data = counter.Snapshot;
+        Assert.Equal(2, data.PointerOnly);
+        Assert.Equal(5, data.AdditionalUpdates);
+        Assert.Null(data.Superseded);
+        Assert.False(new FrameFlow { Activity = data }.CapturePressure);
+        counter.Reset();
+        Assert.Equal(0, counter.Snapshot.PointerOnly);
+        Assert.Null(counter.Snapshot.Since(data).AdditionalUpdates);
+    }
+
+    [Fact]
+    public void Wgc_superseded_and_host_ring_exhaustion_remain_distinct()
+    {
+        var wgc = new FrameFlow { Activity = new(Superseded: 18) };
+        var start = wgc with { Activity = new(Superseded: 11) };
+        var interval = wgc.Since(start)!.Value;
+        Assert.Contains("WGC", interval.Details);
+        Assert.Equal(7, interval.Activity.Superseded);
+        Assert.Null(interval.Activity.HostNoSlot);
+        Assert.False(interval.CapturePressure);
+        var host = new FrameFlow { Activity = new(HostNoSlot: 8) };
+        Assert.Null(host.Since(default)!.Value.Activity.HostNoSlot);
+        var delta = host.Since(new FrameFlow { Activity = new(HostNoSlot: 5) })!.Value;
+        Assert.True(delta.CapturePressure);
+        Assert.Equal("нет слота DDA 3", delta.CaptureNote);
+        Assert.Equal(0, delta.Dropped);
+    }
+
     [Fact]
     public void Unavailable_gpu_counter_is_different_from_a_measured_idle_engine()
     {

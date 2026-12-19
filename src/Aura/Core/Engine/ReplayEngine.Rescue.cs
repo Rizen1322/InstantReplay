@@ -40,6 +40,20 @@ public sealed partial class ReplayEngine
     private readonly object _rescueSync = new();
     private RescuedPart? _rescued;
 
+    internal ReplayAvailability AvailableReplay
+    {
+        get
+        {
+            // Для UI читаем только неизменяемые числа, без доступа к данным
+            // снимка и без ожидания смены арены под _rescueSync. При сохранении
+            // состояние проверяется повторно под замком.
+            var part = Volatile.Read(ref _rescued);
+            bool hasFormat = _bufferSequenceHeader is not null || _bufferCodec == VideoCodec.AV1;
+            return ReplayAvailability.From(_videoBuffer.CurrentWindow, hasFormat, _settings.Current.ReplayLengthSeconds,
+                part?.Seconds ?? 0, part is null ? 0 : NowTicks() - part.EndTicks);
+        }
+    }
+
     private static long NowTicks() =>
         (long)(System.Diagnostics.Stopwatch.GetTimestamp() * (10_000_000.0 / System.Diagnostics.Stopwatch.Frequency));
 
@@ -96,7 +110,7 @@ public sealed partial class ReplayEngine
     {
         lock (_rescueSync)
         {
-            if (_rescued is not { } part || NowTicks() - part.EndTicks > windowTicks) return null;
+            if (_rescued is not { } part || !ReplayAvailability.WithinWindow(NowTicks() - part.EndTicks, windowTicks)) return null;
             _rescued = null;
             return part;
         }
@@ -137,7 +151,7 @@ public sealed partial class ReplayEngine
         {
             if (_rescued is null) return;
             long window = TimeSpan.FromSeconds(_settings.Current.ReplayLengthSeconds).Ticks;
-            if (force || NowTicks() - _rescued.EndTicks > window)
+            if (force || !ReplayAvailability.WithinWindow(NowTicks() - _rescued.EndTicks, window))
             {
                 expired = _rescued;
                 _rescued = null;

@@ -233,28 +233,30 @@ public sealed class ReplayVideoBuffer
         return -1;
     }
 
+    internal readonly record struct Window(long Duration, long Limit, bool HasKey, bool WaitingForKey, bool OnDisk);
+
     /// <summary>
-    /// Сколько повтора реально СОХРАНИТСЯ, тики.
-    ///
-    /// Считается от первого КЛЮЧЕВОГО кадра и обрезается настройкой: буфер
-    /// намеренно держит запас сверх заказанного, но сохранить эти секунды нельзя —
-    /// снимок режется по keyframe.
+    /// Оценка доступного интервала по DTS от первого ключевого кадра. В файле
+    /// возможен запас до границы GOP. Один ключевой кадр уже можно сохранить
+    /// даже при интервале в ноль секунд. Снимки на диске могут удерживать байты,
+    /// когда в текущем повторе уже нет ни одного кадра.
     /// </summary>
-    public long BufferedDurationTicks
+    internal Window CurrentWindow
     {
         get
         {
             lock (_sync)
             {
-                if (_ringCount == 0) return 0;
                 int first = FirstKeyframeIndex();
-                if (first < 0) return 0;
-
-                long span = At(_ringCount - 1).DtsTicks - At(first).DtsTicks;
-                return MaxDurationTicks > 0 ? Math.Min(span, MaxDurationTicks) : span;
+                long limit = MaxDurationTicks;
+                long span = first < 0 ? 0 : Math.Max(0, At(_ringCount - 1).DtsTicks - At(first).DtsTicks);
+                return new(limit > 0 ? Math.Min(span, limit) : span, limit, first >= 0, _awaitKeyframe,
+                    _storage?.OnDisk == true);
             }
         }
     }
+
+    public long BufferedDurationTicks => CurrentWindow.Duration;
 
     /// <summary>
     /// Задать арену под длительность и битрейт из настроек. Вызывается при старте

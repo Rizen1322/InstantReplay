@@ -366,9 +366,12 @@ public partial class SystemPage : PageBase
         Show("Оперативка", Core.Storage.ByteSize.Format(ram), "", "занято приложением", ram);
 
         long buffer = Services.Engine.BufferedBytes + Services.Engine.BufferedAudioBytes;
-        int buffered = (int)Services.Engine.BufferedDuration.TotalSeconds;
+        var window = Services.Engine.AvailableReplay;
+        string medium = window.OnDisk ? "диск" : "память";
         Show("Буфер", Core.Storage.ByteSize.Format(buffer), "",
-             $"в памяти, {Clock(buffered)} из {Clock(s.ReplayLengthSeconds)}", buffer);
+             Services.Engine.ReplayBufferAvailable
+                 ? $"{medium}, {Clock((int)window.Available.TotalSeconds)} из {Clock((int)window.Limit.TotalSeconds)}"
+                 : "запись без повтора", buffer, details: Services.Engine.ReplayBufferAvailable ? window.Details : null);
 
         Show("Процессор", $"{cpuPercent:0.#}".Replace('.', ','), "%",
              $"от всех {Environment.ProcessorCount} потоков", cpuPercent);

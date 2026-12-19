@@ -36,6 +36,8 @@ internal sealed class WgcCaptureSession : IScreenCapture
     /// <summary>Отбор по сетке слотов (эксперимент AURA_CAPTURE_GATE=1); null — по времени.</summary>
     private Encoding.CaptureSlotGate? _slotGate;
     private long _framesReceived;
+    private long _superseded;
+    public CaptureActivity Activity => new(Superseded: Interlocked.Read(ref _superseded));
     private long _framesAccepted;
     private int _callbacksInFlight;
     private int _closedReported;
@@ -106,6 +108,7 @@ internal sealed class WgcCaptureSession : IScreenCapture
             _lastAcceptedTicks = 0;
             _slotGate = Encoding.CaptureGate.UsesSlotGate && targetFps > 0 ? new Encoding.CaptureSlotGate(targetFps, Encoding.CaptureGate.PerSlot) : null;
             Interlocked.Exchange(ref _framesReceived, 0);
+            Interlocked.Exchange(ref _superseded, 0);
             Interlocked.Exchange(ref _framesAccepted, 0);
             Interlocked.Exchange(ref _closedReported, 0);
 
@@ -354,6 +357,7 @@ internal sealed class WgcCaptureSession : IScreenCapture
                 var older = current;
                 current = newer;
                 older.Dispose();
+                Interlocked.Increment(ref _superseded);
                 Interlocked.Increment(ref _framesReceived);
             }
             return current;

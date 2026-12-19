@@ -191,7 +191,8 @@ public sealed partial class ReplayEngine : IDisposable
             return new(pipeline.Id, capture?.FramesReceived ?? 0, capture?.FramesAccepted ?? 0,
                 e?.FramesEncoded ?? 0, e?.FramesDroppedRealQueue ?? 0, e?.FramesDuplicated ?? 0,
                 pipeline.FrameBroker?.FramesDroppedNoSlot ?? 0, e?.FramesSkippedBeforeConvert ?? 0,
-                e?.FramesSkippedSameSlot ?? 0, e?.FramesDroppedLate ?? 0, e?.FramesDroppedNoSlot ?? 0);
+                e?.FramesSkippedSameSlot ?? 0, e?.FramesDroppedLate ?? 0, e?.FramesDroppedNoSlot ?? 0,
+                capture?.Activity ?? default);
         }
     }
 

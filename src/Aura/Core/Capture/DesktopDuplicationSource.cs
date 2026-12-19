@@ -33,6 +33,8 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
     public long FramesAccepted => Interlocked.Read(ref _framesAccepted);
     public long InvalidCursorShapes => Interlocked.Read(ref _invalidCursorShapes);
     private long _framesReceived, _framesAccepted;
+    private readonly DdaUpdateCounters _updates = new();
+    public CaptureActivity Activity => _updates.Snapshot;
     private long _invalidCursorShapes;
 
     public event Action<CapturedSurface>? FrameArrived;
@@ -298,6 +300,7 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
             _cursorValidationWarnings.Clear();
             Interlocked.Exchange(ref _framesReceived, 0);
             Interlocked.Exchange(ref _framesAccepted, 0);
+            _updates.Reset();
             Interlocked.Exchange(ref _invalidCursorShapes, 0);
 
             CreateDeviceAndDuplication();
@@ -705,6 +708,7 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
                 // DiscardStaleFirstFrame, а окно в 2 с нужно только для счёта шторма.
                 if (!DdaLifecycleMonitor.PublishesFrames(_lifecycle.ObserveUsefulFrame(LifecycleNow())))
                     continue;
+                _updates.Observe(frameInfo.AccumulatedFrames);
                 // AccumulatedFrames == 0 — обновился только курсор, картинка та же.
                 // Но ПЕРВЫЙ кадр после старта отдаём всегда: на статичном экране
                 // (типичная ситуация при скриншоте) система иначе не присылает ни

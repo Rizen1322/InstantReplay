@@ -133,6 +133,8 @@ internal static class CaptureHostServer
                     if (loop.Stopped) break;
                     if (stop.WaitOne(100)) break;
                     if (parent.HasExited) break;
+                    // Не ждём остановки воркера, иначе потерь нет в текущем интервале.
+                    control.WriteLong(CaptureHostProtocol.OffDroppedFrames, loop.DroppedFrames);
                     if (source.TryGetDiagnostics(out CaptureDiagnosticsSnapshot snapshot))
                     {
                         control.WriteLong(CaptureHostProtocol.OffHeartbeatQpc, Stopwatch.GetTimestamp());

@@ -26,6 +26,7 @@ public sealed partial class ReplayEngine
     private readonly object _statsSync = new();
     private long _lastNoSlot;
     private long _lastLate;
+    private CaptureActivity? _lastActivity;
 
     // Раз в минуту — здоровье конвейера в лог: по этим цифрам видно, ГДЕ теряются
     // кадры (дропы очереди = не успевает энкодер; низкий submit = не успевает захват).
@@ -43,10 +44,17 @@ public sealed partial class ReplayEngine
             _lastSuppressedDuplicates = _lastDuplicated = _lastReceived = _lastAccepted = 0;
         _lastRequests = _lastPacerBlocked = _lastSkippedBeforeConvert = _lastSkippedSameSlot = 0;
         _lastNoSlot = _lastLate = _lastProcessed = 0;
+        _lastActivity = null;
         _statsWindowStart = DateTime.UtcNow;
         // Счётчики загрузки GPU заводим сразу: первое значение появится к первой минуте
-        if (_pipeline.Capture is { } source && VideoEncoder.AdapterLuidOf(source.D3DDevice) is long luid)
-            _gpuLoad ??= new Hardware.GpuEngineLoad(luid);
+        // Не смешиваем разные адаптеры или интервал с остановленным захватом.
+        var load = _pipeline.Capture is { } source && VideoEncoder.AdapterLuidOf(source.D3DDevice) is long luid
+            ? new Hardware.GpuEngineLoad(luid) : null;
+        lock (_statsSync)
+        {
+            _gpuLoad?.Dispose();
+            _gpuLoad = load;
+        }
         _statsTimer?.Dispose();
         _statsTimer = new System.Threading.Timer(_ => { Capture.ProcessQos.Ensure(); DumpStats("за минуту"); },
             null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
@@ -128,7 +136,17 @@ public sealed partial class ReplayEngine
 
         // fps по каждой стадии: сразу видно, кто именно не дотягивает до настроенного.
         long processed = Interlocked.Read(ref _pipeline.FramesProcessed);
-        string captureName = _captureBackend == CaptureBackend.Wgc ? "WGC" : "DDA";
+        string captureName = _captureBackend switch
+        {
+            CaptureBackend.Wgc => "WGC",
+            CaptureBackend.DesktopDuplication => cap is RemoteDesktopDuplicationSource ? "DDA-host" : "DDA",
+            _ => _captureBackend.ToString()
+        };
+        var activity = cap?.Activity ?? default;
+        var activityWindow = _lastActivity is { } previous ? activity.Since(previous) : activity;
+        _lastActivity = activity;
+        long peakInFlight = Interlocked.Exchange(ref enc.MaxInFlight, 0);
+        string encoder = enc.SessionInfo?.Label ?? enc.EncoderName;
         Log.Info("Engine", $"Конвейер {label} ({seconds:F0} с): {captureName} {rcv - _lastReceived}/{acc - _lastAccepted} " +
             $"(получено/принято), захвачено {s - _lastSubmitted}, " +
             $"дубликатов {dup - _lastDuplicated}, закодировано {e - _lastEncoded}, " +
@@ -137,9 +155,10 @@ public sealed partial class ReplayEngine
             $"{suppressedDuplicates - _lastSuppressedDuplicates} " +
             $"(буфер {(int)BufferedDuration.TotalSeconds} сек) | " +
             $"fps: {captureName} {(rcv - _lastReceived) / seconds:F1}, подано {(s - _lastSubmitted + dup - _lastDuplicated) / seconds:F1}, " +
-            $"закодировано {(e - _lastEncoded) / seconds:F1}, обработано {(processed - _lastProcessed) / seconds:F1}, запросов MFT {(req - _lastRequests) / seconds:F1}" +
-            $", пресет {enc.QualityPreset}, кадров внутри MFT до {Interlocked.Exchange(ref enc.MaxInFlight, 0)}" +
-            (blocked > _lastPacerBlocked ? $"; пейсер молчал {blocked - _lastPacerBlocked} раз (давление очереди/MFT)" : "") +
+            $"закодировано {(e - _lastEncoded) / seconds:F1}, обработано {(processed - _lastProcessed) / seconds:F1}, запросов входа {(req - _lastRequests) / seconds:F1}" +
+            $", {encoder}, кадров в работе за интервал до {peakInFlight}" +
+            (activityWindow.Details is { Length: > 0 } details ? " " + details : "") +
+            (blocked > _lastPacerBlocked ? $"; пейсер молчал {blocked - _lastPacerBlocked} раз (давление очереди)" : "") +
             (skipped > _lastSkippedBeforeConvert
                 ? $"; не преобразовано на забитой очереди {skipped - _lastSkippedBeforeConvert}"
                 : "") +
@@ -159,9 +178,8 @@ public sealed partial class ReplayEngine
         _lastNoSlot = enc.FramesDroppedNoSlot;
         _lastLate = enc.FramesDroppedLate;
 
-        // Видеопамять: превышение бюджета означает вытеснение текстур в оперативную
-        // память через шину, и тогда застревает всё, что трогает GPU — и захват, и
-        // кодирование разом. По одним лишь fps эту причину от прочих не отличить.
+        // Превышение бюджета DXGI повышает риск вытеснения. Этого счётчика
+        // недостаточно, чтобы подтвердить причину пропуска кадров.
         if (cap is not null && GpuInfo.Usage(cap.D3DDevice) is { } vram)
         {
             string verdict = vram.UsedMb > vram.BudgetMb ? " — БЮДЖЕТ ПРЕВЫШЕН" : "";
@@ -184,14 +202,13 @@ public sealed partial class ReplayEngine
                            $"; адаптер захвата, все процессы: 3D {Percent(gpuLoad?.Graphics)}, Video Encode {Percent(gpuLoad?.Encode)}");
         AdviseHagsIfStarved(freezes, gpuLoad);
         if (submitLatency.Count > 0)
-            Log.Info("Engine", $"NVENC: отправка кадра {submitLatency}; до выхода {encodeLatency} " +
-                               "(с B-кадрами 30–50 мс это буферизация, не перегруз)" +
+            Log.Info("Engine", $"{encoder}, отправка кадра {submitLatency}, до выхода {encodeLatency}" +
                                (enc.NvencLoadLevel is { Length: > 0 } level ? $"; ступень «{level}»" : ""));
 
         if (enc.TakeNvencCallTimes() is { } calls && (calls.Copy.Count > 0 || calls.Map.Count > 0))
             Log.Info("Engine", $"NVENC на CPU, ожидание замка устройства {calls.DeviceWait}, " +
                                $"CopyResource {calls.Copy}, nvEncMapInputResource {calls.Map}, " +
-                               $"nvEncEncodePicture {calls.Picture}, пик кадров в работе за сеанс {enc.MaxInFlight}");
+                               $"nvEncEncodePicture {calls.Picture}");
 
         string probe = Diagnostics.PipelineProbe.TakeReport();
         if (probe.Length > 0) Log.Info("Engine", probe);

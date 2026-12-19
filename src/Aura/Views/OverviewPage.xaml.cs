@@ -106,18 +106,21 @@ public partial class OverviewPage : PageBase
         bool on = engine.ReplayActive;
         bool blocked = engine.CaptureBlocked;
         var s = Services.Settings.Current;
-        bool canSave = engine.ReplayBufferAvailable;
+        var window = engine.AvailableReplay;
+        bool canSave = engine.ReplayBufferAvailable && window.CanSave(s.ReplayLengthSeconds);
 
         Master.IsChecked = on;
         bool busy = App.EngineCommandPending;
-        Master.IsEnabled = !busy;
+        Master.IsEnabled = !busy && !blocked;
         BlockedBanner.Visibility = blocked ? Visibility.Visible : Visibility.Collapsed;
+        string prompt = canSave ? "Накопленный повтор можно сохранить. " : "";
         BlockedText.Text = blocked
-            ? (engine.CaptureBlockedReason is { Length: > 0 } reason
-                ? $"Накопленный повтор можно сохранить. Для продолжения перезапустите Aura. Причина: {reason}"
-                : "Накопленный повтор можно сохранить. Для продолжения перезапустите Aura.")
+            ? prompt + "Для продолжения перезапустите Aura." +
+              (engine.CaptureBlockedReason is { Length: > 0 } reason ? $" Причина: {reason}" : "")
             : "";
-        var buffered = engine.BufferedDuration;
+        var buffered = engine.ReplayBufferAvailable ? window.Available : TimeSpan.Zero;
+        string? hint = engine.ReplayBufferAvailable ? window.Details : null;
+        BufferTime.ToolTip = BufferOf.ToolTip = SaveButton.ToolTip = hint;
         // Запись в файл без повтора: крупное время — сколько идёт запись, без
         // «из 3:00». Предел повтора к записи отношения не имеет и только путал.
         bool recordingOnly = engine.IsRecordingToFile && !on;
@@ -131,7 +134,10 @@ public partial class OverviewPage : PageBase
         else
         {
             BufferTime.Text = Format(buffered);
-            BufferOf.Text = $"из {Format(TimeSpan.FromSeconds(s.ReplayLengthSeconds))}";
+            var limit = engine.ReplayBufferAvailable ? window.Limit : TimeSpan.FromSeconds(s.ReplayLengthSeconds);
+            BufferOf.Text = engine.ReplayBufferAvailable && window.IncludesEarlier(s.ReplayLengthSeconds)
+                ? $"из {Format(limit)} + {Format(TimeSpan.FromSeconds(window.EarlierSeconds))}"
+                : $"из {Format(limit)}";
             BufferTime.Foreground = (Brush)FindResource(on ? "TxBrush" : "Tx3Brush");
         }
         // Лента и выделение — про буфер повтора; при записи без повтора их нет
@@ -148,13 +154,13 @@ public partial class OverviewPage : PageBase
         // Сохранить накопленный повтор можно и в терминальной блокировке —
         // для этого она и существует. В Running это привычное поведение.
         SaveButton.IsEnabled = canSave && !busy;
-        Save30.IsEnabled = canSave && !busy;
+        Save30.IsEnabled = engine.ReplayBufferAvailable && window.CanSave(30) && !busy;
 
         bool recording = engine.IsRecordingToFile;
         RecordLabel.Text = busy ? "Подождите…" : recording ? "Стоп" : "Запись";
         RecordDot.Fill = (Brush)FindResource(recording ? "TxBrush" : "RecBrush");
         // Запись в файл не требует включённого повтора: конвейер поднимется сам
-        RecordButton.IsEnabled = !busy;
+        RecordButton.IsEnabled = !busy && (!blocked || recording);
 
         // Живой кадр нужен, пока работает захват, а не только повтор: запись в
         // файл без повтора тоже поднимает захват, и картинка должна быть видна.
@@ -164,7 +170,7 @@ public partial class OverviewPage : PageBase
         FrameIdle.Visibility = capturing && FrameImage.Background is ImageBrush ? Visibility.Collapsed : Visibility.Visible;
         IdleTitle.Text = blocked ? "Захват не восстановился"
                        : capturing ? "Жду кадр" : "Повтор выключен";
-        IdleSub.Text = blocked ? "Повтор до сбоя можно сохранить кнопкой ниже"
+        IdleSub.Text = blocked ? (canSave ? "Повтор до сбоя можно сохранить кнопкой ниже" : "Для продолжения перезапустите Aura")
                      : capturing ? "Картинка появится через пару секунд"
                      : "Включи, чтобы не упустить момент";
         if (!capturing) FrameImage.Background = null;
@@ -264,7 +270,7 @@ public partial class OverviewPage : PageBase
     /// <summary>Сколько секунд выделено на ленте (от начала выделения до «сейчас»).</summary>
     private int PickSeconds()
     {
-        double total = Services.Engine.BufferedDuration.TotalSeconds;
+        double total = Services.Engine.ReplayBufferAvailable ? Services.Engine.AvailableReplay.Available.TotalSeconds : 0;
         return (int)Math.Round(total * (1 - _pickStart));
     }
 

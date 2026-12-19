@@ -48,6 +48,8 @@
     <Compile Include="..\..\src\Aura\Core\Encoding\NvencSession.cs" Link="App\NvencSession.cs" />
     <Compile Include="..\..\src\Aura\Core\Encoding\EncoderSessionInfo.cs" Link="App\EncoderSessionInfo.cs" />
     <Compile Include="..\..\src\Aura\Core\Hardware\GpuEngineLoad.cs" Link="App\GpuEngineLoad.cs" />
+    <Compile Include="..\..\src\Aura\Core\Capture\CaptureActivity.cs" Link="App\CaptureActivity.cs" />
+    <Compile Include="..\..\src\Aura\Core\Engine\ReplayAvailability.cs" Link="App\ReplayAvailability.cs" />
     <Compile Include="..\..\src\Aura\Core\Engine\FrameFlow.cs" Link="App\FrameFlow.cs" />
     <Compile Include="..\..\src\Aura\Core\Buffering\ReplayVideoBuffer.cs" Link="App\ReplayVideoBuffer.cs" />
     <Compile Include="..\..\src\Aura\Core\Buffering\ArenaStorage.cs" Link="App\ArenaStorage.cs" />
