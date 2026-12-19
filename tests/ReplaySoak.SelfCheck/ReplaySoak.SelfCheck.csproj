@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <CoreDir>../../src/Aura/Core</CoreDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(CoreDir)/Buffering/*.cs" />
+    <Compile Include="$(CoreDir)/Logging/Log.cs" />
+    <Compile Include="$(CoreDir)/Saving/Mp4/*.cs" />
+    <Compile Include="$(CoreDir)/Saving/ManualRecorder.cs" />
+    <Compile Include="$(CoreDir)/Saving/ReplaySaver.cs" />
+    <Compile Include="$(CoreDir)/Settings/AppSettings.cs" />
+    <Compile Include="$(CoreDir)/Storage/ByteSize.cs" />
+    <Compile Include="$(CoreDir)/Storage/DiskSpace.cs" />
+    <Compile Include="$(CoreDir)/Storage/FileNaming.cs" />
+  </ItemGroup>
+</Project>

@@ -35,13 +35,19 @@ jobs:
             Write-Host "PASS failed-input startup $($timer.ElapsedMilliseconds) ms exit $($probe.ExitCode)"
           }
           $log = Get-ChildItem $env:AURA_LOG_DIR -Filter '*.log' | Get-Content
-          if (!($log -match 'SelfTest') -or ($log -match '\[(Engine|Capture|Audio|Update|App)\]')) { throw 'Unexpected normal startup.' }
+          # Log.Init emits one [App] banner even for subprocesses. No other startup tags are expected.
+          $entries = @($log -match '^\d\d:\d\d:\d\d\.\d{3} \[\w+\] \[')
+          $failures = @($entries -match '\[ERR\] \[SelfTest\]')
+          $unexpected = @($entries -notmatch '\[ERR\] \[SelfTest\]|\[INF\] \[App\] ===== Instant Replay .+ PID \d+ =====')
+          if ($failures.Count -ne $cases.Count -or $unexpected.Count) { $entries; throw 'Unexpected normal startup or missing diagnostic.' }
+          Write-Host "PASS: CLI diagnostic stopped before the normal application path."
       - name: Check packaged FFmpeg filters and muxers
         shell: pwsh
         run: |
           tools/ffmpeg/ffmpeg.exe -hide_banner -h filter=alimiter
           tools/ffmpeg/ffmpeg.exe -hide_banner -muxers
       - name: Synthetic lifecycle
+        if: always() && !cancelled()
         run: dotnet run --project tests/Lifecycle.SelfCheck -c Release -p:Platform=x64
       - name: Synthetic AAC mixdown
         if: always() && !cancelled()
@@ -63,3 +69,13 @@ jobs:
           if ($LASTEXITCODE) { throw 'Failed to set test owner.' }
           if ((Get-FileHash $exe).Hash -ne 'B145404C349D50BC4336B85D694E064D25B5635B3C32D10DDBD8941D0A427D60') { throw 'Unexpected FFmpeg binary.' }
           dotnet run --project tests/VideoAssembly.SelfCheck -c Release -p:Platform=x64 -- --ffmpeg-check "$exe"
+      - name: Windows telemetry smoke and soak harness build
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          $csv = Join-Path $env:RUNNER_TEMP ("telemetry-" + [guid]::NewGuid().ToString("N") + ".csv")
+          ./tests/ReplaySoak.SelfCheck/Measure-Aura.ps1 -ProcessId $PID -OutputPath $csv -Seconds 3
+          $sample = Import-Csv $csv | Select-Object -First 1
+          if ($sample.pid -ne $PID -or [long]$sample.rss_bytes -le 0 -or [int]$sample.handles -le 0) { throw 'Missing process counters.' }
+          Write-Host 'PASS: Windows process counters on synthetic runner'
+          dotnet build tests/ReplaySoak.SelfCheck -c Release --nologo
