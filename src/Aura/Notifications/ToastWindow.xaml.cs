@@ -146,10 +146,12 @@ public partial class ToastWindow : Window
     {
         var tint = Tint(content).Color;
         TitleText.Text = busy ? content.BusyTitle! : content.Title;
-        CancelButton.Visibility = busy && CancelAction is not null ? Visibility.Visible : Visibility.Collapsed;
+        bool showCancel = busy && CancelAction is not null;
+        CancelButton.Visibility = showCancel ? Visibility.Visible : Visibility.Collapsed;
         SubText.Text = busy && CancelAction is null ? "секунду…" : content.Subtitle;
         SubText.Visibility = string.IsNullOrWhiteSpace(SubText.Text) ? Visibility.Collapsed : Visibility.Visible;
         TitleText.FontSize = SubText.Visibility == Visibility.Visible ? 13 : 13.5;
+        HintText.Visibility = showCancel ? Visibility.Collapsed : Visibility.Visible;
         HintText.Text = busy ? "" : content.Hint ?? "";
 
         // Цвет события на значке и полоске, подложка значка того же цвета, но
