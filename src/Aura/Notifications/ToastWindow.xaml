@@ -27,7 +27,7 @@
                 </TransformGroup>
             </Border.RenderTransform>
 
-            <Grid ClipToBounds="False">
+            <Grid x:Name="CardContent" SizeChanged="CardContentSizeChanged">
                 <Grid x:Name="Body" Margin="10,10,14,12">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
@@ -101,8 +101,7 @@
                 </Grid>
 
                 <!-- Полоска времени показа: по нижнему краю карточки, цветом события -->
-                <Border x:Name="LifeTrack" Height="2" VerticalAlignment="Bottom" Margin="1,0,1,0"
-                        CornerRadius="0,0,13,13" ClipToBounds="True" Opacity="0">
+                <Border x:Name="LifeTrack" Height="2" VerticalAlignment="Bottom" Opacity="0">
                     <Border x:Name="Life" Background="#32D74B" RenderTransformOrigin="0,0.5">
                         <Border.RenderTransform>
                             <ScaleTransform x:Name="LifeScale" ScaleX="1"/>

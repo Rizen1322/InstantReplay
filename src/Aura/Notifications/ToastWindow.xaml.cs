@@ -42,6 +42,13 @@ public partial class ToastWindow : Window
 
     public Action? CancelAction { get; init; }
 
+    private void CardContentSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        // ClipToBounds у Border режет только по прямоугольнику, поэтому полоска
+        // времени вылезала за скругление карточки. Внутренний радиус: 14 - 1.
+        CardContent.Clip = new RectangleGeometry(new Rect(0, 0, e.NewSize.Width, e.NewSize.Height), 13, 13);
+    }
+
     private void CancelClick(object sender, RoutedEventArgs e)
     {
         if (CancelAction is null || CancelButton.Visibility != Visibility.Visible) return;
