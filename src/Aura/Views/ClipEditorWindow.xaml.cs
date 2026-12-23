@@ -30,23 +30,8 @@ public partial class ClipEditorWindow : Window
     private VlcMediaPlayer? _player;
     private VlcMedia? _media;
     private int[] _audioTrackIds = [];
-    /// <summary>
-    /// Идентификатор сведённой дорожки «игра + микрофон» внутри ОСНОВНОГО плеера.
-    ///
-    /// Раньше под неё запускался второй плеер LibVLC и его подгоняли к первому
-    /// вызовами Time/Pause/Play из потока окна плюс таймером каждые полсекунды. Это и
-    /// вешало редактор при выборе «Игра + микрофон»: вызов LibVLC из потока окна
-    /// ждёт внутренний поток LibVLC, а тот, в свою очередь, ждёт очередь сообщений
-    /// того же окна (VideoView — это HWND), и оба стоят. Плюс два плеера разом
-    /// открывали одно звуковое устройство.
-    ///
-    /// Теперь сведённый M4A — дополнительная дорожка основного плеера. Подключается
-    /// он к ФАЙЛУ до воспроизведения (Media.AddSlave), а не на лету
-    /// (MediaPlayer.AddSlave), и разница проверена замером через перехват звука:
-    /// у дорожки, добавленной на лету, перемотка на паузе уводила видео вперёд
-    /// примерно на двадцать секунд. У подключённой к файлу перемотка на паузе и во
-    /// время воспроизведения работает верно и со звуком.
-    /// </summary>
+    // Общий MP4 с отдельной дорожкой «Вместе» для точной перемотки в одном плеере.
+    private PreviewMixInput? _mixInput;
     private int? _mixTrackId;
 
     /// <summary>Файл уже переоткрыт вместе со сведённым звуком.</summary>
@@ -140,6 +125,15 @@ public partial class ClipEditorWindow : Window
             Left = -30000, Top = -30000, ShowActivated = false
         };
         w._isMuted = true;
+        if (Environment.GetEnvironmentVariable("AURA_TEST_SCREEN") == "1")
+        {
+            w.Left = 10;
+            w.Top = 10;
+            w.Topmost = true;
+            w.Loaded += async (_, _) => await w.RunVisibleResumeTestAsync(outDir);
+            w.ShowDialog();
+            return;
+        }
         w.Loaded += async (_, _) =>
         {
             // Щелчок по шкале, пока файл ещё открывается
@@ -223,6 +217,53 @@ public partial class ClipEditorWindow : Window
         w.ShowDialog();
     }
 
+    // Сценарий с видимым окном для tests/EditorResume. Считываем изображение
+    // отдельно от контроллера, в том числе когда UI ждёт ответ LibVLC.
+    private async Task RunVisibleResumeTestAsync(string outDir)
+    {
+        using var log = new StreamWriter(Path.Combine(outDir, "actions.csv")) { AutoFlush = true };
+        void Mark(string action) => log.WriteLine(FormattableString.Invariant(
+            $"{Environment.TickCount64},{action},{LogicalSeconds:F6},{CurrentSeconds:F6}"));
+        try
+        {
+            for (int i = 0; i < 150 && (_player == null || _pauseOnFirstFrame || _durationSeconds <= 0); i++)
+                await Task.Delay(100);
+            await Task.Delay(500);
+            var center = Preview.PointToScreen(new Point(Preview.ActualWidth / 2, Preview.ActualHeight / 2));
+            var width = Math.Min(Preview.ActualWidth, Preview.ActualHeight * 16 / 9)
+                * VisualTreeHelper.GetDpi(Preview).DpiScaleX;
+            File.WriteAllText(Path.Combine(outDir, "screen.txt"), $"{(int)center.X} {(int)center.Y} {(int)width}");
+            await Task.Delay(500);
+            Mark($"mix-{_mixTrackId}-active-{_player?.AudioTrack}");
+            Seek(3);
+            await Task.Delay(1000);
+            TogglePlayback();
+            foreach (int steps in new[] { 8, -8, 3, -3, 15, -15 })
+            {
+                await Task.Delay(1250 + steps * 11);
+                TogglePlayback();
+                await Task.Delay(350);
+                Mark("pause");
+                for (int i = 0; i < Math.Abs(steps); i++)
+                {
+                    Step(steps > 0 ? CurrentFrameStep : -CurrentFrameStep);
+                    if (Math.Abs(steps) == 3) await Task.Delay(450);
+                }
+                for (int i = 0; i < 100 && (_readingStill || _pendingSeek != null); i++) await Task.Delay(50);
+                await Task.Delay(250);
+                Mark($"play{steps}");
+                TogglePlayback();
+                await Task.Delay(100);
+                Mark("after100");
+                await Task.Delay(400);
+                Mark("after500");
+            }
+            await Task.Delay(500);
+            Mark("end");
+        }
+        finally { Close(); }
+    }
+
     /// <summary>Снимок вёрстки: плеер не поднимаем, чтобы не играл звук.</summary>
     private bool _snapshotOnly;
 
@@ -261,7 +302,9 @@ public partial class ClipEditorWindow : Window
                 // работу над кадрами, и после частых перемоток картинка идёт кашей
                 var engine = new LibVLC("--no-video-title-show", "--quiet", "--aout=directsound",
                     "--audio-resampler=speex_resampler", "--no-avcodec-hurry-up");
-                var player = new VlcMediaPlayer(engine) { EnableHardwareDecoding = !_preferSoftwareDecoding };
+                // При возобновлении DXVA может вернуть старый кадр паузы даже после
+                // точного seek. Для предпросмотра в редакторе используем программный декодер.
+                var player = new VlcMediaPlayer(engine) { EnableHardwareDecoding = false };
                 // Keep this window's mute/volume independent of the montage's audio players.
                 if (!player.SetAudioOutput("directsound")) { player.Dispose(); engine.Dispose(); throw new InvalidOperationException("Не удалось открыть независимый вывод звука."); }
                 var media = CreateMedia(engine, startPaused: true);
@@ -278,6 +321,7 @@ public partial class ClipEditorWindow : Window
             _player.LengthChanged += Player_LengthChanged;
             _player.EncounteredError += Player_EncounteredError;
             _player.Playing += Player_Playing;
+            _player.TimeChanged += (_, e) => _clockSample = new(e.Time, System.Diagnostics.Stopwatch.GetTimestamp());
             _player.Paused += Player_Paused;
             _player.EndReached += Player_EndReached;
             Preview.MediaPlayer = _player;
@@ -303,8 +347,10 @@ public partial class ClipEditorWindow : Window
 
     private VlcMedia CreateMedia(LibVLC engine, bool startPaused, double? startSeconds = null, bool attachMix = false)
     {
-        var media = new VlcMedia(engine, new Uri(_item.FullPath));
-        if (attachMix && _mixedAudioPath is not null && File.Exists(_mixedAudioPath) &&
+        var media = attachMix && _mixInput != null
+            ? new VlcMedia(engine, _mixInput)
+            : new VlcMedia(engine, new Uri(_item.FullPath));
+        if (attachMix && _mixInput == null && _mixedAudioPath is not null && File.Exists(_mixedAudioPath) &&
             !media.AddSlave(MediaSlaveType.Audio, 4, new Uri(_mixedAudioPath).AbsoluteUri))
         {
             media.Dispose();
@@ -554,8 +600,24 @@ public partial class ClipEditorWindow : Window
                 }
                 _seekTarget = null;
             }
-            return CurrentSeconds;
+            return _pausedPosition ?? CurrentSeconds;
         }
+    }
+
+    // В LibVLC 3 Time между событиями может отставать от изображения на 250–500 мс.
+    // Для покадрового шага фиксируем позицию в момент нажатия паузы.
+    private sealed record ClockSample(long Milliseconds, long Timestamp);
+    private volatile ClockSample? _clockSample;
+    private double? _pausedPosition;
+    private long _resumeTimestamp;
+
+    private double PositionAtPause()
+    {
+        if (_player == null || _seekTarget != null || _clockSample is not { } sample) return LogicalSeconds;
+        double age = System.Diagnostics.Stopwatch.GetElapsedTime(sample.Timestamp).TotalSeconds;
+        if (age > .6 || Math.Abs(_player.Time - sample.Milliseconds) > 2) return CurrentSeconds;
+        return Math.Clamp(Math.Round((sample.Milliseconds / 1000d + age * _player.Rate) * _fps) / _fps,
+            0, _durationSeconds);
     }
 
     private void Play_Click(object sender, RoutedEventArgs e) => TogglePlayback();
@@ -565,15 +627,18 @@ public partial class ClipEditorWindow : Window
         if (_player is null || _durationSeconds <= 0) return;
         if (_player.IsPlaying)
         {
+            _pausedPosition = PositionAtPause();
             _player.SetPause(true);
             return;
         }
+        double position = LogicalSeconds;
+        _pausedPosition = null;
+        _clockSample = null;
         if (_ended)
         {
             RestartAfterEnd(_startSeconds, play: true);
             return;
         }
-        double position = LogicalSeconds;
         double cutEnd = HasCuts
             ? KeptSegments[^1].End.TotalSeconds
             : PlaybackStopSeconds;
@@ -582,10 +647,10 @@ public partial class ClipEditorWindow : Window
         _frameRefresh?.Stop();
         _pendingSeek = null;
         // На паузе стоп-кадр уже виден, но LibVLC ещё может стоять на старой
-        // позиции. Применяем последнюю цель в Playing, когда пауза снята.
+        // позиции. Повторный seek в Playing нужен только если цель ещё не достигнута.
         if (_seekTarget is { } target)
         {
-            _seekWhenPlaying = target;
+            _seekWhenPlaying = Math.Abs(CurrentSeconds - target) > .5 / _fps ? target : null;
             _seekTick = Environment.TickCount64;
             _requestedStill = null;
             _stillSession++;
@@ -595,6 +660,7 @@ public partial class ClipEditorWindow : Window
             _reopenRestore = ((long)Math.Round((_seekTarget ?? position) * 1000), Playing: true);
         _suppressAudioUntilPlay = false;
         ApplyMuteState();
+        _resumeTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
         _player.Play();
     }
 
@@ -613,6 +679,10 @@ public partial class ClipEditorWindow : Window
         {
             if (_seekTarget is { } target && Environment.TickCount64 - _seekTick < 800)
             {
+                // Видеовывод с двойной буферизацией иногда ещё показывает предыдущий
+                // кадр на первом обновлении. Даём декодеру два кадра, не дольше 50 мс.
+                double warmup = Math.Min(.05, 2 / _fps);
+                if (System.Diagnostics.Stopwatch.GetElapsedTime(_resumeTimestamp).TotalSeconds < warmup) return;
                 double offset = CurrentSeconds - target;
                 if (_seekWhenPlaying != null || offset < -CurrentFrameStep.TotalSeconds || offset > 1.5) return;
             }
@@ -642,22 +712,10 @@ public partial class ClipEditorWindow : Window
 
     // ---------------- Сторож предпросмотра ----------------
 
-    /// <summary>
-    /// После первого зависания до конца запуска Aura декодируем программно: раз
-    /// аппаратный декодер на этой видеокарте однажды встал, встанет и снова.
-    /// </summary>
-    private static bool _preferSoftwareDecoding;
-
     private long _watchNext, _watchSince, _watchShown = -1;
     private int _recoveries;
 
-    /// <summary>
-    /// Картинка застыла, хотя плеер играет: время идёт, звук есть, а новых кадров
-    /// на экране нет. Так у LibVLC бывает с аппаратным декодированием HEVC на части
-    /// видеокарт и после частых перемоток (vlcj #658). Узнаём по счётчику реально
-    /// показанных кадров: если он две секунды не растёт, переоткрываем файл с того
-    /// же места и уже без аппаратного декодирования.
-    /// </summary>
+    // Если две секунды не было новых кадров, переоткрываем файл с текущей позиции.
     private void WatchPreview()
     {
         long now = Environment.TickCount64;
@@ -687,8 +745,6 @@ public partial class ClipEditorWindow : Window
         Log.Warn("Editor", $"Предпросмотр застыл на {at:F1} с: плеер играет, а новых кадров 2 с нет " +
                            $"(декодировано {stats.DecodedVideo}, показано {shown}, потеряно {stats.LostPictures}, " +
                            $"аппаратное декодирование {(player.EnableHardwareDecoding ? "вкл" : "выкл")}). Переоткрываю");
-        _preferSoftwareDecoding = true;
-        player.EnableHardwareDecoding = false;
         _seekWhenPlaying = at;
         _pauseOnFirstFrame = false;
         _suppressAudioUntilPlay = false;
@@ -739,7 +795,6 @@ public partial class ClipEditorWindow : Window
         _stillSession++;
         _requestedStill = null;
         PausedFrame.Source = null;
-        Preview.Visibility = Visibility.Visible;
     }
 
     // LibVLC при перемотке на паузе иногда оставляет предыдущий кадр.
@@ -781,7 +836,6 @@ public partial class ClipEditorWindow : Window
                 frame.EndInit();
                 frame.Freeze();
                 PausedFrame.Source = frame;
-                Preview.Visibility = Visibility.Hidden;
             }
         }
         catch (Exception ex)
@@ -801,14 +855,16 @@ public partial class ClipEditorWindow : Window
     {
         if (_player is null) return;
         bool playing = _player.IsPlaying;
+        double from = playing ? PositionAtPause() : LogicalSeconds;
         if (playing) _player.SetPause(true);
-        Seek(LogicalSeconds + delta.TotalSeconds);
+        Seek(from + delta.TotalSeconds);
         if (playing && _seekTarget is { } target) _ = ShowStillAsync(target);
     }
 
     private void Seek(double seconds)
     {
         if (_player is null || _durationSeconds <= 0) return;
+        _pausedPosition = null;
         _cutSeekTarget = null;
         seconds = Math.Clamp(seconds, 0, _durationSeconds);
         if (_ended)
@@ -862,8 +918,12 @@ public partial class ClipEditorWindow : Window
         if (_player is null || _pendingSeek is not { } target || _disposed) return;
         _pendingSeek = null;
         _lastSeekApplied = Environment.TickCount64;
-        _player.Time = (long)Math.Round(target * 1000);
-        if (_player.IsPlaying) return;
+        // На паузе выбираем точку внутри кадра, чтобы округление до миллисекунд
+        // не переместило декодер за его левую границу.
+        bool playing = _player.IsPlaying;
+        double time = playing ? target : Math.Min(_durationSeconds, target + .35 / _fps);
+        _player.Time = (long)Math.Round(time * 1000);
+        if (playing) return;
         if (!_stillUnavailable)
         {
             _ = ShowStillAsync(target);
@@ -1065,6 +1125,20 @@ public partial class ClipEditorWindow : Window
         if (_disposed || _player is null || _libVlc is null || _mixAttached ||
             _mixedAudioPath is null || !File.Exists(_mixedAudioPath)) return;
 
+        try
+        {
+            var input = await Task.Run(() => PreviewMixInput.Create(_item.FullPath, _mixedAudioPath,
+                _previewMixCancellation.Token));
+            if (_disposed) { input.Dispose(); return; }
+            _mixInput = input;
+        }
+        catch (OperationCanceledException) { return; }
+        catch (Exception ex)
+        {
+            // Для внешних форматов, которые не разбирает Mp4Trim, оставляем отдельный M4A.
+            Log.Warn("Editor", $"Внешняя дорожка вместо общего MP4: {ex.Message}");
+        }
+        if (_disposed || _player is null || _libVlc is null) return;
         _mixAttached = true;
         bool wasPlaying = _player.IsPlaying;
         double restoreSeconds = LogicalSeconds;
@@ -1497,6 +1571,7 @@ public partial class ClipEditorWindow : Window
             try { player?.Stop(); } catch { }
             media?.Dispose();
             player?.Dispose();
+            _mixInput?.Dispose();
             engine?.Dispose();
             // Микшер мог ещё дописывать сведённый звук — дожидаемся отмены, иначе
             // файл удалить нельзя: он занят.

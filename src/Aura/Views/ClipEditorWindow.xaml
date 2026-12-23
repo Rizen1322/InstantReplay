@@ -125,8 +125,9 @@
                     <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                     <Border Background="#FF030405" CornerRadius="12,12,0,0" ClipToBounds="True">
                         <Grid>
-                            <vlc:VideoView x:Name="Preview"/>
-                            <Image x:Name="PausedFrame" Stretch="Uniform" IsHitTestVisible="False"/>
+                            <vlc:VideoView x:Name="Preview">
+                                <Image x:Name="PausedFrame" Stretch="Uniform" IsHitTestVisible="False"/>
+                            </vlc:VideoView>
                             <StackPanel x:Name="PreviewLoading" HorizontalAlignment="Center" VerticalAlignment="Center">
                                 <TextBlock Text="Открываю видео…" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center"/>
                                 <TextBlock Text="Первый запуск движка может занять пару секунд"
