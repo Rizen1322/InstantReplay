@@ -143,7 +143,7 @@ public partial class ClipEditorWindow : Window
         w.Loaded += async (_, _) =>
         {
             // Щелчок по шкале, пока файл ещё открывается
-            await Task.Delay(150);
+            for (int i = 0; i < 100 && (w._player is null || w._durationSeconds <= 0); i++) await Task.Delay(50);
             w.Seek(8);
             for (int i = 0; i < 100 && (w._pauseOnFirstFrame || w._player is null); i++) await Task.Delay(100);
             await Task.Delay(800);
@@ -152,9 +152,63 @@ public partial class ClipEditorWindow : Window
             {
                 if (i > 0) w.Seek(points[i]);
                 await Task.Delay(700);
-                w._player?.TakeSnapshot(0, Path.Combine(outDir, $"seek_{i}_{points[i]:00}.png"), 480, 270);
+                await SaveFrameAsync($"seek_{i}_{points[i]:00}.png");
                 Log.Info("SelfTest", $"перемотка на {points[i]} с: плеер на {w.CurrentSeconds:F2} с, играет {w._player?.IsPlaying}");
             }
+            async Task SaveFrameAsync(string name)
+            {
+                for (int i = 0; i < 100 && (w._readingStill || w._pendingSeek != null); i++) await Task.Delay(50);
+                if (w.PausedFrame.Source is not System.Windows.Media.Imaging.BitmapSource frame)
+                {
+                    w._player?.TakeSnapshot(0, Path.Combine(outDir, name), 480, 270);
+                    return;
+                }
+                var png = new System.Windows.Media.Imaging.PngBitmapEncoder();
+                png.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(frame));
+                using var file = File.Create(Path.Combine(outDir, name));
+                png.Save(file);
+            }
+            // Серия шагов внутри одной группы кадров и возврат назад.
+            w.Seek(5.45);
+            for (int i = 0; i < 7; i++)
+            {
+                if (i > 0) w.Step(i < 4 ? w.CurrentFrameStep : -w.CurrentFrameStep);
+                await SaveFrameAsync($"step_{i}.png");
+            }
+            // Несколько нажатий быстрее интервала перемотки. Ожидаем ещё три кадра.
+            for (int i = 0; i < 3; i++) w.Step(w.CurrentFrameStep);
+            await SaveFrameAsync("burst.png");
+            // Имитируем отставание декодера от стоп-кадра и Play сразу после серии шагов.
+            foreach (bool stale in new[] { true, false })
+            {
+                if (w._player is not { } player) break;
+                if (player.IsPlaying)
+                {
+                    w.TogglePlayback();
+                    await Task.Delay(350);
+                }
+                for (int i = 0; i < 12; i++) w.Step(stale ? w.CurrentFrameStep : -w.CurrentFrameStep);
+                double target = w.LogicalSeconds;
+                if (stale)
+                {
+                    await SaveFrameAsync("before-play.png");
+                    player.Time = (long)((target - 1) * 1000);
+                    await Task.Delay(500);
+                }
+                double before = w.CurrentSeconds;
+                w.TogglePlayback();
+                double earliest = double.MaxValue;
+                for (int i = 0; i < 12; i++)
+                {
+                    await Task.Delay(100);
+                    if (w.PausedFrame.Source == null) earliest = Math.Min(earliest, w.CurrentSeconds);
+                }
+                bool ok = player.IsPlaying && earliest >= target - .05 && earliest < target + .9 &&
+                          w.CurrentSeconds > target + .25 && w.PausedFrame.Source == null;
+                Log.Info("SelfTest", $"Play {(ok ? "OK" : "FAIL")}: до {before:F3}, цель {target:F3}, минимум {earliest:F3}, итог {w.CurrentSeconds:F3}");
+            }
+            if (w._player?.IsPlaying == true) w.TogglePlayback();
+            await Task.Delay(350);
             // Воспроизведение: сторож предпросмотра не должен сработать зря
             w.Seek(2);
             w.TogglePlayback();
@@ -282,6 +336,7 @@ public partial class ClipEditorWindow : Window
         {
             _seekWhenPlaying = null;
             _player.Time = (long)Math.Round(restartAt * 1000);
+            _seekTick = Environment.TickCount64;
         }
         if (_reopenRestore is { } restore)
         {
@@ -376,13 +431,14 @@ public partial class ClipEditorWindow : Window
 
     private bool _ended;
 
-    /// <summary>Куда перемотать, как только плеер снова заиграет после конца файла.</summary>
+    /// <summary>Позиция для восстановления в Playing после паузы или перезапуска.</summary>
     private double? _seekWhenPlaying;
 
     /// <summary>Перезапустить закончившийся файл с позиции <paramref name="seconds"/>.</summary>
     private void RestartAfterEnd(double seconds, bool play)
     {
         if (_player is null || _libVlc is null) return;
+        ClearStill();
         _ended = false;
         _seekWhenPlaying = play ? seconds : null;
         _pauseOnFirstFrame = !play;
@@ -489,6 +545,7 @@ public partial class ClipEditorWindow : Window
         {
             if (_seekTarget is { } target && _player is not null)
             {
+                if (_seekWhenPlaying != null || PausedFrame.Source != null) return target;
                 bool fresh = Environment.TickCount64 - _seekTick < 600;
                 bool arrived = Math.Abs(CurrentSeconds - target) < 0.12;
                 if (!_player.IsPlaying || fresh)
@@ -521,8 +578,21 @@ public partial class ClipEditorWindow : Window
             ? KeptSegments[^1].End.TotalSeconds
             : PlaybackStopSeconds;
         if (position < _startSeconds || position >= Math.Min(PlaybackStopSeconds, cutEnd) - 0.02) Seek(_startSeconds);
-        if (_reopenRestore is { Playing: false } pending)
-            _reopenRestore = (pending.TimeMs, Playing: true);
+        _seekFlush?.Stop();
+        _frameRefresh?.Stop();
+        _pendingSeek = null;
+        // На паузе стоп-кадр уже виден, но LibVLC ещё может стоять на старой
+        // позиции. Применяем последнюю цель в Playing, когда пауза снята.
+        if (_seekTarget is { } target)
+        {
+            _seekWhenPlaying = target;
+            _seekTick = Environment.TickCount64;
+            _requestedStill = null;
+            _stillSession++;
+        }
+        else ClearStill();
+        if (_reopenRestore is not null)
+            _reopenRestore = ((long)Math.Round((_seekTarget ?? position) * 1000), Playing: true);
         _suppressAudioUntilPlay = false;
         ApplyMuteState();
         _player.Play();
@@ -537,6 +607,18 @@ public partial class ClipEditorWindow : Window
     private void Timer_Tick(object? sender, EventArgs e)
     {
         if (_player is null || _durationSeconds <= 0) return;
+        // Пока декодер догоняет стоп-кадр, не показываем старое видео и
+        // не проверяем границы выделения по устаревшему времени.
+        if (_player.IsPlaying && PausedFrame.Source != null)
+        {
+            if (_seekTarget is { } target && Environment.TickCount64 - _seekTick < 800)
+            {
+                double offset = CurrentSeconds - target;
+                if (_seekWhenPlaying != null || offset < -CurrentFrameStep.TotalSeconds || offset > 1.5) return;
+            }
+            _seekTarget = null;
+            ClearStill();
+        }
         bool skippingCut = SkipRemovedSection();
         WatchPreview();
         if (skippingCut) return;
@@ -646,11 +728,82 @@ public partial class ClipEditorWindow : Window
             _player.SetRate(rate);
     }
 
+    private Windows.Media.Editing.MediaComposition? _stillSource;
+    private double _stillOffset;
+    private double? _requestedStill;
+    private bool _readingStill, _stillUnavailable;
+    private int _stillSession;
+
+    private void ClearStill()
+    {
+        _stillSession++;
+        _requestedStill = null;
+        PausedFrame.Source = null;
+        Preview.Visibility = Visibility.Visible;
+    }
+
+    // LibVLC при перемотке на паузе иногда оставляет предыдущий кадр.
+    // Декодируем только последнюю запрошенную позицию, без очереди на каждое нажатие.
+    private async Task ShowStillAsync(double seconds)
+    {
+        if (_stillUnavailable || _disposed) return;
+        _requestedStill = seconds;
+        if (_readingStill) return;
+        _readingStill = true;
+        try
+        {
+            if (_stillSource is null)
+            {
+                var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(_item.FullPath);
+                var clip = await Windows.Media.Editing.MediaClip.CreateFromFileAsync(file);
+                // MediaComposition отсчитывает кадры от начала медиадорожки.
+                var timing = await Task.Run(() => Core.Saving.Mp4.Mp4Trim.ReadTrackTimings(_item.FullPath)
+                    .FirstOrDefault(t => !t.Audio));
+                _stillOffset = (timing?.MediaStartSeconds ?? 0) - (timing?.EmptySeconds ?? 0);
+                _stillSource = new Windows.Media.Editing.MediaComposition();
+                _stillSource.Clips.Add(clip);
+            }
+            while (!_disposed && _requestedStill is { } target)
+            {
+                _requestedStill = null;
+                int session = _stillSession;
+                // Небольшой сдвиг внутрь кадра исключает округление на границе.
+                double at = Math.Clamp(target + _stillOffset + 0.25 / _fps, 0,
+                    Math.Max(0, _stillSource.Duration.TotalSeconds - 0.5 / _fps));
+                using var stream = await _stillSource.GetThumbnailAsync(TimeSpan.FromSeconds(at), 0,
+                    (int)Math.Clamp(Preview.ActualHeight, 270, 1080), Windows.Media.Editing.VideoFramePrecision.NearestFrame);
+                if (_disposed || session != _stillSession || _player is not { IsPlaying: false }) continue;
+                var frame = new System.Windows.Media.Imaging.BitmapImage();
+                using var input = stream.AsStream();
+                frame.BeginInit();
+                frame.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+                frame.StreamSource = input;
+                frame.EndInit();
+                frame.Freeze();
+                PausedFrame.Source = frame;
+                Preview.Visibility = Visibility.Hidden;
+            }
+        }
+        catch (Exception ex)
+        {
+            _stillUnavailable = true;
+            if (!_disposed)
+            {
+                ClearStill();
+                RepaintPausedFrame();
+            }
+            Log.Warn("Editor", $"Стоп-кадр недоступен, оставляем LibVLC: {ex.Message}");
+        }
+        finally { _readingStill = false; }
+    }
+
     private void Step(TimeSpan delta)
     {
         if (_player is null) return;
-        if (_player.IsPlaying) _player.SetPause(true);
+        bool playing = _player.IsPlaying;
+        if (playing) _player.SetPause(true);
         Seek(LogicalSeconds + delta.TotalSeconds);
+        if (playing && _seekTarget is { } target) _ = ShowStillAsync(target);
     }
 
     private void Seek(double seconds)
@@ -664,6 +817,9 @@ public partial class ClipEditorWindow : Window
             return;
         }
         _seekTarget = seconds;
+        if (_seekWhenPlaying != null) _seekWhenPlaying = seconds;
+        if (_reopenRestore is { } restore)
+            _reopenRestore = ((long)Math.Round(seconds * 1000), restore.Playing);
         _seekTick = Environment.TickCount64;
         UpdatePlayhead(seconds);
         UpdatePreviewTime(seconds);
@@ -708,6 +864,11 @@ public partial class ClipEditorWindow : Window
         _lastSeekApplied = Environment.TickCount64;
         _player.Time = (long)Math.Round(target * 1000);
         if (_player.IsPlaying) return;
+        if (!_stillUnavailable)
+        {
+            _ = ShowStillAsync(target);
+            return;
+        }
 
         // Известная беда LibVLC: перемотка на паузе не выводит новый кадр, картинка
         // стоит, пока не нажмёшь «плей» и «паузу» (VLC #22456). Когда перемотка
@@ -727,7 +888,8 @@ public partial class ClipEditorWindow : Window
     {
         if (_player is null || _disposed || _ended || _pauseOnFirstFrame || _scrubbing ||
             _player.IsPlaying || _durationSeconds <= 0 || _pendingSeek is not null) return;
-        _pendingSeek = Math.Max(0, LogicalSeconds - CurrentFrameStep.TotalSeconds);
+        if (PausedFrame.Source != null || _readingStill) return;
+        _pendingSeek = _stillUnavailable ? Math.Max(0, LogicalSeconds - CurrentFrameStep.TotalSeconds) : LogicalSeconds;
         ApplyPendingSeek();
     }
 
@@ -875,7 +1037,7 @@ public partial class ClipEditorWindow : Window
         // перехват звука — без перемотки сэмплов нет вовсе, после перемотки на то же
         // место звук идёт сразу. Плата — заминка около 0.4 с. На паузе перемотка не
         // нужна: звук появляется с ближайшим воспроизведением сам.
-        if (_player.IsPlaying) _player.Time = _player.Time;
+        if (_player.IsPlaying) _player.Time = (long)Math.Round(LogicalSeconds * 1000);
     }
 
     private Task EnsureMixedAudioAsync()
