@@ -1,0 +1,115 @@
+using System.IO;
+using System.IO.Compression;
+using System.Net.Http;
+using Aura.Core.Logging;
+
+namespace Aura.Core.Tools;
+
+/// <summary>
+/// Автоматическая загрузка и установка полной LGPL-сборки FFmpeg (с поддержкой GIF)
+/// в защищённую папку Program Files\Aura\ffmpeg.
+/// </summary>
+public static class FfmpegInstaller
+{
+    public const string DownloadUrl =
+        "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-lgpl.zip";
+
+    public static string InstallDirectory =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Aura", "ffmpeg");
+
+    public static string InstalledPath => Path.Combine(InstallDirectory, "ffmpeg.exe");
+
+    public static bool IsInstalled => ExecutableTrust.IsProtected(InstalledPath);
+
+    private static readonly HttpClient Http = new()
+    {
+        Timeout = TimeSpan.FromMinutes(10)
+    };
+
+    public static async Task<string> InstallAsync(
+        IProgress<string>? status = null,
+        CancellationToken ct = default)
+    {
+        string dir = InstallDirectory;
+        Directory.CreateDirectory(dir);
+
+        string tempZip = Path.Combine(dir, $".aura-ffmpeg-{Guid.NewGuid():N}.zip");
+        string tempExe = Path.Combine(dir, $".aura-ffmpeg-{Guid.NewGuid():N}.exe");
+        string target = InstalledPath;
+
+        try
+        {
+            Log.Info("Ffmpeg", $"Скачиваю полный FFmpeg: {DownloadUrl}");
+            status?.Report("Скачиваю FFmpeg…");
+
+            using var response = await Http.GetAsync(DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct);
+            response.EnsureSuccessStatusCode();
+
+            long total = response.Content.Headers.ContentLength ?? -1;
+            await using (var remote = await response.Content.ReadAsStreamAsync(ct))
+            await using (var local = new FileStream(tempZip, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+            {
+                var buffer = new byte[81920];
+                long received = 0;
+                int lastPercent = -1;
+                while (true)
+                {
+                    int read = await remote.ReadAsync(buffer, ct);
+                    if (read == 0) break;
+                    await local.WriteAsync(buffer.AsMemory(0, read), ct);
+                    received += read;
+                    if (total > 0)
+                    {
+                        int percent = (int)Math.Clamp(received * 100 / total, 0, 100);
+                        if (percent != lastPercent)
+                        {
+                            lastPercent = percent;
+                            status?.Report($"Скачиваю FFmpeg… {percent}%");
+                        }
+                    }
+                    else if (received / (5 * 1024 * 1024) != lastPercent)
+                    {
+                        lastPercent = (int)(received / (5 * 1024 * 1024));
+                        status?.Report($"Скачиваю FFmpeg… {received / (1024 * 1024)} МБ");
+                    }
+                }
+            }
+
+            ct.ThrowIfCancellationRequested();
+            status?.Report("Распаковываю FFmpeg…");
+
+            using (var archive = ZipFile.OpenRead(tempZip))
+            {
+                var entry = archive.Entries.FirstOrDefault(e =>
+                    e.FullName.EndsWith("/bin/ffmpeg.exe", StringComparison.OrdinalIgnoreCase) ||
+                    e.FullName.Equals("ffmpeg.exe", StringComparison.OrdinalIgnoreCase));
+                if (entry is null)
+                    throw new InvalidOperationException("В архиве FFmpeg не найден ffmpeg.exe.");
+
+                await using var src = entry.Open();
+                await using var dst = new FileStream(tempExe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                await src.CopyToAsync(dst, ct);
+            }
+
+            ct.ThrowIfCancellationRequested();
+            if (!new FileInfo(tempExe).Exists || new FileInfo(tempExe).Length < 1024 * 1024)
+                throw new InvalidOperationException("Распакованный ffmpeg.exe повреждён или пуст.");
+
+            File.Move(tempExe, target, overwrite: true);
+
+            if (!ExecutableTrust.IsProtected(target))
+                throw new InvalidOperationException("Папка установки FFmpeg не защищена от записи обычными пользователями.");
+
+            if (!Ffmpeg.SupportsGif(target))
+                throw new InvalidOperationException("Установленный FFmpeg не поддерживает экспорт в GIF.");
+
+            Log.Info("Ffmpeg", $"Полный FFmpeg установлен: {target}");
+            return target;
+        }
+        finally
+        {
+            try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
+            try { if (File.Exists(tempExe)) File.Delete(tempExe); } catch { }
+        }
+    }
+}

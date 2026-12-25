@@ -19,6 +19,9 @@ public static class Ffmpeg
             string.Equals(Path.GetFileName(saved), "ffmpeg.exe", StringComparison.OrdinalIgnoreCase) &&
             ExecutableTrust.IsProtected(saved)) return Path.GetFullPath(saved);
 
+        // Полный FFmpeg, автоматически установленный Aura в Program Files, важнее минимального комплектного.
+        if (FfmpegInstaller.IsInstalled) return FfmpegInstaller.InstalledPath;
+
         string bundled = Path.Combine(AppContext.BaseDirectory, "ffmpeg.exe");
         if (ExecutableTrust.IsProtected(bundled)) return bundled;
 

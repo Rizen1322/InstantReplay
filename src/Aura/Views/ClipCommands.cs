@@ -343,13 +343,20 @@ public static class ClipCommands
             return;
         }
 
-        string? ffmpeg = await EnsureFfmpegAsync("Для экспорта в GIF нужна полная сборка ffmpeg.exe (с поддержкой palettegen/paletteuse) в защищённой папке, например в Program Files.");
-        if (ffmpeg is null) return;
-
-        if (!Core.Tools.Ffmpeg.SupportsGif(ffmpeg))
+        var settings = Services.Settings.Current;
+        string? ffmpeg = Core.Tools.Ffmpeg.Find(settings.FfmpegPath, settings.LosslessCutPath);
+        if (ffmpeg is null || !Core.Tools.Ffmpeg.SupportsGif(ffmpeg))
         {
-            Dialogs.Say("Нужен полный ffmpeg", "В выбранной сборке ffmpeg нет поддержки GIF (palettegen/paletteuse). Укажите полную сборку ffmpeg.exe в настройках.");
-            return;
+            if (Core.Tools.FfmpegInstaller.IsInstalled && Core.Tools.Ffmpeg.SupportsGif(Core.Tools.FfmpegInstaller.InstalledPath))
+            {
+                ffmpeg = Core.Tools.FfmpegInstaller.InstalledPath;
+            }
+            else if (!Dialogs.Ask("Нужен полный FFmpeg",
+                "Для экспорта в GIF нужен полный FFmpeg. Скачать и установить его автоматически в Program Files? (~170 МБ, один раз)",
+                "Установить"))
+            {
+                return;
+            }
         }
 
         var duration = item.Duration ?? await ReadDurationAsync(item.FullPath);
@@ -365,7 +372,19 @@ public static class ClipCommands
         Aura.Notifications.ToastWindow? toast = null;
         try
         {
-            toast = Services.Notifications.ShowCompression("Делаю GIF…", cancellation.Cancel);
+            if (ffmpeg is null || !Core.Tools.Ffmpeg.SupportsGif(ffmpeg))
+            {
+                toast = Services.Notifications.ShowCompression("Скачиваю FFmpeg…", cancellation.Cancel);
+                var progress = new Progress<string>(text => toast?.UpdateBusyTitle(text));
+                ffmpeg = await Core.Tools.FfmpegInstaller.InstallAsync(progress, cancellation.Token);
+                Services.Settings.Update(s => s.FfmpegPath = ffmpeg, "tools");
+                toast?.UpdateBusyTitle("Делаю GIF…");
+            }
+            else
+            {
+                toast = Services.Notifications.ShowCompression("Делаю GIF…", cancellation.Cancel);
+            }
+
             string output = await Core.Tools.Ffmpeg.ExportGifAsync(ffmpeg, item.FullPath, duration.Value, ct: cancellation.Token);
             long size = new FileInfo(output).Length;
             bool copied = TryCopyFileQuietly(output);
@@ -396,19 +415,39 @@ public static class ClipCommands
         string? ffmpeg = Core.Tools.Ffmpeg.Find(settings.FfmpegPath, settings.LosslessCutPath);
         if (ffmpeg is not null) return Task.FromResult<string?>(ffmpeg);
 
-        bool ok = Dialogs.Ask("Нужен ffmpeg", prompt, "Выбрать");
-        if (!ok) return Task.FromResult<string?>(null);
+        return InstallFfmpegWithPromptAsync(prompt);
+    }
 
-        var dialog = new Microsoft.Win32.OpenFileDialog { Title = "ffmpeg.exe", Filter = "ffmpeg|ffmpeg.exe" };
-        if (dialog.ShowDialog() != true) return Task.FromResult<string?>(null);
-        if (!Core.Tools.ExecutableTrust.IsProtected(dialog.FileName))
+    private static async Task<string?> InstallFfmpegWithPromptAsync(string prompt)
+    {
+        if (!Dialogs.Ask("Нужен FFmpeg", prompt, "Установить"))
+            return null;
+
+        using var cancellation = new CancellationTokenSource();
+        Aura.Notifications.ToastWindow? toast = null;
+        try
         {
-            Dialogs.Say("Папка ffmpeg не защищена", "Поместите ffmpeg в Program Files и выберите его снова.");
-            return Task.FromResult<string?>(null);
+            toast = Services.Notifications.ShowCompression("Скачиваю FFmpeg…", cancellation.Cancel);
+            var progress = new Progress<string>(text => toast?.UpdateBusyTitle(text));
+            string installed = await Core.Tools.FfmpegInstaller.InstallAsync(progress, cancellation.Token);
+            Services.Settings.Update(s => s.FfmpegPath = installed, "tools");
+            return installed;
         }
-        ffmpeg = dialog.FileName;
-        Services.Settings.Update(s => s.FfmpegPath = ffmpeg, "tools");
-        return Task.FromResult<string?>(ffmpeg);
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Info, "Установка FFmpeg отменена");
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Dialogs.Say("Не удалось установить FFmpeg", ex.Message);
+            Log.Warn("Ffmpeg", ex.Message);
+            return null;
+        }
+        finally
+        {
+            toast?.Close();
+        }
     }
 
     private static async void MakeCompatibleAsync(ClipItem item)

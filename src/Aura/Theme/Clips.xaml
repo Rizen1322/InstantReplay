@@ -88,7 +88,7 @@
                     </MenuItem>
                     <MenuItem Header="Экспорт в GIF" Style="{DynamicResource TrayMenuItem}"
                               Visibility="{Binding PlayVisibility}"
-                              ToolTip="Сохранить первые 15 секунд в GIF (нужна полная сборка ffmpeg)"
+                              ToolTip="Сохранить первые 15 секунд в GIF (полный FFmpeg докачается сам при первом запуске)"
                               Command="{x:Static v:ClipCommands.ExportGif}" CommandParameter="{Binding}">
                         <MenuItem.Icon>
                             <c:Icon Data="{DynamicResource Ico.Film}" Size="14"

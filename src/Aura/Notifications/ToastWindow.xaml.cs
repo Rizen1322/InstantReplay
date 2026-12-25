@@ -155,6 +155,13 @@ public partial class ToastWindow : Window
         Life.Background = Tint(content);
     }
 
+    /// <summary>Обновить заголовок работающего уведомления (например, прогресс загрузки FFmpeg).</summary>
+    public void UpdateBusyTitle(string title)
+    {
+        if (!IsVisible) return;
+        TitleText.Text = title;
+    }
+
     /// <summary>Работа закончена: карточка показывает результат.</summary>
     public void CompleteToast(string title, string subtitle, string? actionLabel = null, Action? actionCallback = null)
     {
