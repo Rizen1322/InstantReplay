@@ -61,6 +61,40 @@
                                    TextWrapping="Wrap" MaxHeight="34" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
                     </StackPanel>
 
+                    <Button x:Name="ActionButton" Grid.Column="2" Visibility="Collapsed"
+                            VerticalAlignment="Center" Margin="8,0,0,0"
+                            Click="ActionClick" Focusable="False" Cursor="Hand"
+                            Padding="10,5" FontSize="12" FontWeight="Medium" Foreground="#F2F3F5" Background="#30323A">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                                        CornerRadius="7" Padding="{TemplateBinding Padding}" Cursor="Hand">
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                      IsHitTestVisible="False">
+                                        <ContentPresenter.Resources>
+                                            <Style TargetType="TextBlock" BasedOn="{StaticResource TextBase}">
+                                                <Setter Property="Foreground"
+                                                        Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                                                <Setter Property="FontSize"
+                                                        Value="{Binding FontSize, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                                                <Setter Property="FontWeight"
+                                                        Value="{Binding FontWeight, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                                                <Setter Property="IsHitTestVisible" Value="False"/>
+                                            </Style>
+                                        </ContentPresenter.Resources>
+                                    </ContentPresenter>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="Bd" Property="Background" Value="#484B55"/>
+                                    </Trigger>
+                                    <Trigger Property="IsPressed" Value="True">
+                                        <Setter TargetName="Bd" Property="Background" Value="#555965"/>
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
                     <Button x:Name="CancelButton" Grid.Column="2" Visibility="Collapsed"
                             VerticalAlignment="Center" Margin="8,0,0,0"
                             Content="Отмена" Click="CancelClick" Focusable="False" Cursor="Hand"

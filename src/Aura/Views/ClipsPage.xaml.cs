@@ -300,16 +300,28 @@ public partial class ClipsPage : PageBase
             if ((string?)item.Content == previous) { GameFilter.SelectedItem = item; return; }
     }
 
+    private ClipFilter CurrentFilter() => new(
+        Type: (ClipTypeFilter)Math.Max(0, TypeFilter.SelectedIndex),
+        Game: GameFilter.SelectedIndex > 0 && GameFilter.SelectedItem is ComboBoxItem game ? (string?)game.Content : null,
+        Query: SearchBox.Text,
+        Date: (ClipDateFilter)Math.Max(0, DateFilter.SelectedIndex),
+        Duration: (ClipDurationFilter)Math.Max(0, DurationFilter.SelectedIndex),
+        Size: (ClipSizeFilter)Math.Max(0, SizeFilter.SelectedIndex),
+        Sort: (ClipSortOrder)Math.Max(0, SortOrder.SelectedIndex));
+
     private void Render()
     {
+        var filter = CurrentFilter();
+        ResetFiltersButton.Visibility = filter.HasActiveFilters ? Visibility.Visible : Visibility.Collapsed;
 
-
-        var items = Filtered();
+        var items = ClipQuery.Apply(_all, filter, i => new ClipQueryFields(
+            i.Title, i.Game, i.FileName, i.Created, i.SizeBytes,
+            i.IsScreenshot, i.IsProtected, i.Duration, i.Resolution));
         _shown = items;
         UpdateSelectionBar();   // список сменился — пересчитываем панель
         long bytes = items.Sum(i => i.SizeBytes);
         Summary.Text = items.Count == 0
-            ? "Пока ничего не сохранено."
+            ? (filter.HasActiveFilters && _all.Count > 0 ? "По фильтрам ничего не найдено." : "Пока ничего не сохранено.")
             : $"{Describe(items)}, {ByteSize.Format(bytes)}.";
 
         EmptyState.Visibility = items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -319,7 +331,7 @@ public partial class ClipsPage : PageBase
             bool filtered = _all.Count > 0;
             EmptyTitle.Text = filtered ? "Ничего не найдено" : "Здесь пока пусто";
             EmptyHint.Text = filtered
-                ? "Попробуй убрать фильтры."
+                ? "Попробуй убрать часть фильтров или нажми «Сбросить»."
                 : "Включи мгновенный повтор и сохрани момент: запись появится здесь.";
             return;
         }
@@ -392,32 +404,22 @@ public partial class ClipsPage : PageBase
         finally { _loadingThumbs = false; }
     }
 
-    private List<ClipItem> Filtered()
+    private void ResetFilters_Click(object sender, RoutedEventArgs e)
     {
-        IEnumerable<ClipItem> items = _all;
-
-        int type = TypeFilter.SelectedIndex;
-        if (type == 1) items = items.Where(i => !i.IsScreenshot);
-        else if (type == 2) items = items.Where(i => i.IsScreenshot);
-        else if (type == 3) items = items.Where(i => i.IsProtected);
-
-        if (GameFilter.SelectedIndex > 0 && GameFilter.SelectedItem is ComboBoxItem game)
-            items = items.Where(i => i.Game == (string?)game.Content);
-
-        string query = SearchBox.Text.Trim();
-        if (query.Length > 0)
-            items = items.Where(i => i.Title.Contains(query, StringComparison.CurrentCultureIgnoreCase) ||
-                                     i.Game.Contains(query, StringComparison.CurrentCultureIgnoreCase));
-
-        items = SortOrder.SelectedIndex switch
+        _changingFilter = true;
+        try
         {
-            1 => items.OrderBy(i => i.Created),
-            2 => items.OrderByDescending(i => i.SizeBytes),
-            3 => items.OrderBy(i => i.Title),
-            _ => items.OrderByDescending(i => i.Created)
-        };
-
-        return items.ToList();
+            TypeFilter.SelectedIndex = 0;
+            GameFilter.SelectedIndex = 0;
+            DateFilter.SelectedIndex = 0;
+            DurationFilter.SelectedIndex = 0;
+            SizeFilter.SelectedIndex = 0;
+            SearchBox.Text = "";
+        }
+        finally { _changingFilter = false; }
+        _searchDelay.Stop();
+        UpdateSearchHint();
+        Render();
     }
 
     // ---------------- Действия ----------------

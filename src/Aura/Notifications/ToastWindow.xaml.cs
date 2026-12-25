@@ -16,7 +16,9 @@ public sealed record ToastContent(
     Brush Tint,
     string? BusyTitle = null,
     string? Hint = null,
-    bool WantsThumbnail = false);
+    bool WantsThumbnail = false,
+    string? ActionLabel = null,
+    Action? ActionCallback = null);
 
 /// <summary>
 /// Окно уведомления поверх всех окон.
@@ -41,6 +43,17 @@ public partial class ToastWindow : Window
     private Func<ImageSource?>? _pendingThumb;
 
     public Action? CancelAction { get; init; }
+    private Action? _actionCallback;
+
+    private void ActionClick(object sender, RoutedEventArgs e)
+    {
+        var callback = _actionCallback;
+        if (callback is null || ActionButton.Visibility != Visibility.Visible) return;
+        _actionCallback = null;
+        ActionButton.Visibility = Visibility.Collapsed;
+        HideToast();
+        callback();
+    }
 
     private void CardContentSizeChanged(object sender, SizeChangedEventArgs e)
     {
@@ -73,15 +86,22 @@ public partial class ToastWindow : Window
 
     private void ApplyNativeStyles()
     {
+        UpdateClickThrough(interactive: CancelAction is not null || _actionCallback is not null);
         var hwnd = new WindowInteropHelper(this).Handle;
-        int ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        SetWindowLongW(hwnd, GWL_EXSTYLE,
-            (CancelAction is null ? ex | WS_EX_TRANSPARENT : ex & ~WS_EX_TRANSPARENT) |
-            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
 
         // Рамку гасит композитор: у прозрачного окна иначе остаётся светлая линия
         uint none = DWMWA_COLOR_NONE;
         DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref none, sizeof(uint));
+    }
+
+    private void UpdateClickThrough(bool interactive)
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+        int ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        SetWindowLongW(hwnd, GWL_EXSTYLE,
+            (interactive ? ex & ~WS_EX_TRANSPARENT : ex | WS_EX_TRANSPARENT) |
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
     }
 
     /// <summary>Показать уведомление. Повторный вызов заменяет содержимое.</summary>
@@ -136,11 +156,18 @@ public partial class ToastWindow : Window
     }
 
     /// <summary>Работа закончена: карточка показывает результат.</summary>
-    public void CompleteToast(string title, string subtitle)
+    public void CompleteToast(string title, string subtitle, string? actionLabel = null, Action? actionCallback = null)
     {
         if (_pending is null || !IsVisible) return;
         _expandTimer?.Stop();
-        _pending = _pending with { Title = title, Subtitle = subtitle, BusyTitle = null };
+        _pending = _pending with
+        {
+            Title = title,
+            Subtitle = subtitle,
+            BusyTitle = null,
+            ActionLabel = actionLabel,
+            ActionCallback = actionCallback
+        };
         Fill(_pending, busy: false);
         Finish(_pending, _pendingSeconds, _pendingThumb);
     }
@@ -154,11 +181,16 @@ public partial class ToastWindow : Window
         var tint = Tint(content).Color;
         TitleText.Text = busy ? content.BusyTitle! : content.Title;
         bool showCancel = busy && CancelAction is not null;
+        _actionCallback = !busy ? content.ActionCallback : null;
+        bool showAction = !showCancel && !busy && !string.IsNullOrWhiteSpace(content.ActionLabel) && _actionCallback is not null;
         CancelButton.Visibility = showCancel ? Visibility.Visible : Visibility.Collapsed;
+        ActionButton.Content = showAction ? content.ActionLabel : null;
+        ActionButton.Visibility = showAction ? Visibility.Visible : Visibility.Collapsed;
+        UpdateClickThrough(interactive: showCancel || showAction);
         SubText.Text = busy && CancelAction is null ? "секунду…" : content.Subtitle;
         SubText.Visibility = string.IsNullOrWhiteSpace(SubText.Text) ? Visibility.Collapsed : Visibility.Visible;
         TitleText.FontSize = SubText.Visibility == Visibility.Visible ? 13 : 13.5;
-        HintText.Visibility = showCancel ? Visibility.Collapsed : Visibility.Visible;
+        HintText.Visibility = showCancel || showAction ? Visibility.Collapsed : Visibility.Visible;
         HintText.Text = busy ? "" : content.Hint ?? "";
 
         // Цвет события на значке и полоске, подложка значка того же цвета, но

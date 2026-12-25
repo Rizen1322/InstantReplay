@@ -42,6 +42,7 @@
     <Compile Include="..\..\src\Aura\Core\Storage\ClipIndex.cs" Link="App\ClipIndex.cs" />
     <Compile Include="..\..\src\Aura\Core\Storage\FileNaming.cs" Link="App\FileNaming.cs" />
     <Compile Include="..\..\src\Aura\Core\Library\ClipGrouping.cs" Link="App\ClipGrouping.cs" />
+    <Compile Include="..\..\src\Aura\Core\Library\ClipQuery.cs" Link="App\ClipQuery.cs" />
     <Compile Include="..\..\src\Aura\Core\Buffering\ReplayBuffers.cs" Link="App\ReplayBuffers.cs" />
     <Compile Include="..\..\src\Aura\Core\Encoding\NvencLoadAdapter.cs" Link="App\NvencLoadAdapter.cs" />
     <Compile Include="..\..\src\Aura\Core\Encoding\RateControlPolicy.cs" Link="App\RateControlPolicy.cs" />

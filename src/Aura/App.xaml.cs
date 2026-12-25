@@ -758,7 +758,9 @@ public partial class App : Application
         engine.ReplayCaptured += _ => n.ShowSaving("Момент зафиксирован · сохраняю…");
         engine.ReplaySaved += (file, seconds) =>
         {
-            n.CompleteSaving("Повтор сохранён", $"{Loc.Duration(seconds)} · {Describe(file)}");
+            int limit = Math.Max(2, Services.Settings.Current.AttachmentSizeMb);
+            n.CompleteSaving("Повтор сохранён", $"{Loc.Duration(seconds)} · {Describe(file)}",
+                             $"В {limit} МБ", () => Views.ClipCommands.CompressPath(file));
             Views.ClipCommands.NotifyClipAdded(file);
         };
         engine.SaveFailed += msg => n.Show(NotificationKind.Warning, "Не удалось сохранить", msg);
@@ -768,7 +770,9 @@ public partial class App : Application
         engine.RecordingPartSaved += file => Services.Ui.Enqueue(() => Views.ClipCommands.NotifyClipAdded(file));
         engine.RecordingSaved += (file, seconds) =>
         {
-            n.Show(NotificationKind.Saved, "Запись сохранена", $"{Loc.Duration(seconds)} · {Describe(file)}");
+            int limit = Math.Max(2, Services.Settings.Current.AttachmentSizeMb);
+            n.Show(NotificationKind.Saved, "Запись сохранена", $"{Loc.Duration(seconds)} · {Describe(file)}",
+                   $"В {limit} МБ", () => Views.ClipCommands.CompressPath(file));
             Views.ClipCommands.NotifyClipAdded(file);
         };
 

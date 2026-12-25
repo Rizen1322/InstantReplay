@@ -122,6 +122,90 @@ public static class Ffmpeg
         CodecsOf(ffmpeg, "-muxers", new()).Any(line =>
             line.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries) is [_, "rawvideo", ..]);
 
+    public static bool SupportsGif(string ffmpeg)
+    {
+        bool hasMuxer = CodecsOf(ffmpeg, "-muxers", new()).Any(line =>
+            line.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries) is [_, "gif", ..]);
+        if (!hasMuxer) return false;
+        var filters = CodecsOf(ffmpeg, "-filters", new());
+        bool hasPaletteGen = filters.Any(line =>
+            line.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries) is [_, "palettegen", ..]);
+        bool hasPaletteUse = filters.Any(line =>
+            line.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries) is [_, "paletteuse", ..]);
+        return hasPaletteGen && hasPaletteUse;
+    }
+
+    public static async Task<string> ExportGifAsync(
+        string ffmpeg, string input, TimeSpan duration, int maxSeconds = 15, int maxWidth = 640, int fps = 15, CancellationToken ct = default)
+    {
+        if (duration <= TimeSpan.Zero) throw new InvalidOperationException("не удалось определить длительность клипа");
+        if (!SupportsGif(ffmpeg))
+            throw new InvalidOperationException("В этом ffmpeg нет поддержки GIF (palettegen/paletteuse). Выберите полную сборку ffmpeg.exe в Program Files.");
+
+        double length = Math.Min(duration.TotalSeconds, Math.Max(1, maxSeconds));
+        string desiredOutput = Path.Combine(
+            Path.GetDirectoryName(input)!,
+            Path.GetFileNameWithoutExtension(input) + ".gif");
+        string output = FileNaming.NextAvailablePath(desiredOutput, File.Exists);
+        string partPath = Path.Combine(
+            Path.GetDirectoryName(output)!,
+            ".aura-gif-" + Guid.NewGuid().ToString("N") + ".gif");
+
+        var psi = new ProcessStartInfo(ExecutableTrust.RequireProtected(ffmpeg))
+        {
+            WorkingDirectory = Path.GetDirectoryName(Path.GetFullPath(ffmpeg)),
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardError = true,
+            StandardErrorEncoding = System.Text.Encoding.UTF8
+        };
+        psi.ArgumentList.Add("-y");
+        psi.ArgumentList.Add("-hide_banner");
+        psi.ArgumentList.Add("-nostdin");
+        psi.ArgumentList.Add("-i"); psi.ArgumentList.Add(input);
+        psi.ArgumentList.Add("-t"); psi.ArgumentList.Add(Seconds(TimeSpan.FromSeconds(length)));
+        psi.ArgumentList.Add("-vf");
+        psi.ArgumentList.Add($"fps={fps},scale='min({maxWidth},iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer");
+        psi.ArgumentList.Add("-loop"); psi.ArgumentList.Add("0");
+        psi.ArgumentList.Add(partPath);
+
+        Log.Info("Ffmpeg", $"Экспорт GIF {Path.GetFileName(input)}: {length:F1} с, до {maxWidth}px, {fps} fps");
+        try
+        {
+            using var process = Process.Start(psi) ?? throw new InvalidOperationException("не удалось запустить ffmpeg");
+            string errors;
+            try
+            {
+                errors = await process.StandardError.ReadToEndAsync(ct);
+                await process.WaitForExitAsync(ct);
+            }
+            catch (OperationCanceledException)
+            {
+                try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+                try { await process.WaitForExitAsync(CancellationToken.None); } catch { }
+                throw;
+            }
+
+            if (process.ExitCode != 0)
+            {
+                string tail = string.Join(" ", errors.Split('\n').TakeLast(4)).Trim();
+                throw new InvalidOperationException($"ffmpeg вернул ошибку: {tail}");
+            }
+            if (!File.Exists(partPath) || new FileInfo(partPath).Length == 0)
+                throw new InvalidOperationException("ffmpeg создал пустой GIF");
+
+            if (File.Exists(output)) output = FileNaming.NextAvailablePath(desiredOutput, File.Exists);
+            ct.ThrowIfCancellationRequested();
+            File.Move(partPath, output);
+            return output;
+        }
+        catch
+        {
+            try { File.Delete(partPath); } catch { }
+            throw;
+        }
+    }
+
     private static bool Has(string ffmpeg, string encoder) =>
         EncodersOf(ffmpeg).Any(line => line.Contains(encoder, StringComparison.OrdinalIgnoreCase));
 

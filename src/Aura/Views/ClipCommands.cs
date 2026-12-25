@@ -22,6 +22,10 @@ public static class ClipCommands
     public static ICommand Reveal { get; } = new ClipAction(item => RevealFile(item.FullPath));
     /// <summary>Копировать сам снимок в буфер обмена. Есть только у скриншотов.</summary>
     public static ICommand CopyImage { get; } = new ClipAction(CopyImageToClipboard, item => item.IsScreenshot);
+    /// <summary>Копировать файл в буфер обмена для быстрой вставки (Discord, Telegram, Проводник).</summary>
+    public static ICommand CopyFile { get; } = new ClipAction(item => CopyFileToClipboard(item.FullPath), item => !item.IsScreenshot);
+    /// <summary>Экспорт в анимированный GIF (нужна полная сборка ffmpeg).</summary>
+    public static ICommand ExportGif { get; } = new ClipAction(ExportGifAsync, item => !item.IsScreenshot);
     public static ICommand Protect { get; } = new ClipAction(item =>
     {
         try { item.ToggleProtection(); ProtectionChanged?.Invoke(); }
@@ -174,13 +178,38 @@ public static class ClipCommands
         catch (Exception ex) { Log.Warn("Library", $"explorer.exe {args}: {ex.Message}"); }
     }
 
-    /// <summary>
-    /// Скриншот в буфер обмена. Раньше здесь копировался путь строкой — вставить
-    /// картинку из «Клипов» было нельзя, приходилось открывать файл и копировать
-    /// оттуда. Копирование асинхронное: буфер мог быть занят, и повторы с паузой
-    /// больше не морозят окно. После await продолжаем на потоке интерфейса
-    /// (уведомления и буфер обмена живут там).
-    /// </summary>
+    private static void CopyFileToClipboard(string path, bool notify = true)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                if (notify) Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, "Файл не найден", Path.GetFileName(path));
+                return;
+            }
+            var list = new System.Collections.Specialized.StringCollection { path };
+            Clipboard.SetFileDropList(list);
+            if (notify)
+                Services.Notifications.Show(Core.Notifications.NotificationKind.Info, "Файл скопирован", Path.GetFileName(path));
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("Library", $"Не удалось скопировать файл {path}: {ex.Message}");
+            if (notify)
+                Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, "Не удалось скопировать", ex.Message);
+        }
+    }
+
+    private static bool TryCopyFileQuietly(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return false;
+            Clipboard.SetFileDropList(new System.Collections.Specialized.StringCollection { path });
+            return true;
+        }
+        catch { return false; }
+    }
     private static async void CopyImageToClipboard(ClipItem item)
     {
         try
@@ -243,7 +272,12 @@ public static class ClipCommands
     /// длительности и при нехватке опускает разрешение — 1440p на 400 кбит/с
     /// выглядит хуже, чем 720p на тех же килобитах.
     /// </summary>
-    private static async void CompressAsync(ClipItem item)
+    private static async void CompressAsync(ClipItem item) => await CompressPathAsync(item.FullPath, item.Duration);
+
+    /// <summary>Пережать файл по пути под лимит вложения и сразу скопировать результат в буфер обмена.</summary>
+    public static void CompressPath(string path) => _ = CompressPathAsync(path, null);
+
+    private static async Task CompressPathAsync(string path, TimeSpan? knownDuration)
     {
         if (_compression is { } active)
         {
@@ -254,34 +288,17 @@ public static class ClipCommands
             return;
         }
 
-        var settings = Services.Settings.Current;
-        string? ffmpeg = Core.Tools.Ffmpeg.Find(settings.FfmpegPath, settings.LosslessCutPath);
-        if (ffmpeg is null)
-        {
-            bool ok = Dialogs.Ask("Нужен ffmpeg",
-                "Для сжатия нужен ffmpeg.exe в папке, защищённой от записи обычными пользователями, например в Program Files. Aura запомнит путь.",
-                "Выбрать");
-            if (!ok) return;
+        string? ffmpeg = await EnsureFfmpegAsync("Для сжатия нужен ffmpeg.exe в папке, защищённой от записи обычными пользователями, например в Program Files. Aura запомнит путь.");
+        if (ffmpeg is null) return;
 
-            var dialog = new Microsoft.Win32.OpenFileDialog { Title = "ffmpeg.exe", Filter = "ffmpeg|ffmpeg.exe" };
-            if (dialog.ShowDialog() != true) return;
-            if (!Core.Tools.ExecutableTrust.IsProtected(dialog.FileName))
-            {
-                Dialogs.Say("Папка ffmpeg не защищена", "Поместите ffmpeg в Program Files и выберите его снова.");
-                return;
-            }
-            ffmpeg = dialog.FileName;
-            Services.Settings.Update(s => s.FfmpegPath = ffmpeg, "tools");
-        }
-
-        var duration = item.Duration ?? await ReadDurationAsync(item.FullPath);
+        var duration = knownDuration ?? await ReadDurationAsync(path);
         if (duration is null || duration.Value <= TimeSpan.Zero)
         {
             Dialogs.Say("Не получилось", "Не удалось определить длительность клипа.");
             return;
         }
 
-        int limit = Math.Max(2, settings.AttachmentSizeMb);
+        int limit = Math.Max(2, Services.Settings.Current.AttachmentSizeMb);
         if (_compression is not null) return;
         using var cancellation = new CancellationTokenSource();
         _compression = cancellation;
@@ -289,10 +306,14 @@ public static class ClipCommands
         try
         {
             toast = Services.Notifications.ShowCompression($"Сжимаю до {limit} МБ…", cancellation.Cancel);
-            string output = await Core.Tools.Ffmpeg.CompressAsync(ffmpeg, item.FullPath, duration.Value, limit, cancellation.Token);
+            string output = await Core.Tools.Ffmpeg.CompressAsync(ffmpeg, path, duration.Value, limit, cancellation.Token);
             long size = new FileInfo(output).Length;
             Services.Storage.RegisterSaved(output);
-            Services.Notifications.Show(Core.Notifications.NotificationKind.Saved, "Готово для отправки", Core.Storage.ByteSize.Format(size));
+            bool copied = TryCopyFileQuietly(output);
+            string detail = copied
+                ? $"{Core.Storage.ByteSize.Format(size)} · скопировано в буфер"
+                : Core.Storage.ByteSize.Format(size);
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Saved, "Готово для отправки", detail);
             LibraryChanged?.Invoke();
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -309,6 +330,85 @@ public static class ClipCommands
             _compression = null;
             toast?.Close();
         }
+    }
+
+    private static async void ExportGifAsync(ClipItem item)
+    {
+        if (_compression is { } active)
+        {
+            if (!active.IsCancellationRequested &&
+                Dialogs.Ask("Уже выполняю экспорт", "Остановить текущую операцию?", "Остановить") &&
+                _compression == active)
+                active.Cancel();
+            return;
+        }
+
+        string? ffmpeg = await EnsureFfmpegAsync("Для экспорта в GIF нужна полная сборка ffmpeg.exe (с поддержкой palettegen/paletteuse) в защищённой папке, например в Program Files.");
+        if (ffmpeg is null) return;
+
+        if (!Core.Tools.Ffmpeg.SupportsGif(ffmpeg))
+        {
+            Dialogs.Say("Нужен полный ffmpeg", "В выбранной сборке ffmpeg нет поддержки GIF (palettegen/paletteuse). Укажите полную сборку ffmpeg.exe в настройках.");
+            return;
+        }
+
+        var duration = item.Duration ?? await ReadDurationAsync(item.FullPath);
+        if (duration is null || duration.Value <= TimeSpan.Zero)
+        {
+            Dialogs.Say("Не получилось", "Не удалось определить длительность клипа.");
+            return;
+        }
+
+        if (_compression is not null) return;
+        using var cancellation = new CancellationTokenSource();
+        _compression = cancellation;
+        Aura.Notifications.ToastWindow? toast = null;
+        try
+        {
+            toast = Services.Notifications.ShowCompression("Делаю GIF…", cancellation.Cancel);
+            string output = await Core.Tools.Ffmpeg.ExportGifAsync(ffmpeg, item.FullPath, duration.Value, ct: cancellation.Token);
+            long size = new FileInfo(output).Length;
+            bool copied = TryCopyFileQuietly(output);
+            string detail = copied
+                ? $"{Core.Storage.ByteSize.Format(size)} · скопировано в буфер"
+                : Core.Storage.ByteSize.Format(size);
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Saved, "GIF готов", detail);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Info, "Экспорт GIF отменён");
+        }
+        catch (Exception ex)
+        {
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, "Не удалось сделать GIF", ex.Message);
+            Log.Warn("Ffmpeg", ex.Message);
+        }
+        finally
+        {
+            _compression = null;
+            toast?.Close();
+        }
+    }
+
+    private static Task<string?> EnsureFfmpegAsync(string prompt)
+    {
+        var settings = Services.Settings.Current;
+        string? ffmpeg = Core.Tools.Ffmpeg.Find(settings.FfmpegPath, settings.LosslessCutPath);
+        if (ffmpeg is not null) return Task.FromResult<string?>(ffmpeg);
+
+        bool ok = Dialogs.Ask("Нужен ffmpeg", prompt, "Выбрать");
+        if (!ok) return Task.FromResult<string?>(null);
+
+        var dialog = new Microsoft.Win32.OpenFileDialog { Title = "ffmpeg.exe", Filter = "ffmpeg|ffmpeg.exe" };
+        if (dialog.ShowDialog() != true) return Task.FromResult<string?>(null);
+        if (!Core.Tools.ExecutableTrust.IsProtected(dialog.FileName))
+        {
+            Dialogs.Say("Папка ffmpeg не защищена", "Поместите ffmpeg в Program Files и выберите его снова.");
+            return Task.FromResult<string?>(null);
+        }
+        ffmpeg = dialog.FileName;
+        Services.Settings.Update(s => s.FfmpegPath = ffmpeg, "tools");
+        return Task.FromResult<string?>(ffmpeg);
     }
 
     private static async void MakeCompatibleAsync(ClipItem item)

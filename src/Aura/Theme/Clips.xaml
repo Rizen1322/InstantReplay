@@ -56,6 +56,14 @@
                                     Foreground="{DynamicResource Tx2Brush}"/>
                         </MenuItem.Icon>
                     </MenuItem>
+                    <MenuItem Header="Копировать файл" Style="{DynamicResource TrayMenuItem}"
+                              Visibility="{Binding PlayVisibility}"
+                              Command="{x:Static v:ClipCommands.CopyFile}" CommandParameter="{Binding}">
+                        <MenuItem.Icon>
+                            <c:Icon Data="{DynamicResource Ico.Copy}" Size="14"
+                                    Foreground="{DynamicResource Tx2Brush}"/>
+                        </MenuItem.Icon>
+                    </MenuItem>
                     <MenuItem x:Name="SelectItem" Header="Выделить" Style="{DynamicResource TrayMenuItem}"
                               Command="{x:Static v:ClipCommands.SelectItem}" CommandParameter="{Binding}">
                         <MenuItem.Icon>
@@ -71,9 +79,19 @@
                         </MenuItem.Icon>
                     </MenuItem>
                     <MenuItem Header="Сжать для Discord" Style="{DynamicResource TrayMenuItem}"
+                              Visibility="{Binding PlayVisibility}"
                               Command="{x:Static v:ClipCommands.Compress}" CommandParameter="{Binding}">
                         <MenuItem.Icon>
                             <c:Icon Data="{DynamicResource Ico.Box}" Size="14"
+                                    Foreground="{DynamicResource Tx2Brush}"/>
+                        </MenuItem.Icon>
+                    </MenuItem>
+                    <MenuItem Header="Экспорт в GIF" Style="{DynamicResource TrayMenuItem}"
+                              Visibility="{Binding PlayVisibility}"
+                              ToolTip="Сохранить первые 15 секунд в GIF (нужна полная сборка ffmpeg)"
+                              Command="{x:Static v:ClipCommands.ExportGif}" CommandParameter="{Binding}">
+                        <MenuItem.Icon>
+                            <c:Icon Data="{DynamicResource Ico.Film}" Size="14"
                                     Foreground="{DynamicResource Tx2Brush}"/>
                         </MenuItem.Icon>
                     </MenuItem>

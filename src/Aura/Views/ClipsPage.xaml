@@ -37,16 +37,49 @@
 
                 <Grid Width="230" Height="32" Margin="0,0,9,6">
                     <TextBox x:Name="SearchBox" Padding="30,0,8,0" VerticalContentAlignment="Center"
-                             TextChanged="Search_Changed" ToolTip="Поиск по игре или имени файла"/>
+                             TextChanged="Search_Changed" ToolTip="Поиск по игре, имени файла или разрешению"/>
                     <c:Icon Data="{DynamicResource Ico.Search}" Size="14" Foreground="{DynamicResource Tx3Brush}"
                             HorizontalAlignment="Left" VerticalAlignment="Center" Margin="10,0,0,0"/>
-                    <TextBlock x:Name="SearchHint" Text="Поиск по игре или имени" FontSize="12.5"
+                    <TextBlock x:Name="SearchHint" Text="Игра, файл, 1080p…" FontSize="12.5"
                                Foreground="{DynamicResource Tx3Brush}" IsHitTestVisible="False"
                                VerticalAlignment="Center" Margin="31,0,0,1"/>
                 </Grid>
 
-                <ComboBox x:Name="GameFilter" MinWidth="150" Margin="0,0,9,6"
+                <ComboBox x:Name="GameFilter" MinWidth="140" Margin="0,0,9,6"
                           SelectionChanged="Filter_Changed"/>
+
+                <ComboBox x:Name="DateFilter" MinWidth="126" Margin="0,0,9,6"
+                          ToolTip="Фильтр по дате сохранения"
+                          SelectionChanged="Filter_Changed">
+                    <ComboBoxItem Content="Все даты" IsSelected="True"/>
+                    <ComboBoxItem Content="Сегодня"/>
+                    <ComboBoxItem Content="За 7 дней"/>
+                    <ComboBoxItem Content="За 30 дней"/>
+                    <ComboBoxItem Content="За год"/>
+                </ComboBox>
+
+                <ComboBox x:Name="DurationFilter" MinWidth="136" Margin="0,0,9,6"
+                          ToolTip="Фильтр по длительности видео (клипы, чья длина ещё не загружена, остаются видны)"
+                          SelectionChanged="Filter_Changed">
+                    <ComboBoxItem Content="Любая длина" IsSelected="True"/>
+                    <ComboBoxItem Content="До 30 с"/>
+                    <ComboBoxItem Content="30 с – 2 мин"/>
+                    <ComboBoxItem Content="Дольше 2 мин"/>
+                </ComboBox>
+
+                <ComboBox x:Name="SizeFilter" MinWidth="136" Margin="0,0,9,6"
+                          ToolTip="Фильтр по размеру файла"
+                          SelectionChanged="Filter_Changed">
+                    <ComboBoxItem Content="Любой размер" IsSelected="True"/>
+                    <ComboBoxItem Content="До 10 МБ"/>
+                    <ComboBoxItem Content="10–100 МБ"/>
+                    <ComboBoxItem Content="100–500 МБ"/>
+                    <ComboBoxItem Content="Больше 500 МБ"/>
+                </ComboBox>
+
+                <Button x:Name="ResetFiltersButton" Content="Сбросить" Click="ResetFilters_Click"
+                        Style="{StaticResource BtnPlain}" Height="32" Margin="0,0,9,6"
+                        Visibility="Collapsed" ToolTip="Сбросить поиск и все фильтры"/>
             </WrapPanel>
 
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">

@@ -31,8 +31,9 @@ public sealed class NotificationService(SettingsManager settings, UiDispatcher d
     /// </summary>
     public bool Muted { get; set; }
 
-    /// <summary>Разовое уведомление: заголовок и необязательная вторая строка.</summary>
-    public void Show(NotificationKind kind, string message, string? detail = null)
+    /// <summary>Разовое уведомление: заголовок, необязательная вторая строка и кнопка быстрого действия.</summary>
+    public void Show(NotificationKind kind, string message, string? detail = null,
+                     string? actionLabel = null, Action? actionCallback = null)
     {
         if (Muted) return;
         var s = settings.Current;
@@ -51,7 +52,8 @@ public sealed class NotificationService(SettingsManager settings, UiDispatcher d
                 // дробила карточку. Без неё заголовок крупнее и стоит по центру
                 // (см. ToastWindow.ApplyTitleLayout).
                 new ToastContent(message, detail ?? "", icon, tint,
-                                 WantsThumbnail: kind is NotificationKind.Saved or NotificationKind.Screenshot),
+                                 WantsThumbnail: kind is NotificationKind.Saved or NotificationKind.Screenshot,
+                                 ActionLabel: actionLabel, ActionCallback: actionCallback),
                 s.NotificationPosition, s.NotificationDurationSeconds, Thumbnail);
         });
     }
@@ -85,13 +87,13 @@ public sealed class NotificationService(SettingsManager settings, UiDispatcher d
     }
 
     /// <summary>Второй этап: файл дописан — капсула разворачивается в карточку.</summary>
-    public void CompleteSaving(string title, string? detail)
+    public void CompleteSaving(string title, string? detail, string? actionLabel = null, Action? actionCallback = null)
     {
         if (Muted) return;
         var s = settings.Current;
         NotificationSounds.Play(s.SaveSound, s.CustomSaveSoundPath);
         if (!s.ShowNotifications) return;
-        dispatcher.Enqueue(() => _window?.CompleteToast(title, detail ?? ""));
+        dispatcher.Enqueue(() => _window?.CompleteToast(title, detail ?? "", actionLabel, actionCallback));
     }
 
     private ToastWindow Window() => _window ??= new ToastWindow();
