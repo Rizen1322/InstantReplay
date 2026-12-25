@@ -442,7 +442,7 @@ internal sealed class CaptureHostSession : IDisposable
             openedHandles.Clear();
 
             var parentFence = device5.CreateFence(1, FenceFlags.Shared);
-            IntPtr parentFenceShared = parentFence.CreateSharedHandle(null, null);
+            IntPtr parentFenceShared = parentFence.CreateSharedHandle(null, null!);
             IntPtr parentFenceForChild = DuplicateIntoChild(processHandle, parentFenceShared);
             CaptureHostNative.CloseHandle(parentFenceShared);
             for (int i = 0; i < CaptureHostProtocol.SlotCount; i++)

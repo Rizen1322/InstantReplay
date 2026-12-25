@@ -1,4 +1,5 @@
 using Aura.Core.Library;
+using Aura.Core.Storage;
 using Xunit;
 
 namespace InstantReplay.Tests;
@@ -13,6 +14,9 @@ public sealed class ClipQueryTests
 
     private static ClipQueryFields Shot(string game, string name, long sizeMb, DateTime localCreated) =>
         new(name, game, name + ".png", localCreated, sizeMb * Mb, IsScreenshot: true, IsProtected: false, Duration: null, Resolution: null);
+
+    private static ClipQueryFields Gif(string game, string name, long sizeMb, DateTime localCreated) =>
+        new(name, game, name + ".gif", localCreated, sizeMb * Mb, IsScreenshot: false, IsProtected: false, Duration: null, Resolution: null, IsGif: true);
 
     private static List<ClipQueryFields> Apply(IEnumerable<ClipQueryFields> items, ClipFilter filter) =>
         ClipQuery.Apply(items, filter, static x => x, Today);
@@ -92,5 +96,23 @@ public sealed class ClipQueryTests
         Assert.True(new ClipFilter(Size: ClipSizeFilter.UpTo10Mb).HasActiveFilters);
         Assert.True(new ClipFilter(Duration: ClipDurationFilter.Over2m).HasActiveFilters);
         Assert.True(new ClipFilter(Query: "cs2").HasActiveFilters);
+    }
+
+    [Fact]
+    public void Gif_is_included_in_library_and_excluded_from_screenshots_and_duration_filters()
+    {
+        Assert.True(ClipIndex.IsLibraryFile(@"C:\Videos\CS2\clutch.gif"));
+
+        var items = new[]
+        {
+            Video("CS2", "clip", 15, Today, TimeSpan.FromSeconds(20)),
+            Shot("CS2", "shot", 2, Today),
+            Gif("CS2", "loop", 4, Today),
+        };
+
+        Assert.Equal(["clip", "shot", "loop"], Apply(items, new(Type: ClipTypeFilter.All)).Select(i => i.Title));
+        Assert.Equal(["clip", "loop"], Apply(items, new(Type: ClipTypeFilter.Clips)).Select(i => i.Title));
+        Assert.Equal(["shot"], Apply(items, new(Type: ClipTypeFilter.Screenshots)).Select(i => i.Title));
+        Assert.Equal(["clip"], Apply(items, new(Duration: ClipDurationFilter.UpTo30s)).Select(i => i.Title));
     }
 }

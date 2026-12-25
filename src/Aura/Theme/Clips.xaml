@@ -57,7 +57,7 @@
                         </MenuItem.Icon>
                     </MenuItem>
                     <MenuItem Header="Копировать файл" Style="{DynamicResource TrayMenuItem}"
-                              Visibility="{Binding PlayVisibility}"
+                              Visibility="{Binding CopyFileVisibility}"
                               Command="{x:Static v:ClipCommands.CopyFile}" CommandParameter="{Binding}">
                         <MenuItem.Icon>
                             <c:Icon Data="{DynamicResource Ico.Copy}" Size="14"

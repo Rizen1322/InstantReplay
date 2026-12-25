@@ -47,7 +47,9 @@ public sealed class ClipItem : INotifyPropertyChanged
         SizeBytes = file.SizeBytes;
         Created = file.CreatedUtc.ToLocalTime();
         Title = Path.GetFileNameWithoutExtension(path);
-        IsScreenshot = Path.GetExtension(path).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg";
+        string ext = Path.GetExtension(path).ToLowerInvariant();
+        IsScreenshot = ext is ".png" or ".jpg" or ".jpeg";
+        IsGif = ext == ".gif";
 
         // Игра = имя папки, в которой лежит файл (раскладка Videos\Aura\<Игра>\).
         // Файл прямо в корне — значит раскладка по играм была выключена.
@@ -79,6 +81,7 @@ public sealed class ClipItem : INotifyPropertyChanged
     public DateTime Created { get; }
     public long SizeBytes { get; }
     public bool IsScreenshot { get; }
+    public bool IsGif { get; }
 
     public string SizeText => ByteSize.Format(SizeBytes);
     public string Subtitle => $"{Game} · {Created:HH:mm} · {SizeText}";
@@ -88,10 +91,12 @@ public sealed class ClipItem : INotifyPropertyChanged
         : Created.Date == DateTime.Today.AddDays(-1) ? Loc.T("yesterday")
         : Created.ToString("d MMM", DateCulture).TrimEnd('.');
 
-    /// <summary>Вторая строка карточки: размер и разрешение, у скриншота — пометка.</summary>
+    /// <summary>Вторая строка карточки: размер и разрешение, у скриншота и GIF — пометка.</summary>
     public string CardDetail => IsScreenshot
         ? $"{Loc.T("screenshot")}, {SizeText}"
-        : Resolution is { Length: > 0 } res ? $"{SizeText}, {res}" : SizeText;
+        : IsGif
+            ? (Resolution is { Length: > 0 } gifRes ? $"GIF, {SizeText}, {gifRes}" : $"GIF, {SizeText}")
+            : Resolution is { Length: > 0 } res ? $"{SizeText}, {res}" : SizeText;
     public string PlaceholderGlyph => IsScreenshot ? "\uE722" : "\uE714";
 
     /// <summary>Строка для шапки просмотра: всё, что известно о файле.</summary>
@@ -156,14 +161,17 @@ public sealed class ClipItem : INotifyPropertyChanged
     /// </summary>
     private string Badge => Path.GetExtension(FullPath).TrimStart('.').ToUpperInvariant();
 
-    public string DurationText => IsScreenshot ? Badge
+    public string DurationText => IsScreenshot || IsGif ? Badge
         : Duration is TimeSpan d ? FormatDuration(d) : "";
 
     public Visibility DurationVisibility =>
         DurationText.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
 
-    /// <summary>Кружок Play при наведении — только у видео: у картинки играть нечего.</summary>
-    public Visibility PlayVisibility => IsScreenshot ? Visibility.Collapsed : Visibility.Visible;
+    /// <summary>Кружок Play и видео-пункты меню — только у видеоклипов (.mp4).</summary>
+    public Visibility PlayVisibility => IsScreenshot || IsGif ? Visibility.Collapsed : Visibility.Visible;
+
+    /// <summary>Пункт «Копировать файл» — у видео и GIF.</summary>
+    public Visibility CopyFileVisibility => IsScreenshot ? Visibility.Collapsed : Visibility.Visible;
 
     /// <summary>Пункты меню, которые есть только у скриншотов (копирование картинки).</summary>
     public Visibility ScreenshotVisibility => IsScreenshot ? Visibility.Visible : Visibility.Collapsed;

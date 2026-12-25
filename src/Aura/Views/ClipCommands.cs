@@ -25,7 +25,7 @@ public static class ClipCommands
     /// <summary>Копировать файл в буфер обмена для быстрой вставки (Discord, Telegram, Проводник).</summary>
     public static ICommand CopyFile { get; } = new ClipAction(item => CopyFileToClipboard(item.FullPath), item => !item.IsScreenshot);
     /// <summary>Экспорт в анимированный GIF (нужна полная сборка ffmpeg).</summary>
-    public static ICommand ExportGif { get; } = new ClipAction(ExportGifAsync, item => !item.IsScreenshot);
+    public static ICommand ExportGif { get; } = new ClipAction(ExportGifAsync, item => !item.IsScreenshot && !item.IsGif);
     public static ICommand Protect { get; } = new ClipAction(item =>
     {
         try { item.ToggleProtection(); ProtectionChanged?.Invoke(); }
@@ -35,24 +35,24 @@ public static class ClipCommands
     public static ICommand Rename { get; } = new ClipAction(RenameAsync);
     public static ICommand Delete { get; } = new ClipAction(DeleteAsync);
 
-    /// <summary>Открыть встроенный редактор Aura. Для скриншотов пункт неактивен.</summary>
-    public static ICommand Edit { get; } = new ClipAction(ClipEditorWindow.ShowFor, item => !item.IsScreenshot);
+    /// <summary>Открыть встроенный редактор Aura. Для скриншотов и GIF пункт неактивен.</summary>
+    public static ICommand Edit { get; } = new ClipAction(ClipEditorWindow.ShowFor, item => !item.IsScreenshot && !item.IsGif);
     public static ICommand EditMany { get; } = new ClipsAction(items =>
     {
-        if (items.Any(i => i.IsScreenshot))
-        { Dialogs.Say("Выберите видео", "Для монтажа выделите только видео, без скриншотов."); return; }
+        if (items.Any(i => i.IsScreenshot || i.IsGif))
+        { Dialogs.Say("Выберите видео", "Для монтажа выделите только видео, без скриншотов и GIF."); return; }
         if (items.Count == 1) ClipEditorWindow.ShowFor(items[0]);
         else VideoAssemblyWindow.ShowFiles(items.Select(i => i.FullPath));
     });
 
-    /// <summary>Пережать под лимит вложения. Скриншоты и так лёгкие.</summary>
-    public static ICommand Compress { get; } = new ClipAction(CompressAsync, item => !item.IsScreenshot);
+    /// <summary>Пережать под лимит вложения. Скриншоты и GIF и так лёгкие.</summary>
+    public static ICommand Compress { get; } = new ClipAction(CompressAsync, item => !item.IsScreenshot && !item.IsGif);
 
     /// <summary>
     /// Сделать запись обычным MP4 для Vegas и других строгих редакторов. Данные не
     /// перекодируются: дописывается оглавление, это доли секунды.
     /// </summary>
-    public static ICommand MakeCompatible { get; } = new ClipAction(MakeCompatibleAsync, item => !item.IsScreenshot);
+    public static ICommand MakeCompatible { get; } = new ClipAction(MakeCompatibleAsync, item => !item.IsScreenshot && !item.IsGif);
 
     /// <summary>
     /// «Выделить» из меню карточки: включает режим выделения и берёт эту запись
@@ -272,7 +272,15 @@ public static class ClipCommands
     /// длительности и при нехватке опускает разрешение — 1440p на 400 кбит/с
     /// выглядит хуже, чем 720p на тех же килобитах.
     /// </summary>
-    private static async void CompressAsync(ClipItem item) => await CompressPathAsync(item.FullPath, item.Duration);
+    private static async void CompressAsync(ClipItem item)
+    {
+        try { await CompressPathAsync(item.FullPath, item.Duration); }
+        catch (Exception ex)
+        {
+            Log.Error("Library", ex);
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, "Не удалось сжать", ex.Message);
+        }
+    }
 
     /// <summary>Пережать файл по пути под лимит вложения и сразу скопировать результат в буфер обмена.</summary>
     public static void CompressPath(string path) => _ = CompressPathAsync(path, null);
@@ -387,11 +395,13 @@ public static class ClipCommands
 
             string output = await Core.Tools.Ffmpeg.ExportGifAsync(ffmpeg, item.FullPath, duration.Value, ct: cancellation.Token);
             long size = new FileInfo(output).Length;
+            Services.Storage.RegisterSaved(output);
             bool copied = TryCopyFileQuietly(output);
             string detail = copied
                 ? $"{Core.Storage.ByteSize.Format(size)} · скопировано в буфер"
                 : Core.Storage.ByteSize.Format(size);
             Services.Notifications.Show(Core.Notifications.NotificationKind.Saved, "GIF готов", detail);
+            NotifyClipAdded(output);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
@@ -420,10 +430,21 @@ public static class ClipCommands
 
     private static async Task<string?> InstallFfmpegWithPromptAsync(string prompt)
     {
+        if (_compression is { } active)
+        {
+            if (!active.IsCancellationRequested &&
+                Dialogs.Ask("Уже выполняю экспорт", "Остановить текущую операцию?", "Остановить") &&
+                _compression == active)
+                active.Cancel();
+            return null;
+        }
+
         if (!Dialogs.Ask("Нужен FFmpeg", prompt, "Установить"))
             return null;
 
+        if (_compression is not null) return null;
         using var cancellation = new CancellationTokenSource();
+        _compression = cancellation;
         Aura.Notifications.ToastWindow? toast = null;
         try
         {
@@ -446,6 +467,7 @@ public static class ClipCommands
         }
         finally
         {
+            _compression = null;
             toast?.Close();
         }
     }

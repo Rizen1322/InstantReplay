@@ -69,7 +69,8 @@ public readonly record struct ClipQueryFields(
     bool IsScreenshot,
     bool IsProtected,
     TimeSpan? Duration,
-    string? Resolution);
+    string? Resolution,
+    bool IsGif = false);
 
 /// <summary>Фильтрация и сортировка библиотеки клипов без зависимостей от WPF.</summary>
 public static class ClipQuery
@@ -119,7 +120,7 @@ public static class ClipQuery
 
             if (filter.Duration != ClipDurationFilter.All)
             {
-                if (f.IsScreenshot) return false;
+                if (f.IsScreenshot || f.IsGif) return false;
                 if (f.Duration is TimeSpan d)
                 {
                     bool durationOk = filter.Duration switch

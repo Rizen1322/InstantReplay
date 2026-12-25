@@ -166,6 +166,7 @@ internal static class Program
         string appDir = Path.Combine(fullRoot, "app");
         string marker = Path.Combine(fullRoot, InstallMarkerName);
         string legacyUninstaller = Path.Combine(fullRoot, "Uninstall.exe");
+        string ffmpegDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Aura", "ffmpeg");
 
         TryDelete(legacyUninstaller);
         TryDelete(marker);
@@ -174,9 +175,10 @@ internal static class Program
         string escapedApp = appDir.Replace("'", "''", StringComparison.Ordinal);
         string escapedMarker = marker.Replace("'", "''", StringComparison.Ordinal);
         string escapedLegacy = legacyUninstaller.Replace("'", "''", StringComparison.Ordinal);
+        string escapedFfmpeg = ffmpegDir.Replace("'", "''", StringComparison.Ordinal);
         string script =
             "Start-Sleep -Seconds 2; " +
-            $"$root = '{escapedRoot}'; $app = '{escapedApp}'; " +
+            $"$root = '{escapedRoot}'; $app = '{escapedApp}'; $ffmpeg = '{escapedFfmpeg}'; " +
             "function Test-NoReparse([string]$p) { " +
             "  if (-not (Test-Path -LiteralPath $p)) { return $true } " +
             "  $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; " +
@@ -184,6 +186,7 @@ internal static class Program
             "}; " +
             "if ((Test-NoReparse $root) -and (Test-NoReparse $app)) { " +
             "  if (Test-Path -LiteralPath $app) { Remove-Item -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue }; " +
+            "  if ((Test-NoReparse $ffmpeg) -and (Test-Path -LiteralPath $ffmpeg)) { Remove-Item -LiteralPath $ffmpeg -Recurse -Force -ErrorAction SilentlyContinue }; " +
             $"  Remove-Item -LiteralPath '{escapedMarker}' -Force -ErrorAction SilentlyContinue; " +
             $"  Remove-Item -LiteralPath '{escapedLegacy}' -Force -ErrorAction SilentlyContinue; " +
             "  if ((Test-Path -LiteralPath $root) -and ((Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)) { " +

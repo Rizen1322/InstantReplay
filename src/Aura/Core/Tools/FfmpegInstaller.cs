@@ -1,18 +1,24 @@
 using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
+using System.Security.Cryptography;
 using Aura.Core.Logging;
 
 namespace Aura.Core.Tools;
 
 /// <summary>
 /// Автоматическая загрузка и установка полной LGPL-сборки FFmpeg (с поддержкой GIF)
-/// в защищённую папку Program Files\Aura\ffmpeg.
+/// в защищённую папку Program Files\Aura\ffmpeg с проверкой SHA-256.
 /// </summary>
 public static class FfmpegInstaller
 {
+    public const string ArchiveName = "ffmpeg-master-latest-win64-lgpl.zip";
+
     public const string DownloadUrl =
-        "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-lgpl.zip";
+        "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/" + ArchiveName;
+
+    public const string ChecksumsUrl =
+        "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/checksums.sha256";
 
     public static string InstallDirectory =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Aura", "ffmpeg");
@@ -39,6 +45,9 @@ public static class FfmpegInstaller
 
         try
         {
+            status?.Report("Проверяю контрольную сумму FFmpeg…");
+            string? expectedSha256 = await FetchExpectedSha256Async(ct);
+
             Log.Info("Ffmpeg", $"Скачиваю полный FFmpeg: {DownloadUrl}");
             status?.Report("Скачиваю FFmpeg…");
 
@@ -46,6 +55,7 @@ public static class FfmpegInstaller
             response.EnsureSuccessStatusCode();
 
             long total = response.Content.Headers.ContentLength ?? -1;
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             await using (var remote = await response.Content.ReadAsStreamAsync(ct))
             await using (var local = new FileStream(tempZip, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true))
             {
@@ -56,6 +66,7 @@ public static class FfmpegInstaller
                 {
                     int read = await remote.ReadAsync(buffer, ct);
                     if (read == 0) break;
+                    hasher.AppendData(buffer, 0, read);
                     await local.WriteAsync(buffer.AsMemory(0, read), ct);
                     received += read;
                     if (total > 0)
@@ -76,6 +87,14 @@ public static class FfmpegInstaller
             }
 
             ct.ThrowIfCancellationRequested();
+            if (expectedSha256 is not null)
+            {
+                string actualSha256 = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+                if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"Контрольная сумма архива FFmpeg не совпала ({actualSha256[..12]} != {expectedSha256[..12]}).");
+                Log.Info("Ffmpeg", $"SHA-256 архива FFmpeg подтверждён: {actualSha256}");
+            }
+
             status?.Report("Распаковываю FFmpeg…");
 
             using (var archive = ZipFile.OpenRead(tempZip))
@@ -110,6 +129,40 @@ public static class FfmpegInstaller
         {
             try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
             try { if (File.Exists(tempExe)) File.Delete(tempExe); } catch { }
+        }
+    }
+
+    internal static string? ParseSha256(string checksumsText, string fileName)
+    {
+        foreach (string rawLine in checksumsText.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string line = rawLine.Trim();
+            if (line.Length < 66) continue;
+            string[] parts = line.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2) continue;
+            string hash = parts[0].Trim();
+            string name = parts[^1].Trim().TrimStart('*');
+            if (hash.Length == 64 &&
+                hash.All(Uri.IsHexDigit) &&
+                string.Equals(Path.GetFileName(name), fileName, StringComparison.OrdinalIgnoreCase))
+            {
+                return hash.ToLowerInvariant();
+            }
+        }
+        return null;
+    }
+
+    private static async Task<string?> FetchExpectedSha256Async(CancellationToken ct)
+    {
+        try
+        {
+            string text = await Http.GetStringAsync(ChecksumsUrl, ct);
+            return ParseSha256(text, ArchiveName);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log.Warn("Ffmpeg", $"Не удалось получить checksums.sha256: {ex.Message}");
+            return null;
         }
     }
 }

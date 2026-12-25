@@ -45,6 +45,8 @@ public partial class ToastWindow : Window
     public Action? CancelAction { get; init; }
     private Action? _actionCallback;
 
+    public bool HasActiveAction => IsVisible && ActionButton.Visibility == Visibility.Visible;
+
     private void ActionClick(object sender, RoutedEventArgs e)
     {
         var callback = _actionCallback;

@@ -198,7 +198,12 @@ public partial class ClipsPage : PageBase
             }
         }
         bool complete = false;
-        var clips = await Task.Run(() => ClipLibrary.ScanAll(root, shots, out complete));
+        var clips = await Task.Run(() =>
+        {
+            var scanned = ClipLibrary.ScanAll(root, shots, out complete);
+            ClipThumbnails.PreloadCachedMeta(scanned);
+            return scanned;
+        });
         if (version != _reloadVersion) return;
         _reloadInProgress = false;
         var existing = new Dictionary<string, ClipItem>(StringComparer.OrdinalIgnoreCase);
@@ -316,7 +321,7 @@ public partial class ClipsPage : PageBase
 
         var items = ClipQuery.Apply(_all, filter, i => new ClipQueryFields(
             i.Title, i.Game, i.FileName, i.Created, i.SizeBytes,
-            i.IsScreenshot, i.IsProtected, i.Duration, i.Resolution));
+            i.IsScreenshot, i.IsProtected, i.Duration, i.Resolution, i.IsGif));
         _shown = items;
         UpdateSelectionBar();   // список сменился — пересчитываем панель
         long bytes = items.Sum(i => i.SizeBytes);

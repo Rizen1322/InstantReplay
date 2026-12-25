@@ -225,7 +225,7 @@ internal sealed unsafe class CaptureHostRing : IDisposable
             // Начальное значение 0: первое же Signal(1) действительно означает
             // «копия кадра завершена», а не совпадает со стартовым состоянием.
             ChildFence = device5.CreateFence(0, FenceFlags.Shared);
-            ChildFenceHandle = ChildFence.CreateSharedHandle(null, null);
+            ChildFenceHandle = ChildFence.CreateSharedHandle(null, null!);
         }
         Context4 = context.QueryInterface<ID3D11DeviceContext4>();
         var desc = new Texture2DDescription

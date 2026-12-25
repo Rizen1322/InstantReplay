@@ -55,7 +55,8 @@ public sealed class ClipIndex
         if (!ext.Equals(".mp4", StringComparison.OrdinalIgnoreCase))
             return ext.Equals(".png", StringComparison.OrdinalIgnoreCase)
                 || ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
-                || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase);
+                || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".gif", StringComparison.OrdinalIgnoreCase);
 
         var stem = System.IO.Path.GetFileNameWithoutExtension(path.AsSpan());
         if (stem.EndsWith(".part", StringComparison.OrdinalIgnoreCase)) return false;

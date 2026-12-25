@@ -156,7 +156,8 @@ public static class ClipThumbnails
         {
             var file = await StorageFile.GetFileFromPathAsync(item.FullPath).AsTask().ConfigureAwait(false);
 
-            if (item.IsScreenshot)
+            bool isVisualImage = item.IsScreenshot || item.IsGif;
+            if (isVisualImage)
             {
                 try
                 {
@@ -180,7 +181,7 @@ public static class ClipThumbnails
             bool noDecoder = false;
 
             using (var thumb = await file.GetThumbnailAsync(
-                       item.IsScreenshot ? ThumbnailMode.PicturesView : ThumbnailMode.VideosView,
+                       isVisualImage ? ThumbnailMode.PicturesView : ThumbnailMode.VideosView,
                        ThumbWidth, ThumbnailOptions.ResizeThumbnail).AsTask().ConfigureAwait(false))
             {
                 // ThumbnailType.Icon — generic-иконка файла: система не смогла декодировать
@@ -188,7 +189,7 @@ public static class ClipThumbnails
                 // смотрится хуже нашей заглушки, поэтому не берём её, но запоминаем причину.
                 if (thumb is not null && thumb.Size > 0 && thumb.Type == ThumbnailType.Image)
                     bytes = await ToJpegAsync(thumb).ConfigureAwait(false);
-                else if (!item.IsScreenshot)
+                else if (!isVisualImage)
                     noDecoder = true;
             }
 
@@ -364,6 +365,33 @@ public static class ClipThumbnails
             }
         }
         catch { }
+    }
+
+    /// <summary>
+    /// Быстро подгрузить кэшированные метаданные (длительность и разрешение) из .meta
+    /// до отрисовки, чтобы фильтры и поиск работали по всей коллекции, не дожидаясь скролла.
+    /// </summary>
+    public static void PreloadCachedMeta(IEnumerable<ClipItem> items)
+    {
+        if (!Directory.Exists(CacheDir)) return;
+        foreach (var item in items)
+        {
+            if (item.Duration is not null && item.Resolution is not null) continue;
+            try
+            {
+                string metaFile = Path.Combine(CacheDir, CacheKey(item) + ".meta");
+                if (!File.Exists(metaFile)) continue;
+                using var stream = new FileStream(metaFile, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream, System.Text.Encoding.UTF8);
+                TimeSpan? duration = null;
+                string? resolution = null;
+                ParseMeta(reader.ReadToEnd(), ref duration, ref resolution);
+                if (item.Duration is null && duration is not null) item.Duration = duration;
+                if (item.Resolution is null && resolution is not null) item.Resolution = resolution;
+            }
+            catch { }
+        }
     }
 
     private static string CacheKey(ClipItem item)

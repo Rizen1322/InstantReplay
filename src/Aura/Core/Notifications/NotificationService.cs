@@ -45,6 +45,9 @@ public sealed class NotificationService(SettingsManager settings, UiDispatcher d
 
         dispatcher.Enqueue(() =>
         {
+            if (kind == NotificationKind.Info && actionCallback is null && _window?.HasActiveAction == true)
+                return;
+
             var (icon, tint) = Look(kind);
             Window().ShowToast(
                 // Второй строки по умолчанию нет: у включения повтора и старта записи
