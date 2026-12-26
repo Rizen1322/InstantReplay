@@ -150,7 +150,7 @@ internal sealed class EncoderTexturePool : IDisposable
                 IDXGIKeyedMutex? captureLock = null;
                 try
                 {
-                    capture = Aura.Core.Diagnostics.GpuResourceLedger.Track(captureDevice.CreateTexture2D(desc), "общий пул");
+                    capture = KeepResident(Aura.Core.Diagnostics.GpuResourceLedger.Track(captureDevice.CreateTexture2D(desc), "общий пул"));
                     captureLock = capture.QueryInterface<IDXGIKeyedMutex>();
                     using (var resource = capture.QueryInterface<IDXGIResource>()) handles[i] = resource.SharedHandle;
                     _shared[i] = new SharedSlot(null, null, capture, captureLock);
@@ -227,10 +227,10 @@ internal sealed class EncoderTexturePool : IDisposable
                 IDXGIKeyedMutex? captureLock = null;
                 try
                 {
-                    encoder = Aura.Core.Diagnostics.GpuResourceLedger.Track(encoderDevice.CreateTexture2D(desc), "общий пул");
+                    encoder = KeepResident(Aura.Core.Diagnostics.GpuResourceLedger.Track(encoderDevice.CreateTexture2D(desc), "общий пул"));
                     encoderLock = encoder.QueryInterface<IDXGIKeyedMutex>();
                     using var resource = encoder.QueryInterface<IDXGIResource>();
-                    capture = captureDevice.OpenSharedResource<ID3D11Texture2D>(resource.SharedHandle);
+                    capture = KeepResident(captureDevice.OpenSharedResource<ID3D11Texture2D>(resource.SharedHandle));
                     captureLock = capture.QueryInterface<IDXGIKeyedMutex>();
                     _shared[i] = new SharedSlot(encoder, encoderLock, capture, captureLock);
                     _slots[i] = capture;

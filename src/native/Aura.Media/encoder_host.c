@@ -27,6 +27,10 @@
 #include <dxgi1_2.h>
 #include <shellapi.h>
 
+#ifndef DXGI_RESOURCE_PRIORITY_MAXIMUM
+#define DXGI_RESOURCE_PRIORITY_MAXIMUM 0xc8000000u
+#endif
+
 // ---------------------------------------------------------------- раскладка блока
 
 #define HOST_MAGIC        0x31484E56   // "VNH1"
@@ -171,6 +175,7 @@ static int handle_open(void) {
             destroy_all();
             return 0;
         }
+        ID3D11Texture2D_SetEvictionPriority(g_inputs[i], DXGI_RESOURCE_PRIORITY_MAXIMUM);
         g_inputCount = i + 1;
     }
     return 1;
@@ -198,6 +203,7 @@ static int handle_attach(void) {
             }
             return 0;
         }
+        ID3D11Texture2D_SetEvictionPriority(g_shared[i], DXGI_RESOURCE_PRIORITY_MAXIMUM);
         hr = ID3D11Texture2D_QueryInterface(g_shared[i], &IID_IDXGIKeyedMutex, (void**)&g_sharedLock[i]);
         if (FAILED(hr)) {
             error_text("у общей текстуры нет ключа");
