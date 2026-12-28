@@ -1,5 +1,7 @@
 // Пространство имён — SystemIntegration, а не System: внутри Aura.Core короткое
 // «System» перекрыло бы системное, и System.Threading перестал бы находиться.
+using Aura.Core.Settings;
+
 namespace Aura.Core.SystemIntegration;
 
 /// <summary>Что нового в одной версии: заголовок и короткие строчки по делу.</summary>
@@ -22,7 +24,25 @@ public sealed record ChangelogEntry(string Version, string Headline, string[] It
 /// </summary>
 public static class Changelog
 {
-    public static readonly ChangelogEntry[] Entries =
+    public static ChangelogEntry[] Entries =>
+    [
+        new("3.2.0", Loc.Text("Плагины и клавиши в видео", "Plugins and input overlays"),
+        [
+            Loc.Text("Добавьте файл .cs в папку плагинов. Aura сама его соберёт. На вкладке «Плагины» есть готовый промпт для ИИ.",
+                     "Drop a .cs file into the plugins folder. Aura builds it automatically. The Plugins tab includes a prompt for your AI assistant."),
+            Loc.Text("Включите Keyframe, выберите клавиши, кнопки мыши и цвета. Показывайте их только в видео или ещё и поверх игры.",
+                     "Enable Keyframe and choose keys, mouse buttons and colors. Show them in videos only or over your game as well."),
+            Loc.Text("Задайте частоту кадров вручную или выберите частоту монитора.",
+                     "Set a custom frame rate or match your monitor’s refresh rate."),
+            Loc.Text("Aura подбирает язык по системе. Русский и английский можно переключать на вкладке «Приложение».",
+                     "Aura follows your system language. Switch between Russian and English in the App tab."),
+            Loc.Text("После обрезки видео в уведомлении видны миниатюра и размер файла.",
+                     "After trimming a video, the notification shows a thumbnail and file size."),
+        ]),
+        .. History
+    ];
+
+    private static readonly ChangelogEntry[] History =
     [
         new("3.1.3", "Удержание текстур NVENC в видеопамяти",
         [

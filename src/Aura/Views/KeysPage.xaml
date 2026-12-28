@@ -1,6 +1,7 @@
 <views:PageBase x:Class="Aura.Views.KeysPage"
                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                xmlns:l="clr-namespace:Aura.Core.Settings"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                 xmlns:c="clr-namespace:Aura.Controls"
                 xmlns:views="clr-namespace:Aura.Views">
 
@@ -14,10 +15,10 @@
             <StackPanel Margin="0,0,0,40">
                 <Grid Margin="2,0,0,10">
                     <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="Клавиши" Style="{StaticResource PageTitle}" Margin="0"/>
-                        <TextBlock Text="Работают поверх любой игры" Style="{StaticResource Lede}" Margin="12,0,0,5" VerticalAlignment="Bottom"/>
+                        <TextBlock Text="{l:Tr 'Клавиши', 'Hotkeys'}" Style="{StaticResource PageTitle}" Margin="0"/>
+                        <TextBlock Text="{l:Tr 'Работают поверх любой игры', 'Work even when a game is in focus'}" Style="{StaticResource Lede}" Margin="12,0,0,5" VerticalAlignment="Bottom"/>
                     </StackPanel>
-                    <Button Content="Вернуть стандартные" HorizontalAlignment="Right" Style="{StaticResource BtnPlain}"
+                    <Button Content="{l:Tr 'Вернуть стандартные', 'Restore defaults'}" HorizontalAlignment="Right" Style="{StaticResource BtnPlain}"
                             Height="30" Click="Reset_Click" c:Deco.Icon="{DynamicResource Ico.Undo}"/>
                 </Grid>
 
@@ -31,12 +32,12 @@
                     </StackPanel>
                 </Border>
 
-                <TextBlock Text="Повтор" Style="{StaticResource GroupLabel}" Margin="4,10,4,7"/>
+                <TextBlock Text="{l:Tr 'Повтор', 'Replay'}" Style="{StaticResource GroupLabel}" Margin="4,10,4,7"/>
                 <Border Style="{StaticResource Card}">
                     <StackPanel x:Name="Rows"/>
                 </Border>
 
-                <TextBlock Text="Запись и скриншоты" Style="{StaticResource GroupLabel}"/>
+                <TextBlock Text="{l:Tr 'Запись и скриншоты', 'Recording and screenshots'}" Style="{StaticResource GroupLabel}"/>
                 <Border Style="{StaticResource Card}">
                     <StackPanel x:Name="Rows2"/>
                 </Border>
@@ -46,14 +47,14 @@
         <StackPanel x:Name="Aside" Grid.Column="1" Margin="2,0,0,0">
             <Border Style="{StaticResource AsidePanel}">
                 <StackPanel>
-                    <TextBlock Text="Как назначить" Style="{StaticResource AsideTitle}"/>
+                    <TextBlock Text="{l:Tr 'Как назначить', 'Assign a hotkey'}" Style="{StaticResource AsideTitle}"/>
                     <TextBlock Style="{StaticResource AsideNote}"
-                               Text="Нажми на сочетание, затем жми клавишу или кнопку мыши. Esc снимает назначение. Боковые кнопки мыши тоже подходят."/>
+                               Text="{l:Tr 'Нажми на сочетание, затем жми клавишу или кнопку мыши. Esc снимает назначение. Боковые кнопки мыши тоже подходят.', 'Click a shortcut, then press a key or mouse button. Esc clears it. Side mouse buttons are supported.'}"/>
                 </StackPanel>
             </Border>
             <Border Style="{StaticResource AsidePanel}">
                 <StackPanel>
-                    <TextBlock Text="Проверка сочетаний" Style="{StaticResource AsideTitle}"/>
+                    <TextBlock Text="{l:Tr 'Проверка сочетаний', 'Shortcut conflicts'}" Style="{StaticResource AsideTitle}"/>
                     <TextBlock x:Name="TakenSummary" Style="{StaticResource AsideNote}" Margin="0,0,0,6"/>
                     <Grid x:Name="TakenList">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>

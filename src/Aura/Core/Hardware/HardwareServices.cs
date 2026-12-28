@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Net.Http;
 using System.Management;
 using System.Net.Http.Json;
@@ -62,7 +63,7 @@ public static class HardwareInfoService
                 string drv = (o["DriverVersion"] as string) ?? "";
                 long vram = dxgiVram.TryGetValue(name, out long dedicated) ? dedicated
                           : Convert.ToInt64(o["AdapterRAM"] ?? 0L);
-                gpus.Add(new GpuInfo(name, drv, vram > 0 ? $"{Math.Round(vram / (1024.0 * 1024 * 1024)):0} ГБ" : "—"));
+                gpus.Add(new GpuInfo(name, drv, vram > 0 ? (Loc.English ? $"{Math.Round(vram / (1024.0 * 1024 * 1024)):0} GB" : $"{Math.Round(vram / (1024.0 * 1024 * 1024)):0} ГБ") : "—"));
             }
         }
         catch (Exception ex) { Log.Warn("HW", $"GPU WMI: {ex.Message}"); }
@@ -77,7 +78,7 @@ public static class HardwareInfoService
                 ramTotal += cap;
                 uint speed = Convert.ToUInt32(o["Speed"] ?? 0u);
                 if (speed > ramSpeed) ramSpeed = speed;
-                modules.Add($"{cap / (1024L * 1024 * 1024)} ГБ {(o["Manufacturer"] as string)?.Trim()} @ {speed} МГц");
+                modules.Add((Loc.English ? $"{cap / (1024L * 1024 * 1024)} GB {(o["Manufacturer"] as string)?.Trim()} @ {speed} MHz" : $"{cap / (1024L * 1024 * 1024)} ГБ {(o["Manufacturer"] as string)?.Trim()} @ {speed} МГц"));
             }
         }
         catch (Exception ex) { Log.Warn("HW", $"RAM WMI: {ex.Message}"); }
@@ -96,7 +97,7 @@ public static class HardwareInfoService
         {
             using var s = new ManagementObjectSearcher("SELECT Caption, BuildNumber FROM Win32_OperatingSystem");
             foreach (ManagementObject o in s.Get())
-                os = $"{(o["Caption"] as string)?.Trim()} (сборка {o["BuildNumber"]})";
+                os = (Loc.English ? $"{(o["Caption"] as string)?.Trim()} (build {o["BuildNumber"]})" : $"{(o["Caption"] as string)?.Trim()} (сборка {o["BuildNumber"]})");
         }
         catch { }
 
@@ -106,11 +107,11 @@ public static class HardwareInfoService
             var dm = new Interop.NativeMethods.DEVMODEW();
             dm.dmSize = (ushort)System.Runtime.InteropServices.Marshal.SizeOf<Interop.NativeMethods.DEVMODEW>();
             if (Interop.NativeMethods.EnumDisplaySettingsW(null, Interop.NativeMethods.ENUM_CURRENT_SETTINGS, ref dm))
-                display = $"{dm.dmPelsWidth}×{dm.dmPelsHeight} @ {dm.dmDisplayFrequency} Гц";
+                display = (Loc.English ? $"{dm.dmPelsWidth}×{dm.dmPelsHeight} @ {dm.dmDisplayFrequency} Hz" : $"{dm.dmPelsWidth}×{dm.dmPelsHeight} @ {dm.dmDisplayFrequency} Гц");
         }
         catch { }
 
-        string ram = $"{ramTotal / (1024.0 * 1024 * 1024):0} ГБ" + (ramSpeed > 0 ? $" · {ramSpeed} МГц" : "");
+        string ram = (Loc.English ? $"{ramTotal / (1024.0 * 1024 * 1024):0} GB" : $"{ramTotal / (1024.0 * 1024 * 1024):0} ГБ") + (ramSpeed > 0 ? (Loc.English ? $" · {ramSpeed} MHz" : $" · {ramSpeed} МГц") : "");
         return new HardwareInfo(cpu, cores, threads, gpus, ram, modules, mb, os, display);
     }
 }

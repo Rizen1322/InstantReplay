@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -60,16 +61,16 @@ public partial class VideoAssemblyWindow
                     Margin = new Thickness(3, 0, 0, 0), ToolTip = tip,
                     Style = (Style)FindResource("Btn"), Focusable = false
                 };
-                var solo = Control("S", "Только эта дорожка · X");
-                var mute = Control("M", "Заглушить дорожку · Z");
+                var solo = Control("S", Loc.Text("Только эта дорожка · X", "Solo track · X"));
+                var mute = Control("M", Loc.Text("Заглушить дорожку · Z", "Mute track · Z"));
                 DockPanel.SetDock(solo, Dock.Right); DockPanel.SetDock(mute, Dock.Right);
                 top.Children.Add(solo); top.Children.Add(mute);
-                top.Children.Add(new TextBlock { Text = $"A{i + 1}   Звук {i + 1}", VerticalAlignment = VerticalAlignment.Center, FontWeight = FontWeights.SemiBold, FontSize = 11 });
+                top.Children.Add(new TextBlock { Text = (Loc.English ? $"A{i + 1}   Audio {i + 1}" : $"A{i + 1}   Звук {i + 1}"), VerticalAlignment = VerticalAlignment.Center, FontWeight = FontWeights.SemiBold, FontSize = 11 });
                 body.Children.Add(top);
                 var volumeRow = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
                 var db = new TextBlock { Width = 48, TextAlignment = TextAlignment.Right, VerticalAlignment = VerticalAlignment.Center, FontSize = 10 };
                 DockPanel.SetDock(db, Dock.Right); volumeRow.Children.Add(db);
-                var volume = new Slider { Width = double.NaN, Minimum = 0, Maximum = 1, TickFrequency = .05, IsSnapToTickEnabled = true, Focusable = false, ToolTip = "Громкость дорожки · колесо над дорожкой или заголовком" };
+                var volume = new Slider { Width = double.NaN, Minimum = 0, Maximum = 1, TickFrequency = .05, IsSnapToTickEnabled = true, Focusable = false, ToolTip = Loc.Text("Громкость дорожки · колесо над дорожкой или заголовком", "Track volume · scroll over the track or its header") };
                 volumeRow.Children.Add(volume); body.Children.Add(volumeRow);
                 var row = new Border { Height = Controls.AssemblyTimeline.AudioLaneHeight, BorderThickness = new Thickness(3, 0, 1, 1), Child = body };
                 row.SetResourceReference(Border.BorderBrushProperty, "SepBrush");
@@ -103,10 +104,10 @@ public partial class VideoAssemblyWindow
         }
         _changingAudioHeaders = false;
         Timeline.AnySolo = AnyAudioSolo; Timeline.InvalidateVisual();
-        LinkAudio.Content = Segments.SelectedItem is VideoSegment { AudioLinked: false } ? "Раздельно · G" : "Связаны · U";
+        LinkAudio.Content = Segments.SelectedItem is VideoSegment { AudioLinked: false } ? Loc.Text("Раздельно · G", "Unlinked · G") : Loc.Text("Связаны · U", "Linked · U");
         SelectionInfo.Text = Timeline.SelectedAudioTrack >= 0
-            ? $"Звук {Timeline.SelectedAudioTrack + 1} · S — разрезать\n" + (Segments.SelectedItem is VideoSegment { AudioLinked: false } ? "Delete — убрать звук, сохранив видео" : "U — отделить звук от видео")
-            : "Тяните клип для сдвига, края — для обрезки. U — отделить звук.";
+            ? (Loc.English ? $"Audio {Timeline.SelectedAudioTrack + 1} · S to split\n" : $"Звук {Timeline.SelectedAudioTrack + 1} · S — разрезать\n") + (Segments.SelectedItem is VideoSegment { AudioLinked: false } ? Loc.Text("Delete — убрать звук, сохранив видео", "Delete to remove audio and keep video") : Loc.Text("U — отделить звук от видео", "U to unlink audio from video"))
+            : Loc.Text("Тяните клип для сдвига, края — для обрезки. U — отделить звук.", "Drag clips to move or edges to trim. Press U to unlink audio.");
     }
 
     private void RememberAudioEdit(int clip, int track, double eventStart, bool coalesce)
@@ -266,12 +267,12 @@ public partial class VideoAssemblyWindow
             media.AddOption(":start-time=" + start.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture));
             var player = new LibVLCSharp.Shared.MediaPlayer(vlc);
             // MMDevice volume/mute controls the shared process session, not an individual track.
-            if (!player.SetAudioOutput("directsound")) { player.Dispose(); media.Dispose(); throw new InvalidOperationException("Не удалось открыть независимый вывод звука."); }
+            if (!player.SetAudioOutput("directsound")) { player.Dispose(); media.Dispose(); throw new InvalidOperationException(Loc.Text("Не удалось открыть независимый вывод звука.", "Could not open a separate audio output.")); }
             player.Mute = true;
             bool keep = false;
             try
             {
-                if (!await Task.Run(() => player.Play(media))) throw new InvalidOperationException("Не удалось открыть звуковую дорожку.");
+                if (!await Task.Run(() => player.Play(media))) throw new InvalidOperationException(Loc.Text("Не удалось открыть звуковую дорожку.", "Could not open audio track."));
                 for (int attempt = 0; attempt < 100 && player.State is not (VLCState.Paused or VLCState.Error or VLCState.Ended); attempt++)
                 {
                     await Task.Delay(20, _lifetime.Token);
@@ -286,7 +287,7 @@ public partial class VideoAssemblyWindow
                     if (revision != _assemblyLoadRevision) return;
                     tracks = player.AudioTrackDescription.Where(t => t.Id >= 0).ToArray();
                 }
-                if (track >= tracks.Length) throw new InvalidOperationException("Звуковая дорожка недоступна для предпросмотра.");
+                if (track >= tracks.Length) throw new InvalidOperationException(Loc.Text("Звуковая дорожка недоступна для предпросмотра.", "Audio track unavailable for preview."));
                 if (player.AudioTrack != tracks[track].Id) player.SetAudioTrack(tracks[track].Id);
                 if (_lifetime.IsCancellationRequested || revision != _assemblyLoadRevision) return;
                 _audioPlayers.Add((player, media, track)); keep = true;
@@ -403,6 +404,6 @@ public partial class VideoAssemblyWindow
         finally { _restartingAudio.Remove(audio.Player); }
     }
 
-    private void Shortcuts_Click(object sender, RoutedEventArgs e) => Dialogs.Say("Клавиши монтажа",
-        "Space / Enter — воспроизведение и пауза\nS — разрезать в позиции курсора\nТянуть клип — свободный сдвиг и магнит к краям (Shift — без магнита)\nU / G — отделить / связать видео и звук\nПосле U тяните видео или звук независимо — пустой участок станет чёрным\nZ — mute дорожки, X — solo дорожки\nDelete — удалить выбранное; U отделяет звук для удаления без видео\nCtrl+Z — отменить; Ctrl+Y / Ctrl+Shift+Z — повторить\nJ / K / L — назад / пауза / вперёд\nAlt+← / → — на один кадр; Home / End — в начало / конец\n+ / −, Ctrl+колесо — масштаб; Shift+колесо — прокрутка\nКолесо над звуковым фрагментом — его громкость\nCtrl+O — добавить видео; Ctrl+S — сохранить ролик");
+    private void Shortcuts_Click(object sender, RoutedEventArgs e) => Dialogs.Say(Loc.Text("Клавиши монтажа", "Editing shortcuts"),
+        Loc.Text("Space / Enter — воспроизведение и пауза\nS — разрезать в позиции курсора\nТянуть клип — свободный сдвиг и магнит к краям (Shift — без магнита)\nU / G — отделить / связать видео и звук\nПосле U тяните видео или звук независимо — пустой участок станет чёрным\nZ — mute дорожки, X — solo дорожки\nDelete — удалить выбранное; U отделяет звук для удаления без видео\nCtrl+Z — отменить; Ctrl+Y / Ctrl+Shift+Z — повторить\nJ / K / L — назад / пауза / вперёд\nAlt+← / → — на один кадр; Home / End — в начало / конец\n+ / −, Ctrl+колесо — масштаб; Shift+колесо — прокрутка\nКолесо над звуковым фрагментом — его громкость\nCtrl+O — добавить видео; Ctrl+S — сохранить ролик", "Space / Enter — play or pause\nS — split at playhead\nDrag a clip — move and snap to edges (hold Shift to disable snapping)\nU / G — unlink / link video and audio\nAfter pressing U, drag video or audio separately. Gaps appear black.\nZ — mute track, X — solo track\nDelete — remove selection. Press U first to remove just the audio.\nCtrl+Z — undo, Ctrl+Y / Ctrl+Shift+Z — redo\nJ / K / L — rewind / pause / play\nAlt+← / → — step one frame, Home / End — start / end\n+ / −, Ctrl+wheel — zoom, Shift+wheel — scroll\nScroll over an audio segment to change its volume\nCtrl+O — add video, Ctrl+S — save video"));
 }

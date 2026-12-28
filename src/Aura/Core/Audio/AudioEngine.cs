@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
 using Aura.Core.Buffering;
@@ -298,8 +299,8 @@ public sealed class AudioMixerEngine : IDisposable
             if (announceFailure)
             {
                 Warning?.Invoke(loopback
-                    ? "Звук игры записать не удалось — проверьте устройство вывода в настройках"
-                    : "Микрофон записать не удалось — проверьте устройство в настройках");
+                    ? Loc.Text("Звук игры записать не удалось — проверьте устройство вывода в настройках", "Game audio could not be recorded. Check your output device in settings.")
+                    : Loc.Text("Микрофон записать не удалось — проверьте устройство в настройках", "Microphone audio could not be recorded. Check your input device in settings."));
             }
             return null;
         }
@@ -333,7 +334,7 @@ public sealed class AudioMixerEngine : IDisposable
                 Log.Warn("Audio", $"Звук только из {slot.Name} не открылся ({ex.Message}), " +
                                   $"пока пишу тишину, повторю через 30 с ({slot.Failures}-й раз)");
             if (!slot.FailureWarned)
-                Warning?.Invoke($"Звук {slot.Name} не открылся. Пока он не пишется, Aura повторит попытку сама");
+                Warning?.Invoke((Loc.English ? $"Audio from {slot.Name} is unavailable. Aura will retry automatically." : $"Звук {slot.Name} не открылся. Пока он не пишется, Aura повторит попытку сама"));
             slot.FailureWarned = true;
             return null;
         }

@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Windows;
 using System.Windows.Controls;
 using Aura.Core.Storage;
@@ -15,7 +16,7 @@ public partial class FilesPage : PageBase
 {
     private bool _loading;
 
-    public override string Title => "Файлы";
+    public override string Title => Loc.Text("Файлы", "Files");
 
     public FilesPage()
     {
@@ -51,7 +52,7 @@ public partial class FilesPage : PageBase
         var s = Services.Settings.Current;
         PathText.Text = s.SaveRootPath;
         ShotsPathText.Text = s.ScreenshotFolder;
-        GroupSub.Text = "Отдельная папка на каждую игру: " + Path.Combine(s.SaveRootPath, "Counter-Strike 2");
+        GroupSub.Text = Loc.Text("Отдельная папка на каждую игру: ", "Separate folder for each game · ") + Path.Combine(s.SaveRootPath, "Counter-Strike 2");
         GroupByGame.IsChecked = s.GroupByGame;
         LimitBox.Text = s.AttachmentSizeMb.ToString();
         _loading = false;
@@ -141,7 +142,7 @@ public partial class FilesPage : PageBase
     {
         var dialog = new Microsoft.Win32.OpenFolderDialog
         {
-            Title = "Куда сохранять скриншоты",
+            Title = Loc.Text("Куда сохранять скриншоты", "Choose a screenshot folder"),
             InitialDirectory = Services.Settings.Current.ScreenshotFolder
         };
         if (dialog.ShowDialog() != true) return;
@@ -167,7 +168,7 @@ public partial class FilesPage : PageBase
         }
         catch (Exception ex)
         {
-            Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, "В эту папку нельзя сохранять", ex.Message);
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, Loc.Text("В эту папку нельзя сохранять", "Cannot save to this folder"), ex.Message);
             return false;
         }
     }
@@ -180,7 +181,7 @@ public partial class FilesPage : PageBase
     {
         var dialog = new Microsoft.Win32.OpenFolderDialog
         {
-            Title = "Куда сохранять записи",
+            Title = Loc.Text("Куда сохранять записи", "Choose a recordings folder"),
             InitialDirectory = Services.Settings.Current.SaveRootPath
         };
         if (dialog.ShowDialog() != true) return;

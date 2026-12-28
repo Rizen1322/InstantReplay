@@ -1,6 +1,8 @@
+using Aura.Core.Settings;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Controls;
 using Aura.Core.Library;
 using Aura.Core.Logging;
 
@@ -29,7 +31,7 @@ public static class ClipCommands
     public static ICommand Protect { get; } = new ClipAction(item =>
     {
         try { item.ToggleProtection(); ProtectionChanged?.Invoke(); }
-        catch (Exception ex) { Dialogs.Say("Не удалось изменить защиту", ex.Message); }
+        catch (Exception ex) { Dialogs.Say(Loc.Text("Не удалось изменить защиту", "Could not change protection"), ex.Message); }
     });
     public static event Action? ProtectionChanged;
     public static ICommand Rename { get; } = new ClipAction(RenameAsync);
@@ -40,7 +42,7 @@ public static class ClipCommands
     public static ICommand EditMany { get; } = new ClipsAction(items =>
     {
         if (items.Any(i => i.IsScreenshot || i.IsGif))
-        { Dialogs.Say("Выберите видео", "Для монтажа выделите только видео, без скриншотов и GIF."); return; }
+        { Dialogs.Say(Loc.Text("Выберите видео", "Select videos"), Loc.Text("Для монтажа выделите только видео, без скриншотов и GIF.", "Select only videos for editing. Deselect images and GIFs.")); return; }
         if (items.Count == 1) ClipEditorWindow.ShowFor(items[0]);
         else VideoAssemblyWindow.ShowFiles(items.Select(i => i.FullPath));
     });
@@ -137,7 +139,7 @@ public static class ClipCommands
                 {
                     Log.Error("Library", ex);
                     Services.Notifications.Show(Core.Notifications.NotificationKind.Warning,
-                                                "Действие не выполнилось", ex.Message);
+                                                Loc.Text("Действие не выполнилось", "Action failed"), ex.Message);
                 }
             });
 
@@ -149,6 +151,32 @@ public static class ClipCommands
         {
             if (parameter is IReadOnlyList<ClipItem> items && items.Count > 0)
                 AfterMenuCloses(() => action(items));
+        }
+    }
+
+    internal static void AddPluginCommands(ContextMenu menu, ClipItem? clip)
+    {
+        if (clip == null) return;
+        var added = new List<MenuItem>();
+        foreach (var entry in Services.Plugins.Entries)
+        {
+            if (entry.Session is not { } session) continue;
+            foreach (var (ru, en, run) in session.ClipCommands)
+            {
+                var item = new MenuItem { Header = Loc.Text(ru, en), ToolTip = session.Name };
+                item.SetResourceReference(FrameworkElement.StyleProperty, "TrayMenuItem");
+                item.Click += (_, _) => AfterMenuCloses(() =>
+                    Services.Plugins.Invoke(entry, session, () => run(clip.FullPath)));
+                menu.Items.Add(item);
+                added.Add(item);
+            }
+        }
+        if (added.Count > 0) menu.Closed += RemoveCommands;
+
+        void RemoveCommands(object sender, RoutedEventArgs e)
+        {
+            menu.Closed -= RemoveCommands;
+            foreach (var item in added) menu.Items.Remove(item);
         }
     }
 
@@ -184,19 +212,19 @@ public static class ClipCommands
         {
             if (!File.Exists(path))
             {
-                if (notify) Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, "Файл не найден", Path.GetFileName(path));
+                if (notify) Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, Loc.Text("Файл не найден", "File not found"), Path.GetFileName(path));
                 return;
             }
             var list = new System.Collections.Specialized.StringCollection { path };
             Clipboard.SetFileDropList(list);
             if (notify)
-                Services.Notifications.Show(Core.Notifications.NotificationKind.Info, "Файл скопирован", Path.GetFileName(path));
+                Services.Notifications.Show(Core.Notifications.NotificationKind.Info, Loc.Text("Файл скопирован", "File copied"), Path.GetFileName(path));
         }
         catch (Exception ex)
         {
             Log.Warn("Library", $"Не удалось скопировать файл {path}: {ex.Message}");
             if (notify)
-                Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, "Не удалось скопировать", ex.Message);
+                Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, Loc.Text("Не удалось скопировать", "Copy failed"), ex.Message);
         }
     }
 
@@ -216,10 +244,10 @@ public static class ClipCommands
         {
             if (await ImageClipboard.CopyFileAsync(item.FullPath))
                 Services.Notifications.Show(Core.Notifications.NotificationKind.Screenshot,
-                    "Скриншот скопирован");
+                    Loc.Text("Скриншот скопирован", "Screenshot copied"));
             else
                 Services.Notifications.Show(Core.Notifications.NotificationKind.Warning,
-                    "Не удалось скопировать", "буфер обмена занят другой программой");
+                    Loc.Text("Не удалось скопировать", "Copy failed"), Loc.Text("буфер обмена занят другой программой", "Another app is using the clipboard"));
         }
         catch (Exception ex)
         {
@@ -227,20 +255,20 @@ public static class ClipCommands
             // предупреждение: вызывающий код такой метод уже не оборачивает.
             Log.Error("Library", ex);
             Services.Notifications.Show(Core.Notifications.NotificationKind.Warning,
-                "Не удалось скопировать", ex.Message);
+                Loc.Text("Не удалось скопировать", "Copy failed"), ex.Message);
         }
     }
 
     private static async void RenameAsync(ClipItem item)
     {
-        string? name = Dialogs.Prompt("Новое имя файла", item.Title, "Переименовать");
+        string? name = Dialogs.Prompt(Loc.Text("Новое имя файла", "New file name"), item.Title, Loc.Text("Переименовать", "Rename"));
         if (name is null) return;
 
         name = name.Trim();
         if (name.Length == 0 || name == item.Title) return;
         if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
         {
-            Dialogs.Say("Недопустимое имя", "В имени файла есть символы, которые Windows не разрешает.");
+            Dialogs.Say(Loc.Text("Недопустимое имя", "Invalid name"), Loc.Text("В имени файла есть символы, которые Windows не разрешает.", "The file name contains characters that Windows does not allow."));
             return;
         }
 
@@ -249,7 +277,7 @@ public static class ClipCommands
         {
             if (File.Exists(target))
             {
-                Dialogs.Say("Файл уже есть", "В этой папке уже лежит файл с таким именем.");
+                Dialogs.Say(Loc.Text("Файл уже есть", "File already exists"), Loc.Text("В этой папке уже лежит файл с таким именем.", "This folder already contains a file with that name."));
                 return;
             }
             bool protect = item.IsProtected;
@@ -260,7 +288,7 @@ public static class ClipCommands
             Services.Storage.Rename(item.FullPath, target);
             LibraryChanged?.Invoke();
         }
-        catch (Exception ex) { Dialogs.Say("Не удалось переименовать", ex.Message); }
+        catch (Exception ex) { Dialogs.Say(Loc.Text("Не удалось переименовать", "Could not rename"), ex.Message); }
     }
 
     // ---------------- Сжатие под вложение ----------------
@@ -278,7 +306,7 @@ public static class ClipCommands
         catch (Exception ex)
         {
             Log.Error("Library", ex);
-            Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, "Не удалось сжать", ex.Message);
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, Loc.Text("Не удалось сжать", "Compression failed"), ex.Message);
         }
     }
 
@@ -290,19 +318,19 @@ public static class ClipCommands
         if (_compression is { } active)
         {
             if (!active.IsCancellationRequested &&
-                Dialogs.Ask("Уже сжимаю", "Остановить сжатие предыдущего клипа?", "Остановить") &&
+                Dialogs.Ask(Loc.Text("Уже сжимаю", "Compression in progress"), Loc.Text("Остановить сжатие предыдущего клипа?", "Stop compressing the previous clip?"), Loc.Text("Остановить", "Stop")) &&
                 _compression == active)
                 active.Cancel();
             return;
         }
 
-        string? ffmpeg = await EnsureFfmpegAsync("Для сжатия нужен ffmpeg.exe в папке, защищённой от записи обычными пользователями, например в Program Files. Aura запомнит путь.");
+        string? ffmpeg = await EnsureFfmpegAsync(Loc.Text("Для сжатия нужен ffmpeg.exe в папке, защищённой от записи обычными пользователями, например в Program Files. Aura запомнит путь.", "Compression requires ffmpeg.exe in a folder that only administrators can write to, such as Program Files. Aura will remember the path."));
         if (ffmpeg is null) return;
 
         var duration = knownDuration ?? await ReadDurationAsync(path);
         if (duration is null || duration.Value <= TimeSpan.Zero)
         {
-            Dialogs.Say("Не получилось", "Не удалось определить длительность клипа.");
+            Dialogs.Say(Loc.Text("Не получилось", "Something went wrong"), Loc.Text("Не удалось определить длительность клипа.", "Could not determine clip duration."));
             return;
         }
 
@@ -313,24 +341,20 @@ public static class ClipCommands
         Aura.Notifications.ToastWindow? toast = null;
         try
         {
-            toast = Services.Notifications.ShowCompression($"Сжимаю до {limit} МБ…", cancellation.Cancel);
+            toast = Services.Notifications.ShowCompression((Loc.English ? $"Compressing to {limit} MB…" : $"Сжимаю до {limit} МБ…"), cancellation.Cancel);
             string output = await Core.Tools.Ffmpeg.CompressAsync(ffmpeg, path, duration.Value, limit, cancellation.Token);
-            long size = new FileInfo(output).Length;
             Services.Storage.RegisterSaved(output);
-            bool copied = TryCopyFileQuietly(output);
-            string detail = copied
-                ? $"{Core.Storage.ByteSize.Format(size)} · скопировано в буфер"
-                : Core.Storage.ByteSize.Format(size);
-            Services.Notifications.Show(Core.Notifications.NotificationKind.Saved, "Готово для отправки", detail);
+            Services.Plugins.Publish(new(PluginSdk.EventKind.Compressed, output));
+            Services.Notifications.ShowExport(output, copied: TryCopyFileQuietly(output));
             LibraryChanged?.Invoke();
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
-            Services.Notifications.Show(Core.Notifications.NotificationKind.Info, "Сжатие отменено");
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Info, Loc.Text("Сжатие отменено", "Compression canceled"));
         }
         catch (Exception ex)
         {
-            Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, "Не удалось сжать", ex.Message);
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, Loc.Text("Не удалось сжать", "Compression failed"), ex.Message);
             Log.Warn("Ffmpeg", ex.Message);
         }
         finally
@@ -345,7 +369,7 @@ public static class ClipCommands
         if (_compression is { } active)
         {
             if (!active.IsCancellationRequested &&
-                Dialogs.Ask("Уже выполняю экспорт", "Остановить текущую операцию?", "Остановить") &&
+                Dialogs.Ask(Loc.Text("Уже выполняю экспорт", "Export in progress"), Loc.Text("Остановить текущую операцию?", "Stop the current operation?"), Loc.Text("Остановить", "Stop")) &&
                 _compression == active)
                 active.Cancel();
             return;
@@ -359,9 +383,9 @@ public static class ClipCommands
             {
                 ffmpeg = Core.Tools.FfmpegInstaller.InstalledPath;
             }
-            else if (!Dialogs.Ask("Нужен полный FFmpeg",
-                "Для экспорта в GIF нужен полный FFmpeg. Скачать и установить его автоматически в Program Files? (~170 МБ, один раз)",
-                "Установить"))
+            else if (!Dialogs.Ask(Loc.Text("Нужен полный FFmpeg", "Full FFmpeg required"),
+                Loc.Text("Для экспорта в GIF нужен полный FFmpeg. Скачать и установить его автоматически в Program Files? (~170 МБ, один раз)", "GIF export requires the full version of FFmpeg. Download and install it in Program Files? (about 170 MB, once)"),
+                Loc.Text("Установить", "Install")))
             {
                 return;
             }
@@ -370,7 +394,7 @@ public static class ClipCommands
         var duration = item.Duration ?? await ReadDurationAsync(item.FullPath);
         if (duration is null || duration.Value <= TimeSpan.Zero)
         {
-            Dialogs.Say("Не получилось", "Не удалось определить длительность клипа.");
+            Dialogs.Say(Loc.Text("Не получилось", "Something went wrong"), Loc.Text("Не удалось определить длительность клипа.", "Could not determine clip duration."));
             return;
         }
 
@@ -382,15 +406,15 @@ public static class ClipCommands
         {
             if (ffmpeg is null || !Core.Tools.Ffmpeg.SupportsGif(ffmpeg))
             {
-                toast = Services.Notifications.ShowCompression("Скачиваю FFmpeg…", cancellation.Cancel);
+                toast = Services.Notifications.ShowCompression(Loc.Text("Скачиваю FFmpeg…", "Downloading FFmpeg…"), cancellation.Cancel);
                 var progress = new Progress<string>(text => toast?.UpdateBusyTitle(text));
                 ffmpeg = await Core.Tools.FfmpegInstaller.InstallAsync(progress, cancellation.Token);
                 Services.Settings.Update(s => s.FfmpegPath = ffmpeg, "tools");
-                toast?.UpdateBusyTitle("Делаю GIF…");
+                toast?.UpdateBusyTitle(Loc.Text("Делаю GIF…", "Creating GIF…"));
             }
             else
             {
-                toast = Services.Notifications.ShowCompression("Делаю GIF…", cancellation.Cancel);
+                toast = Services.Notifications.ShowCompression(Loc.Text("Делаю GIF…", "Creating GIF…"), cancellation.Cancel);
             }
 
             string output = await Core.Tools.Ffmpeg.ExportGifAsync(ffmpeg, item.FullPath, duration.Value, ct: cancellation.Token);
@@ -398,18 +422,19 @@ public static class ClipCommands
             Services.Storage.RegisterSaved(output);
             bool copied = TryCopyFileQuietly(output);
             string detail = copied
-                ? $"{Core.Storage.ByteSize.Format(size)} · скопировано в буфер"
+                ? (Loc.English ? $"{Core.Storage.ByteSize.Format(size)} · copied to clipboard" : $"{Core.Storage.ByteSize.Format(size)} · скопировано в буфер")
                 : Core.Storage.ByteSize.Format(size);
-            Services.Notifications.Show(Core.Notifications.NotificationKind.Saved, "GIF готов", detail);
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Saved, Loc.Text("GIF готов", "GIF ready"), detail);
+            Services.Plugins.Publish(new(PluginSdk.EventKind.GifSaved, output));
             NotifyClipAdded(output);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
-            Services.Notifications.Show(Core.Notifications.NotificationKind.Info, "Экспорт GIF отменён");
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Info, Loc.Text("Экспорт GIF отменён", "GIF export canceled"));
         }
         catch (Exception ex)
         {
-            Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, "Не удалось сделать GIF", ex.Message);
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Warning, Loc.Text("Не удалось сделать GIF", "Could not create GIF"), ex.Message);
             Log.Warn("Ffmpeg", ex.Message);
         }
         finally
@@ -433,13 +458,13 @@ public static class ClipCommands
         if (_compression is { } active)
         {
             if (!active.IsCancellationRequested &&
-                Dialogs.Ask("Уже выполняю экспорт", "Остановить текущую операцию?", "Остановить") &&
+                Dialogs.Ask(Loc.Text("Уже выполняю экспорт", "Export in progress"), Loc.Text("Остановить текущую операцию?", "Stop the current operation?"), Loc.Text("Остановить", "Stop")) &&
                 _compression == active)
                 active.Cancel();
             return null;
         }
 
-        if (!Dialogs.Ask("Нужен FFmpeg", prompt, "Установить"))
+        if (!Dialogs.Ask(Loc.Text("Нужен FFmpeg", "FFmpeg required"), prompt, Loc.Text("Установить", "Install")))
             return null;
 
         if (_compression is not null) return null;
@@ -448,7 +473,7 @@ public static class ClipCommands
         Aura.Notifications.ToastWindow? toast = null;
         try
         {
-            toast = Services.Notifications.ShowCompression("Скачиваю FFmpeg…", cancellation.Cancel);
+            toast = Services.Notifications.ShowCompression(Loc.Text("Скачиваю FFmpeg…", "Downloading FFmpeg…"), cancellation.Cancel);
             var progress = new Progress<string>(text => toast?.UpdateBusyTitle(text));
             string installed = await Core.Tools.FfmpegInstaller.InstallAsync(progress, cancellation.Token);
             Services.Settings.Update(s => s.FfmpegPath = installed, "tools");
@@ -456,12 +481,12 @@ public static class ClipCommands
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
-            Services.Notifications.Show(Core.Notifications.NotificationKind.Info, "Установка FFmpeg отменена");
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Info, Loc.Text("Установка FFmpeg отменена", "FFmpeg installation canceled"));
             return null;
         }
         catch (Exception ex)
         {
-            Dialogs.Say("Не удалось установить FFmpeg", ex.Message);
+            Dialogs.Say(Loc.Text("Не удалось установить FFmpeg", "Could not install FFmpeg"), ex.Message);
             Log.Warn("Ffmpeg", ex.Message);
             return null;
         }
@@ -483,19 +508,19 @@ public static class ClipCommands
             {
                 Log.Info("Library", $"Сделан обычный MP4: {item.FileName}");
                 Services.Notifications.Show(Core.Notifications.NotificationKind.Info,
-                                            "Готово: файл откроется в Vegas", item.FileName);
+                                            Loc.Text("Готово: файл откроется в Vegas", "Ready to open in Vegas"), item.FileName);
             }
             else
-                Dialogs.Say("Уже совместим", "Этот файл и так обычный MP4: его откроет любой редактор.");
+                Dialogs.Say(Loc.Text("Уже совместим", "Already compatible"), Loc.Text("Этот файл и так обычный MP4: его откроет любой редактор.", "This is a standard MP4 file. You can open it in any editor."));
         }
         catch (IOException ex)
         {
-            Dialogs.Say("Файл занят", $"Закрой программу, в которой открыт клип, и попробуй снова. {ex.Message}");
+            Dialogs.Say(Loc.Text("Файл занят", "File in use"), (Loc.English ? $"Close the app using this clip and try again. {ex.Message}" : $"Закрой программу, в которой открыт клип, и попробуй снова. {ex.Message}"));
         }
         catch (Exception ex)
         {
             Log.Warn("Library", $"Обычный MP4 не получился: {ex.Message}");
-            Dialogs.Say("Не получилось", ex.Message);
+            Dialogs.Say(Loc.Text("Не получилось", "Something went wrong"), ex.Message);
         }
     }
 
@@ -513,9 +538,9 @@ public static class ClipCommands
 
     private static async void DeleteAsync(ClipItem item)
     {
-        if (item.IsProtected) { Dialogs.Say("Запись защищена", "Сначала снимите защиту в меню записи."); return; }
-        bool ok = Dialogs.Ask("Удалить запись?",
-            $"«{item.FileName}» ({item.SizeText}) уедет в корзину. Оттуда её можно вернуть.", "Удалить");
+        if (item.IsProtected) { Dialogs.Say(Loc.Text("Запись защищена", "Recording protected"), Loc.Text("Сначала снимите защиту в меню записи.", "Remove protection from the recording menu first.")); return; }
+        bool ok = Dialogs.Ask(Loc.Text("Удалить запись?", "Delete recording?"),
+            (Loc.English ? $"{item.FileName} ({item.SizeText}) will move to the Recycle Bin. You can restore it later." : $"«{item.FileName}» ({item.SizeText}) уедет в корзину. Оттуда её можно вернуть."), Loc.Text("Удалить", "Delete"));
         if (!ok) return;
 
         try
@@ -530,7 +555,7 @@ public static class ClipCommands
             Services.Storage.Forget(item.FullPath);      // индекс папки и статистика
             LibraryChanged?.Invoke();
         }
-        catch (Exception ex) { Dialogs.Say("Не удалось удалить", ex.Message); }
+        catch (Exception ex) { Dialogs.Say(Loc.Text("Не удалось удалить", "Could not delete"), ex.Message); }
     }
 
     /// <summary>
@@ -542,13 +567,13 @@ public static class ClipCommands
     {
         int skipped = items.Count(i => i.IsProtected);
         items = items.Where(i => !i.IsProtected).ToArray();
-        if (items.Count == 0) { Dialogs.Say("Записи защищены", "Сначала снимите защиту в меню записи."); return; }
+        if (items.Count == 0) { Dialogs.Say(Loc.Text("Записи защищены", "Recordings protected"), Loc.Text("Сначала снимите защиту в меню записи.", "Remove protection from the recording menu first.")); return; }
         string preview = string.Join("\n", items.Take(6).Select(i => "• " + i.FileName));
-        if (items.Count > 6) preview += $"\n… и ещё {items.Count - 6}";
-        if (skipped > 0) preview += $"\nОстанутся защищённые записи: {skipped}";
+        if (items.Count > 6) preview += (Loc.English ? $"\n… and {items.Count - 6} more" : $"\n… и ещё {items.Count - 6}");
+        if (skipped > 0) preview += (Loc.English ? $"\nProtected recordings to keep: {skipped}" : $"\nОстанутся защищённые записи: {skipped}");
         long bytes = items.Sum(i => i.SizeBytes);
-        bool ok = Dialogs.Ask($"Удалить {Plural(items.Count)}?",
-            $"{Core.Storage.ByteSize.Format(bytes)} будут отправлены в корзину.\n{preview}", "Удалить");
+        bool ok = Dialogs.Ask((Loc.English ? $"Delete {Plural(items.Count)}?" : $"Удалить {Plural(items.Count)}?"),
+            (Loc.English ? $"{Core.Storage.ByteSize.Format(bytes)} will move to the Recycle Bin.\n{preview}" : $"{Core.Storage.ByteSize.Format(bytes)} будут отправлены в корзину.\n{preview}"), Loc.Text("Удалить", "Delete"));
         if (!ok) return;
 
         string root = Services.Settings.Current.SaveRootPath;
@@ -568,13 +593,15 @@ public static class ClipCommands
 
         LibraryChanged?.Invoke();
         if (failed.Count > 0)
-            Dialogs.Say("Удалились не все",
-                $"Осталось {failed.Count}: {string.Join(", ", failed.Take(5))}" +
-                (failed.Count > 5 ? " и другие" : ""));
+            Dialogs.Say(Loc.Text("Удалились не все", "Some files could not be deleted"),
+                (Loc.English ? $"{failed.Count} remaining: {string.Join(", ", failed.Take(5))}" : $"Осталось {failed.Count}: {string.Join(", ", failed.Take(5))}") +
+                (failed.Count > 5 ? Loc.Text(" и другие", " and others") : ""));
     }
 
     /// <summary>«7 записей» / «1 запись» / «2 записи» — по-русски.</summary>
-    private static string Plural(int count) => (count % 10, count % 100) switch
+    private static string Plural(int count) => Loc.English
+        ? $"{count} {(count == 1 ? "recording" : "recordings")}"
+        : (count % 10, count % 100) switch
     {
         (1, not 11) => $"{count} запись",
         (2 or 3 or 4, not (12 or 13 or 14)) => $"{count} записи",

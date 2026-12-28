@@ -68,7 +68,7 @@ public partial class ToastWindow : Window
     {
         if (CancelAction is null || CancelButton.Visibility != Visibility.Visible) return;
         CancelButton.Visibility = Visibility.Collapsed;
-        SubText.Text = "Отменяю…";
+        SubText.Text = Loc.Text("Отменяю…", "Canceling…");
         SubText.Visibility = Visibility.Visible;
         CancelAction();
     }
@@ -196,7 +196,7 @@ public partial class ToastWindow : Window
         ActionButton.Content = showAction ? content.ActionLabel : null;
         ActionButton.Visibility = showAction ? Visibility.Visible : Visibility.Collapsed;
         UpdateClickThrough(interactive: showCancel || showAction);
-        SubText.Text = busy && CancelAction is null ? "секунду…" : content.Subtitle;
+        SubText.Text = busy && CancelAction is null ? Loc.Text("секунду…", "one moment…") : content.Subtitle;
         SubText.Visibility = string.IsNullOrWhiteSpace(SubText.Text) ? Visibility.Collapsed : Visibility.Visible;
         TitleText.FontSize = SubText.Visibility == Visibility.Visible ? 13 : 13.5;
         HintText.Visibility = showCancel || showAction ? Visibility.Collapsed : Visibility.Visible;
@@ -233,14 +233,7 @@ public partial class ToastWindow : Window
         if (content.BusyTitle is not null) Fill(content with { BusyTitle = null }, busy: false);
 
         if (content.WantsThumbnail && thumbnailSource?.Invoke() is { } image)
-        {
-            // Кадр шире значка: 16:9, как сама запись
-            Art.Width = 64;
-            Art.CornerRadius = new CornerRadius(7);
-            Shot.Source = image;
-            Shot.BeginAnimation(OpacityProperty, new DoubleAnimation(1, TimeSpan.FromSeconds(0.3)));
-            ArtIcon.BeginAnimation(OpacityProperty, new DoubleAnimation(0, TimeSpan.FromSeconds(0.2)));
-        }
+            SetThumbnail(content, image);
 
         Life.Background = Tint(content);
         LifeTrack.BeginAnimation(OpacityProperty, new DoubleAnimation(1, TimeSpan.FromSeconds(0.2)));
@@ -248,6 +241,17 @@ public partial class ToastWindow : Window
             new DoubleAnimation(1, 0, TimeSpan.FromSeconds(Math.Max(1, seconds))));
 
         _hideTimer = StartTimer(Math.Max(1, seconds), HideToast);
+    }
+
+    internal void SetThumbnail(ToastContent content, ImageSource image)
+    {
+        if (!IsVisible || !ReferenceEquals(_pending, content)) return;
+        // Кадр шире значка: 16:9, как сама запись
+        Art.Width = 64;
+        Art.CornerRadius = new CornerRadius(7);
+        Shot.Source = image;
+        Shot.BeginAnimation(OpacityProperty, new DoubleAnimation(1, TimeSpan.FromSeconds(0.3)));
+        ArtIcon.BeginAnimation(OpacityProperty, new DoubleAnimation(0, TimeSpan.FromSeconds(0.2)));
     }
 
     private void AppearAnimation()

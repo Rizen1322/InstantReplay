@@ -1,6 +1,7 @@
 <views:PageBase x:Class="Aura.Views.FilesPage"
                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                xmlns:l="clr-namespace:Aura.Core.Settings"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                 xmlns:c="clr-namespace:Aura.Controls"
                 xmlns:views="clr-namespace:Aura.Views">
 
@@ -13,27 +14,27 @@
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,14,0">
             <StackPanel Margin="0,0,0,40">
                 <StackPanel Orientation="Horizontal" Margin="2,0,0,10">
-                    <TextBlock Text="Файлы" Style="{StaticResource PageTitle}" Margin="0"/>
-                    <TextBlock Text="Куда и как складывать записи" Style="{StaticResource Lede}" Margin="12,0,0,5" VerticalAlignment="Bottom"/>
+                    <TextBlock Text="{l:Tr 'Файлы', 'Files'}" Style="{StaticResource PageTitle}" Margin="0"/>
+                    <TextBlock Text="{l:Tr 'Куда и как складывать записи', 'Where and how to store recordings'}" Style="{StaticResource Lede}" Margin="12,0,0,5" VerticalAlignment="Bottom"/>
                 </StackPanel>
 
                 <!-- ==================== ПАПКИ ==================== -->
-                <TextBlock Text="Папки" Style="{StaticResource GroupLabel}" Margin="4,4,4,7"/>
+                <TextBlock Text="{l:Tr 'Папки', 'Folders'}" Style="{StaticResource GroupLabel}" Margin="4,4,4,7"/>
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
                         <Grid Margin="16,12,16,12">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="104"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock Text="Видео" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
+                            <TextBlock Text="{l:Tr 'Видео', 'Video'}" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
                             <Border Grid.Column="1" Height="32" CornerRadius="8" Background="{DynamicResource WellBrush}"
                                     BorderBrush="{DynamicResource SepBrush}" BorderThickness="1" Padding="10,0,10,0">
                                 <TextBlock x:Name="PathText" VerticalAlignment="Center" FontSize="12.5"
                                            Foreground="{DynamicResource Tx2Brush}" TextTrimming="CharacterEllipsis"/>
                             </Border>
                             <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="10,0,0,0">
-                                <Button Content="Открыть" Click="OpenFolder_Click" Margin="0,0,6,0" Height="32"/>
-                                <Button Content="Выбрать…" Click="Browse_Click" Height="32" Style="{StaticResource BtnPlain}"/>
+                                <Button Content="{l:Tr 'Открыть', 'Open'}" Click="OpenFolder_Click" Margin="0,0,6,0" Height="32"/>
+                                <Button Content="{l:Tr 'Выбрать…', 'Choose…'}" Click="Browse_Click" Height="32" Style="{StaticResource BtnPlain}"/>
                             </StackPanel>
                         </Grid>
 
@@ -43,21 +44,21 @@
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="104"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock Text="Скриншоты" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
+                            <TextBlock Text="{l:Tr 'Скриншоты', 'Screenshots'}" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
                             <Border Grid.Column="1" Height="32" CornerRadius="8" Background="{DynamicResource WellBrush}"
                                     BorderBrush="{DynamicResource SepBrush}" BorderThickness="1" Padding="10,0,10,0">
                                 <TextBlock x:Name="ShotsPathText" VerticalAlignment="Center" FontSize="12.5"
                                            Foreground="{DynamicResource Tx2Brush}" TextTrimming="CharacterEllipsis"/>
                             </Border>
                             <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="10,0,0,0">
-                                <Button Content="Открыть" Click="OpenShotsFolder_Click" Margin="0,0,6,0" Height="32"/>
-                                <Button Content="Выбрать…" Click="BrowseShots_Click" Height="32" Style="{StaticResource BtnPlain}"/>
+                                <Button Content="{l:Tr 'Открыть', 'Open'}" Click="OpenShotsFolder_Click" Margin="0,0,6,0" Height="32"/>
+                                <Button Content="{l:Tr 'Выбрать…', 'Choose…'}" Click="BrowseShots_Click" Height="32" Style="{StaticResource BtnPlain}"/>
                             </StackPanel>
                         </Grid>
 
                         <c:AdaptiveRow Margin="16,10,16,13">
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Text="Раскладывать по папкам игр" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Раскладывать по папкам игр', 'Organize recordings by game'}" Style="{StaticResource RowLabel}"/>
                                 <TextBlock x:Name="GroupSub" Style="{StaticResource RowSub}"/>
                             </StackPanel>
                             <c:Switch x:Name="GroupByGame" Click="Setting_Changed"/>
@@ -66,20 +67,20 @@
                 </Border>
 
                 <!-- ==================== ОТПРАВКА В ЧАТЫ ==================== -->
-                <TextBlock Text="Отправка в чаты" Style="{StaticResource GroupLabel}"/>
+                <TextBlock Text="{l:Tr 'Отправка в чаты', 'Sharing'}" Style="{StaticResource GroupLabel}"/>
                 <Border Style="{StaticResource Card}">
                     <c:AdaptiveRow Margin="16,12,16,12">
                         <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                            <TextBlock Text="Сжимать для отправки до" Style="{StaticResource RowLabel}"/>
-                            <TextBlock Text="Пункт «Сжать для Discord» в меню клипа подгонит файл под этот размер."
+                            <TextBlock Text="{l:Tr 'Сжимать для отправки до', 'File size limit'}" Style="{StaticResource RowLabel}"/>
+                            <TextBlock Text="{l:Tr 'Пункт «Сжать для Discord» в меню клипа подгонит файл под этот размер.', 'Use “Compress for Discord” in the clip menu to meet this size limit.'}"
                                        Style="{StaticResource RowSub}"/>
                         </StackPanel>
                         <Grid Width="112" Height="34">
                             <TextBox x:Name="LimitBox" Padding="8,0,36,0" VerticalContentAlignment="Center"
                                      HorizontalContentAlignment="Right" FontFamily="{DynamicResource DispFont}" FontWeight="SemiBold"
                                      FontSize="14" PreviewTextInput="Digits_Only" LostFocus="Limit_Commit" KeyDown="Limit_Key"
-                                     ToolTip="Размер в мегабайтах, от 2 до 2048"/>
-                            <TextBlock Text="МБ" FontSize="12" Foreground="{DynamicResource Tx3Brush}" IsHitTestVisible="False"
+                                     ToolTip="{l:Tr 'Размер в мегабайтах, от 2 до 2048', 'Size in megabytes, from 2 to 2048'}"/>
+                            <TextBlock Text="{l:Tr 'МБ', 'MB'}" FontSize="12" Foreground="{DynamicResource Tx3Brush}" IsHitTestVisible="False"
                                        HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,12,1"/>
                         </Grid>
                     </c:AdaptiveRow>
@@ -91,10 +92,10 @@
         <StackPanel x:Name="Aside" Grid.Column="1" Margin="2,0,0,0">
             <Border Style="{StaticResource AsidePanel}">
                 <StackPanel>
-                    <TextBlock Text="Место" Style="{StaticResource AsideTitle}"/>
+                    <TextBlock Text="{l:Tr 'Место', 'Storage'}" Style="{StaticResource AsideTitle}"/>
                     <StackPanel Orientation="Horizontal">
                         <TextBlock x:Name="UsedText" Style="{StaticResource BigNum}" Text="…"/>
-                        <TextBlock Text="занято" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource Tx3Brush}"
+                        <TextBlock Text="{l:Tr 'занято', 'used'}" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource Tx3Brush}"
                                    VerticalAlignment="Bottom" Margin="8,0,0,6"/>
                     </StackPanel>
                     <!-- Доля записей на диске: без дорожки-подложки, только сама полоса -->
@@ -106,16 +107,16 @@
                     <Grid>
                         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                         <Grid.RowDefinitions><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
-                        <TextBlock Text="Записей" Style="{StaticResource KvKey}"/>
+                        <TextBlock Text="{l:Tr 'Записей', 'Recordings'}" Style="{StaticResource KvKey}"/>
                         <TextBlock x:Name="CountText" Grid.Column="1" Style="{StaticResource KvVal}"/>
-                        <TextBlock Grid.Row="1" Text="Свободно на диске" Style="{StaticResource KvKey}"/>
+                        <TextBlock Grid.Row="1" Text="{l:Tr 'Свободно на диске', 'Free disk space'}" Style="{StaticResource KvKey}"/>
                         <TextBlock x:Name="FreeText" Grid.Row="1" Grid.Column="1" Style="{StaticResource KvVal}"/>
                     </Grid>
                 </StackPanel>
             </Border>
             <Border x:Name="TopGamesPanel" Style="{StaticResource AsidePanel}" Visibility="Collapsed">
                 <StackPanel>
-                    <TextBlock Text="Больше всех занимает" Style="{StaticResource AsideTitle}"/>
+                    <TextBlock Text="{l:Tr 'Больше всех занимает', 'Largest folder'}" Style="{StaticResource AsideTitle}"/>
                     <Grid x:Name="TopGames">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                     </Grid>

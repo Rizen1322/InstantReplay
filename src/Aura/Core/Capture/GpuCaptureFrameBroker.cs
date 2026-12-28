@@ -235,7 +235,7 @@ internal sealed class GpuCaptureFrameBroker : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         lease = null;
-        if (!_broker.TryLeaseLatest(generation, out CaptureFrameLease<GpuCaptureFrameSlot>? inner))
+        if (!_broker.TryLeaseLatest(generation, out CaptureFrameLease<GpuCaptureFrameSlot>? inner, newestOnly: true))
             return false;
 
         lease = new GpuCaptureFrameLease(inner!);

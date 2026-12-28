@@ -1,14 +1,15 @@
 <views:PageBase x:Class="Aura.Views.SystemPage"
                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                xmlns:l="clr-namespace:Aura.Core.Settings"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                 xmlns:c="clr-namespace:Aura.Controls"
                 xmlns:views="clr-namespace:Aura.Views">
 
     <Grid Margin="20,16,20,40">
         <StackPanel>
             <StackPanel Orientation="Horizontal" Margin="2,0,0,14">
-                <TextBlock Text="Система" Style="{StaticResource PageTitle}" Margin="0"/>
-                <TextBlock Text="Железо и нагрузка от записи" Style="{StaticResource Lede}" Margin="12,0,0,5" VerticalAlignment="Bottom"/>
+                <TextBlock Text="{l:Tr 'Система', 'System'}" Style="{StaticResource PageTitle}" Margin="0"/>
+                <TextBlock Text="{l:Tr 'Железо и нагрузка от записи', 'Hardware and recording performance'}" Style="{StaticResource Lede}" Margin="12,0,0,5" VerticalAlignment="Bottom"/>
             </StackPanel>
 
             <!-- Видеокарта и живая нагрузка одной карточкой: сверху кто кодирует,
@@ -27,7 +28,7 @@
                                     HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <StackPanel Grid.Column="1" Margin="14,0,14,0" VerticalAlignment="Center">
-                            <TextBlock x:Name="GpuName" Text="Определяю…" FontFamily="{DynamicResource DispFont}"
+                            <TextBlock x:Name="GpuName" Text="{l:Tr 'Определяю…', 'Detecting…'}" FontFamily="{DynamicResource DispFont}"
                                        FontSize="16" FontWeight="SemiBold"/>
                             <TextBlock x:Name="GpuSub" Style="{StaticResource RowSub}" TextTrimming="CharacterEllipsis"/>
                         </StackPanel>
@@ -37,8 +38,8 @@
                                 <TextBlock x:Name="DriverPillText" Style="{StaticResource PillText}"
                                            Foreground="{DynamicResource AccentTxBrush}"/>
                             </Border>
-                            <Button x:Name="DriverButton" Content="Проверить драйвер" Click="CheckDriver_Click"/>
-                            <Button x:Name="DownloadDriverButton" Content="Скачать обновление" Style="{StaticResource BtnPri}"
+                            <Button x:Name="DriverButton" Content="{l:Tr 'Проверить драйвер', 'Check driver'}" Click="CheckDriver_Click"/>
+                            <Button x:Name="DownloadDriverButton" Content="{l:Tr 'Скачать обновление', 'Download update'}" Style="{StaticResource BtnPri}"
                                     c:Deco.Icon="{DynamicResource Ico.Down}"
                                     Margin="8,0,0,0" Visibility="Collapsed" Click="DownloadDriver_Click"/>
                         </StackPanel>
@@ -56,7 +57,7 @@
 
             <!-- Компьютер -->
             <Grid Margin="4,10,4,7">
-                <TextBlock Text="Компьютер" Style="{StaticResource GroupLabel}" Margin="0"/>
+                <TextBlock Text="{l:Tr 'Компьютер', 'Computer'}" Style="{StaticResource GroupLabel}" Margin="0"/>
                 <TextBlock x:Name="LoadHint" Style="{StaticResource Caption3}" HorizontalAlignment="Right" Visibility="Collapsed"/>
             </Grid>
             <Border Style="{StaticResource Card}">

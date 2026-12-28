@@ -17,7 +17,7 @@ public partial class SystemPage : PageBase
     private HardwareInfo? _info;
     private NvidiaDriverStatus? _driver;
 
-    public override string Title => "Система";
+    public override string Title => Loc.Text("Система", "System");
 
     public SystemPage()
     {
@@ -44,6 +44,12 @@ public partial class SystemPage : PageBase
         _load.Start();
     }
 
+    public override void OnLanguageChanged()
+    {
+        BuildLoadRows();
+        DriverStatus.Text = "";
+    }
+
     public override void OnHidden() => _load.Stop();
 
     /// <summary>
@@ -62,7 +68,7 @@ public partial class SystemPage : PageBase
         _info = await HardwareInfoService.CollectAsync();
 
         var gpu = MainGpu(_info);
-        GpuName.Text = gpu?.Name ?? "Видеокарта не определена";
+        GpuName.Text = gpu?.Name ?? Loc.Text("Видеокарта не определена", "GPU not detected");
         GpuSub.Text = gpu is null ? "" : GpuLine(gpu);
         // У NVIDIA — её логотип: приложение кодирует прямо через NVENC, и это
         // главная карта в системе. У остальных — нейтральный значок чипа.
@@ -74,18 +80,18 @@ public partial class SystemPage : PageBase
             : (Brush)FindResource("Tx2Brush");
 
         Specs.Children.Clear();
-        AddSpec("Процессор", $"{CleanCpu(_info.Cpu)}, {_info.CpuCores} ядер и {_info.CpuThreads} потоков");
-        AddSpec("Оперативная память", _info.RamTotal.Replace(" · ", ", "));
+        AddSpec(Loc.Text("Процессор", "CPU"), (Loc.English ? $"{CleanCpu(_info.Cpu)}, {_info.CpuCores} cores and {_info.CpuThreads} threads" : $"{CleanCpu(_info.Cpu)}, {_info.CpuCores} ядер и {_info.CpuThreads} потоков"));
+        AddSpec(Loc.Text("Оперативная память", "Memory"), _info.RamTotal.Replace(" · ", ", "));
         if (gpu is not null)
         {
-            _gpuSpec = AddSpec("Видеокарта", ShortGpu(gpu.Name) + (string.IsNullOrEmpty(gpu.Vram) ? "" : $" {gpu.Vram}"));
+            _gpuSpec = AddSpec(Loc.Text("Видеокарта", "GPU"), ShortGpu(gpu.Name) + (string.IsNullOrEmpty(gpu.Vram) ? "" : $" {gpu.Vram}"));
             _gpuSpecBase = _gpuSpec.Text;
         }
-        AddSpec("Материнская плата", CleanBoard(_info.Motherboard));
-        AddSpec("Система", _info.Os.Replace("Майкрософт ", "").Replace("Microsoft ", ""));
+        AddSpec(Loc.Text("Материнская плата", "Motherboard"), CleanBoard(_info.Motherboard));
+        AddSpec(Loc.Text("Система", "System"), _info.Os.Replace("Майкрософт ", "").Replace("Microsoft ", ""));
         // Папки записей здесь нет намеренно: это не характеристика компьютера,
         // а настройка, и живёт она в разделе «Файлы».
-        AddSpec("Экран", _info.Display.Replace(" @ ", ", ").Replace(" · ", ", "));
+        AddSpec(Loc.Text("Экран", "Display"), _info.Display.Replace(" @ ", ", ").Replace(" · ", ", "));
     }
 
     private TextBlock? _gpuSpec;
@@ -114,8 +120,8 @@ public partial class SystemPage : PageBase
             VideoCodec.AV1 => "AV1",
             _ => "H.264"
         };
-        string bits = Core.Encoding.VideoEncoder.SupportsTenBit(codec) ? ", 10 бит" : "";
-        return $"Драйвер {driver}. Пишет в {encodes}{bits}";
+        string bits = Core.Encoding.VideoEncoder.SupportsTenBit(codec) ? Loc.Text(", 10 бит", ", 10-bit") : "";
+        return (Loc.English ? $"Driver {driver}. Recording in {encodes}{bits}" : $"Драйвер {driver}. Пишет в {encodes}{bits}");
     }
 
     /// <summary>«AMD Ryzen 5 9600X 6-Core Processor» — число ядер и так стоит рядом.</summary>
@@ -190,13 +196,13 @@ public partial class SystemPage : PageBase
     private const int HistoryLength = 40;
 
     /// <summary>Зелёная линия у кадров: это главное, ради чего раздел открывают.</summary>
-    private static readonly (string Name, bool Accent)[] LoadTiles =
+    private static (string Name, bool Accent)[] LoadTiles =>
     [
-        ("Захват", true),
-        ("Кодирование", true),
-        ("Процессор", false),
-        ("Оперативка", false),
-        ("Буфер", false)
+        (Loc.Text("Захват", "Capture"), true),
+        (Loc.Text("Кодирование", "Encoding"), true),
+        (Loc.Text("Процессор", "CPU"), false),
+        (Loc.Text("Оперативка", "Memory"), false),
+        (Loc.Text("Буфер", "Buffer"), false)
     ];
 
     private void BuildLoadRows()
@@ -315,8 +321,8 @@ public partial class SystemPage : PageBase
         bool running = Services.Engine.State is not (Core.Engine.EngineState.Stopped
                                                     or Core.Engine.EngineState.CaptureBlocked);
         LoadHint.Text = Services.Engine.State == Core.Engine.EngineState.CaptureBlocked
-            ? "захват не восстановился"
-            : running ? "" : "повтор выключен";
+            ? Loc.Text("захват не восстановился", "capture blocked")
+            : running ? "" : Loc.Text("повтор выключен", "replay off");
 
         if (!running)
         {
@@ -362,12 +368,12 @@ public partial class SystemPage : PageBase
 
         // Дубликаты — не ошибка: на статичной картинке система новых кадров не даёт,
         // и конвейер повторяет последний, чтобы поток остался ровным.
-        Show("Захват", $"{capture:0}", "кадр/с",
-             duplicated > 0 ? $"из {s.Fps}, повторов кадра {duplicated}" : $"из {s.Fps} запрошенных",
+        Show(Loc.Text("Захват", "Capture"), $"{capture:0}", Loc.Text("кадр/с", "fps"),
+             duplicated > 0 ? (Loc.English ? $"of {s.Fps}, {duplicated} duplicates" : $"из {s.Fps}, повторов кадра {duplicated}") : (Loc.English ? $"of {s.Fps} requested" : $"из {s.Fps} запрошенных"),
              capture);
 
-        Show("Кодирование", $"{encoded:0}", "кадр/с",
-             dropped > 0 ? $"потеряно {dropped}, не успевает" : "без потерь",
+        Show(Loc.Text("Кодирование", "Encoding"), $"{encoded:0}", Loc.Text("кадр/с", "fps"),
+             dropped > 0 ? (Loc.English ? $"{dropped} dropped, overloaded" : $"потеряно {dropped}, не успевает") : Loc.Text("без потерь", "no drops"),
              encoded, alarm: dropped > 0 || encoded < target * 0.9);
 
         // Рабочий набор — то же число, что показывает диспетчер задач в столбце
@@ -375,18 +381,18 @@ public partial class SystemPage : PageBase
         // и при длинном повторе счёт идёт на гигабайты.
         long ram = process.WorkingSet64;
         long ramTotal = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
-        Show("Оперативка", Core.Storage.ByteSize.Format(ram), "", "занято приложением", ram);
+        Show(Loc.Text("Оперативка", "Memory"), Core.Storage.ByteSize.Format(ram), "", Loc.Text("занято приложением", "used by Aura"), ram);
 
         long buffer = Services.Engine.BufferedBytes + Services.Engine.BufferedAudioBytes;
         int buffered = (int)Services.Engine.BufferedDuration.TotalSeconds;
-        Show("Буфер", Core.Storage.ByteSize.Format(buffer), "",
-             $"в памяти, {Clock(buffered)} из {Clock(s.ReplayLengthSeconds)}", buffer);
+        Show(Loc.Text("Буфер", "Buffer"), Core.Storage.ByteSize.Format(buffer), "",
+             (Loc.English ? $"in memory, {Clock(buffered)} of {Clock(s.ReplayLengthSeconds)}" : $"в памяти, {Clock(buffered)} из {Clock(s.ReplayLengthSeconds)}"), buffer);
 
-        Show("Процессор", $"{cpuPercent:0.#}".Replace('.', ','), "%",
-             $"от всех {Environment.ProcessorCount} потоков", cpuPercent);
+        Show(Loc.Text("Процессор", "CPU"), cpuPercent.ToString("0.#", Loc.Culture), "%",
+             (Loc.English ? $"of {Environment.ProcessorCount} threads" : $"от всех {Environment.ProcessorCount} потоков"), cpuPercent);
 
         if (_gpuSpec is not null && Services.Engine.VideoMemory is { } vram)
-            _gpuSpec.Text = $"{_gpuSpecBase}, запись занимает {vram.UsedMb} МБ";
+            _gpuSpec.Text = (Loc.English ? $"{_gpuSpecBase}, recording uses {vram.UsedMb} MB" : $"{_gpuSpecBase}, запись занимает {vram.UsedMb} МБ");
     }
 
     private static string Clock(int seconds) => $"{seconds / 60}:{seconds % 60:00}";
@@ -399,27 +405,27 @@ public partial class SystemPage : PageBase
         if (gpu is null) return;
 
         DriverButton.IsEnabled = false;
-        DriverStatus.Text = "Смотрю на сайте NVIDIA…";
+        DriverStatus.Text = Loc.Text("Смотрю на сайте NVIDIA…", "Checking NVIDIA…");
         try
         {
             _driver = await Services.Nvidia.CheckAsync(gpu);
             if (_driver is null)
             {
-                DriverStatus.Text = "Проверка доступна только для видеокарт NVIDIA";
+                DriverStatus.Text = Loc.Text("Проверка доступна только для видеокарт NVIDIA", "Driver checks require an NVIDIA GPU");
             }
             else if (_driver.UpdateAvailable)
             {
-                DriverStatus.Text = $"Есть новее: {_driver.LatestVersion}";
+                DriverStatus.Text = (Loc.English ? $"New version available · {_driver.LatestVersion}" : $"Есть новее: {_driver.LatestVersion}");
                 DownloadDriverButton.Visibility = Visibility.Visible;
-                ShowDriverPill("Есть обновление", "OrangeBrush");
+                ShowDriverPill(Loc.Text("Есть обновление", "Update available"), "OrangeBrush");
             }
             else
             {
                 DriverStatus.Text = "";
-                ShowDriverPill("Установлен свежий драйвер", "AccentTxBrush");
+                ShowDriverPill(Loc.Text("Установлен свежий драйвер", "Driver is up to date"), "AccentTxBrush");
             }
         }
-        catch (Exception ex) { DriverStatus.Text = "Не удалось проверить: " + ex.Message; }
+        catch (Exception ex) { DriverStatus.Text = Loc.Text("Не удалось проверить: ", "Check failed · ") + ex.Message; }
         finally { DriverButton.IsEnabled = true; }
     }
 
@@ -440,7 +446,7 @@ public partial class SystemPage : PageBase
         if (!TrustedUrl.IsNvidiaDriver(_driver.DownloadUrl))
         {
             Log.Warn("Driver", $"Ссылка на драйвер ведёт не на nvidia.com — открытие отменено: {_driver.DownloadUrl}");
-            DriverStatus.Text = "Ссылка на драйвер выглядит подозрительно. Откройте страницу NVIDIA вручную";
+            DriverStatus.Text = Loc.Text("Ссылка на драйвер выглядит подозрительно. Откройте страницу NVIDIA вручную", "Suspicious driver URL. Please open the NVIDIA website manually.");
             return;
         }
 
@@ -452,7 +458,7 @@ public partial class SystemPage : PageBase
         {
             // Молчаливый catch здесь означал «кнопка ничего не делает» без следов в логе
             Log.Warn("Driver", $"Не удалось открыть ссылку на драйвер: {ex.Message}");
-            DriverStatus.Text = "Не удалось открыть браузер: " + ex.Message;
+            DriverStatus.Text = Loc.Text("Не удалось открыть браузер: ", "Could not open browser · ") + ex.Message;
         }
     }
 }

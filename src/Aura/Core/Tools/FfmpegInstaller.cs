@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
@@ -45,11 +46,11 @@ public static class FfmpegInstaller
 
         try
         {
-            status?.Report("Проверяю контрольную сумму FFmpeg…");
+            status?.Report(Loc.Text("Проверяю контрольную сумму FFmpeg…", "Checking FFmpeg checksum…"));
             string? expectedSha256 = await FetchExpectedSha256Async(ct);
 
             Log.Info("Ffmpeg", $"Скачиваю полный FFmpeg: {DownloadUrl}");
-            status?.Report("Скачиваю FFmpeg…");
+            status?.Report(Loc.Text("Скачиваю FFmpeg…", "Downloading FFmpeg…"));
 
             using var response = await Http.GetAsync(DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct);
             response.EnsureSuccessStatusCode();
@@ -75,13 +76,13 @@ public static class FfmpegInstaller
                         if (percent != lastPercent)
                         {
                             lastPercent = percent;
-                            status?.Report($"Скачиваю FFmpeg… {percent}%");
+                            status?.Report((Loc.English ? $"Downloading FFmpeg… {percent}%" : $"Скачиваю FFmpeg… {percent}%"));
                         }
                     }
                     else if (received / (5 * 1024 * 1024) != lastPercent)
                     {
                         lastPercent = (int)(received / (5 * 1024 * 1024));
-                        status?.Report($"Скачиваю FFmpeg… {received / (1024 * 1024)} МБ");
+                        status?.Report((Loc.English ? $"Downloading FFmpeg… {received / (1024 * 1024)} MB" : $"Скачиваю FFmpeg… {received / (1024 * 1024)} МБ"));
                     }
                 }
             }
@@ -91,11 +92,11 @@ public static class FfmpegInstaller
             {
                 string actualSha256 = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
                 if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException($"Контрольная сумма архива FFmpeg не совпала ({actualSha256[..12]} != {expectedSha256[..12]}).");
+                    throw new InvalidOperationException((Loc.English ? $"FFmpeg archive checksum mismatch ({actualSha256[..12]} != {expectedSha256[..12]})." : $"Контрольная сумма архива FFmpeg не совпала ({actualSha256[..12]} != {expectedSha256[..12]})."));
                 Log.Info("Ffmpeg", $"SHA-256 архива FFmpeg подтверждён: {actualSha256}");
             }
 
-            status?.Report("Распаковываю FFmpeg…");
+            status?.Report(Loc.Text("Распаковываю FFmpeg…", "Extracting FFmpeg…"));
 
             using (var archive = ZipFile.OpenRead(tempZip))
             {
@@ -103,7 +104,7 @@ public static class FfmpegInstaller
                     e.FullName.EndsWith("/bin/ffmpeg.exe", StringComparison.OrdinalIgnoreCase) ||
                     e.FullName.Equals("ffmpeg.exe", StringComparison.OrdinalIgnoreCase));
                 if (entry is null)
-                    throw new InvalidOperationException("В архиве FFmpeg не найден ffmpeg.exe.");
+                    throw new InvalidOperationException(Loc.Text("В архиве FFmpeg не найден ffmpeg.exe.", "ffmpeg.exe not found in the archive."));
 
                 await using var src = entry.Open();
                 await using var dst = new FileStream(tempExe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true);
@@ -112,15 +113,15 @@ public static class FfmpegInstaller
 
             ct.ThrowIfCancellationRequested();
             if (!new FileInfo(tempExe).Exists || new FileInfo(tempExe).Length < 1024 * 1024)
-                throw new InvalidOperationException("Распакованный ffmpeg.exe повреждён или пуст.");
+                throw new InvalidOperationException(Loc.Text("Распакованный ffmpeg.exe повреждён или пуст.", "The extracted ffmpeg.exe is damaged or empty."));
 
             File.Move(tempExe, target, overwrite: true);
 
             if (!ExecutableTrust.IsProtected(target))
-                throw new InvalidOperationException("Папка установки FFmpeg не защищена от записи обычными пользователями.");
+                throw new InvalidOperationException(Loc.Text("Папка установки FFmpeg не защищена от записи обычными пользователями.", "The FFmpeg installation folder allows write access for standard users."));
 
             if (!Ffmpeg.SupportsGif(target))
-                throw new InvalidOperationException("Установленный FFmpeg не поддерживает экспорт в GIF.");
+                throw new InvalidOperationException(Loc.Text("Установленный FFmpeg не поддерживает экспорт в GIF.", "This FFmpeg installation cannot export GIFs."));
 
             Log.Info("Ffmpeg", $"Полный FFmpeg установлен: {target}");
             return target;

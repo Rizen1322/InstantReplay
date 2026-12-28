@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
@@ -19,12 +20,12 @@ internal static class VideoFileDrop
             try
             {
                 uint count = DragQueryFile(handle, uint.MaxValue, null, 0);
-                if (count > 128) throw new InvalidOperationException("Перетащите не больше 128 видео за один раз.");
+                if (count > 128) throw new InvalidOperationException(Loc.Text("Перетащите не больше 128 видео за один раз.", "Drop up to 128 videos at a time."));
                 var paths = new List<string>();
                 for (uint i = 0; i < count; i++)
                 {
                     uint length = DragQueryFile(handle, i, null, 0);
-                    if (length > 32767) throw new InvalidOperationException("Слишком длинный путь к видео.");
+                    if (length > 32767) throw new InvalidOperationException(Loc.Text("Слишком длинный путь к видео.", "Video path too long."));
                     var path = new StringBuilder((int)length + 1);
                     DragQueryFile(handle, i, path, (uint)path.Capacity);
                     paths.Add(path.ToString());
@@ -53,7 +54,7 @@ internal static class VideoFileDrop
     {
         if (paths.Length == 0) return;
         if (paths.Any(p => !File.Exists(p) || !VideoFiles.IsVideo(p)))
-        { Dialogs.Say("Выберите видео", "Поддерживаются MP4, MKV, MOV, WebM, AVI, M4V, WMV и TS. Папки и изображения не добавляются."); return; }
+        { Dialogs.Say(Loc.Text("Выберите видео", "Select videos"), Loc.Text("Поддерживаются MP4, MKV, MOV, WebM, AVI, M4V, WMV и TS. Папки и изображения не добавляются.", "Supported formats include MP4, MKV, MOV, WebM, AVI, M4V, WMV and TS. Folders and images are unsupported.")); return; }
         if (paths.Length == 1)
             ClipEditorWindow.ShowExternal(paths[0]);
         else VideoAssemblyWindow.ShowFiles(paths);

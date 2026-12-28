@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Runtime.Versioning;
 using System.Xml.Linq;
 using System.Runtime.InteropServices;
@@ -171,7 +172,7 @@ public static class StartupManager
         // запускает с приоритетом 7 (ниже обычного), останавливает задачу через 72 часа
         // и не стартует от батареи. Aura в классе ниже обычного под игрой теряла кадры.
         if (!Tools.ExecutableTrust.IsProtected(ExePath))
-            throw new InvalidOperationException("Автозапуск с повышенными правами разрешён только из защищённой папки установки.");
+            throw new InvalidOperationException(Loc.Text("Автозапуск с повышенными правами разрешён только из защищённой папки установки.", "Elevated startup requires a protected installation folder."));
         string user = TaskUserSid();
         string xml = $"""
             <?xml version="1.0" encoding="UTF-16"?>
@@ -211,7 +212,7 @@ public static class StartupManager
     {
         using var current = System.Security.Principal.WindowsIdentity.GetCurrent();
         IntPtr shell = Interop.NativeMethods.GetShellWindow();
-        if (shell == IntPtr.Zero) throw new InvalidOperationException("Оболочка Windows пока недоступна.");
+        if (shell == IntPtr.Zero) throw new InvalidOperationException(Loc.Text("Оболочка Windows пока недоступна.", "The Windows shell is unavailable."));
         Interop.NativeMethods.GetWindowThreadProcessId(shell, out uint pid);
         using var process = System.Diagnostics.Process.GetProcessById((int)pid);
         if (!Interop.NativeMethods.OpenProcessToken(process.Handle, 8, out var token))
@@ -220,7 +221,7 @@ public static class StartupManager
         using (var interactive = new System.Security.Principal.WindowsIdentity(token.DangerousGetHandle()))
         {
             if (current.User != interactive.User)
-                throw new InvalidOperationException("Автозапуск нельзя настроить от имени другого администратора. Запустите Aura под учётной записью пользователя Windows.");
+                throw new InvalidOperationException(Loc.Text("Автозапуск нельзя настроить от имени другого администратора. Запустите Aura под учётной записью пользователя Windows.", "Cannot configure startup as another administrator. Run Aura from your Windows user account."));
         }
         return current.User!.Value;
     }

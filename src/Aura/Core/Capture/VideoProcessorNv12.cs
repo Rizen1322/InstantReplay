@@ -18,6 +18,7 @@ public sealed class VideoProcessorNv12 : IDisposable
     private readonly ID3D11VideoDevice _videoDevice;
     private readonly ID3D11VideoContext _videoContext;
 
+    private PluginCompositor? _overlays;
     private ID3D11VideoProcessorEnumerator? _enumerator;
     private ID3D11VideoProcessor? _processor;
     private readonly Dictionary<nint, ID3D11VideoProcessorInputView> _inputViews = [];
@@ -258,6 +259,11 @@ public sealed class VideoProcessorNv12 : IDisposable
             }
         }
 
+        public void ForgetInput(nint pointer)
+        {
+            if (_sources.Remove(pointer, out var view)) view.Dispose();
+        }
+
         public void Convert(ID3D11Texture2D source, int index)
         {
             if (!_sources.TryGetValue(source.NativePointer, out var view))
@@ -431,13 +437,27 @@ public sealed class VideoProcessorNv12 : IDisposable
     }
 
     /// <summary>Конвертирует BGRA-кадр в NV12 или P010 из пула. Возвращает текстуру пула (не Dispose-ить!).</summary>
-    public ID3D11Texture2D Convert(ID3D11Texture2D bgraFrame)
+    public ID3D11Texture2D Convert(ID3D11Texture2D bgraFrame) => Convert(bgraFrame, Services.Plugins.Overlays.Layers);
+
+    internal ID3D11Texture2D Convert(ID3D11Texture2D bgraFrame, Plugins.OverlayImage[] layers)
     {
         lock (_sync)
         lock (_device)   // тот же замок, что у скейлера и пула: контекст один на конвейер
         {
             if (_processor is null || _enumerator is null)
                 throw new InvalidOperationException("VideoProcessorNv12 не сконфигурирован");
+
+            if (layers.Length != 0)
+                bgraFrame = (_overlays ??= new(_device, _context)).Composite(bgraFrame, layers);
+            else if (_overlays != null)
+            {
+                // Убираем также закэшированные виды, иначе они удержат кадр в VRAM.
+                nint pointer = _overlays.FramePointer;
+                _shader?.ForgetInput(pointer);
+                if (_inputViews.Remove(pointer, out var view)) view.Dispose();
+                _overlays.Dispose();
+                _overlays = null;
+            }
 
             int i = _poolIndex;
             _poolIndex = (_poolIndex + 1) % PoolSize;
@@ -473,7 +493,7 @@ public sealed class VideoProcessorNv12 : IDisposable
                     Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0, ArraySlice = 0 }
                 });
             _inputViews.Add(frame.NativePointer, view);
-            System.Diagnostics.Debug.Assert(_inputViews.Count <= 3,
+            System.Diagnostics.Debug.Assert(_inputViews.Count <= 4,
                 "Конвертер должен получать стабильные текстуры брокера/скейлера, а не кадры WGC");
             return view;
         }
@@ -515,6 +535,7 @@ public sealed class VideoProcessorNv12 : IDisposable
         _shader?.Dispose(); _shader = null;
         foreach (var view in _inputViews.Values) view.Dispose();
         _inputViews.Clear();
+        _overlays?.Dispose(); _overlays = null;
         foreach (var v in _outputViews) v?.Dispose();
         foreach (var t in _pool) t?.Dispose();
         _outputViews = []; _pool = [];

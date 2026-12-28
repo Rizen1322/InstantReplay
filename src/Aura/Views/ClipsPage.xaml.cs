@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
@@ -41,7 +42,7 @@ public partial class ClipsPage : PageBase
     /// </summary>
     private bool _selecting;
 
-    public override string Title => "Клипы";
+    public override string Title => Loc.Text("Клипы", "Clips");
 
     public override bool FillsWindow => true;
 
@@ -49,7 +50,7 @@ public partial class ClipsPage : PageBase
     {
         get
         {
-            var button = new Button { Content = "Открыть папку" };
+            var button = new Button { Content = Loc.Text("Открыть папку", "Open folder") };
             Controls.Deco.SetIcon(button, (Geometry)FindResource("Ico.FolderOpen"));
             button.Click += OpenFolder_Click;
             return [button];
@@ -94,6 +95,13 @@ public partial class ClipsPage : PageBase
         ClipCommands.ClipAdded += onClipAdded;
         ClipCommands.SelectRequested += onSelectRequested;
         SizeChanged += (_, _) => { UpdateBarLayout(); UpdateSelectionBarOffset(); };
+    }
+
+    public override void OnLanguageChanged()
+    {
+        if (!_loaded) return;
+        FillGameFilter();
+        Render();
     }
 
     public override void OnShown()
@@ -264,10 +272,10 @@ public partial class ClipsPage : PageBase
         int shots = items.Count - videos;
 
         // «видео» не склоняется, поэтому число к нему приписывается как есть
-        string video = $"{videos} видео";
-        string shot = Plural(shots, "скриншот", "скриншота", "скриншотов");
+        string video = (Loc.English ? $"{videos} {(videos == 1 ? "video" : "videos")}" : $"{videos} видео");
+        string shot = Loc.English ? $"{shots} {(shots == 1 ? "screenshot" : "screenshots")}" : Plural(shots, "скриншот", "скриншота", "скриншотов");
 
-        if (videos > 0 && shots > 0) return $"{video} и {shot}";
+        if (videos > 0 && shots > 0) return (Loc.English ? $"{video} and {shot}" : $"{video} и {shot}");
         return videos > 0 ? video : shot;
     }
 
@@ -295,7 +303,7 @@ public partial class ClipsPage : PageBase
     {
         string? previous = (GameFilter.SelectedItem as ComboBoxItem)?.Content?.ToString();
         GameFilter.Items.Clear();
-        GameFilter.Items.Add(new ComboBoxItem { Content = "Все игры" });
+        GameFilter.Items.Add(new ComboBoxItem { Content = Loc.Text("Все игры", "All games") });
         foreach (var game in _all.Select(i => i.Game).Distinct().OrderBy(g => g))
             GameFilter.Items.Add(new ComboBoxItem { Content = game });
 
@@ -326,7 +334,7 @@ public partial class ClipsPage : PageBase
         UpdateSelectionBar();   // список сменился — пересчитываем панель
         long bytes = items.Sum(i => i.SizeBytes);
         Summary.Text = items.Count == 0
-            ? (filter.HasActiveFilters && _all.Count > 0 ? "По фильтрам ничего не найдено." : "Пока ничего не сохранено.")
+            ? (filter.HasActiveFilters && _all.Count > 0 ? Loc.Text("По фильтрам ничего не найдено.", "No results match the filters.") : Loc.Text("Пока ничего не сохранено.", "Nothing saved yet."))
             : $"{Describe(items)}, {ByteSize.Format(bytes)}.";
 
         EmptyState.Visibility = items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -334,10 +342,10 @@ public partial class ClipsPage : PageBase
         {
             Groups.ItemsSource = null;
             bool filtered = _all.Count > 0;
-            EmptyTitle.Text = filtered ? "Ничего не найдено" : "Здесь пока пусто";
+            EmptyTitle.Text = filtered ? Loc.Text("Ничего не найдено", "No matches") : Loc.Text("Здесь пока пусто", "Nothing here yet");
             EmptyHint.Text = filtered
-                ? "Попробуй убрать часть фильтров или нажми «Сбросить»."
-                : "Включи мгновенный повтор и сохрани момент: запись появится здесь.";
+                ? Loc.Text("Попробуй убрать часть фильтров или нажми «Сбросить».", "Try removing a filter or click Reset.")
+                : Loc.Text("Включи мгновенный повтор и сохрани момент: запись появится здесь.", "Enable instant replay and save a moment to see it here.");
             return;
         }
 
@@ -437,24 +445,24 @@ public partial class ClipsPage : PageBase
         try
         {
             var pending = await Task.Run(() => ClipRecovery.AsUser(() => ClipRecovery.Find(root)));
-            if (pending.Count == 0) Dialogs.Say("Восстановление", "Незавершённых записей не найдено.");
+            if (pending.Count == 0) Dialogs.Say(Loc.Text("Восстановление", "Recovery"), Loc.Text("Незавершённых записей не найдено.", "No unfinished recordings found."));
             foreach (var file in pending)
             {
                 var times = await Task.Run(() => ClipRecovery.AsUser(() => Core.Saving.Mp4.Mp4Trim.ReadTrackTimings(file.Path)));
                 double seconds = times.FirstOrDefault(t => !t.Audio)?.MediaDurationSeconds ?? 0;
-                string duration = seconds is > 0 and < 8640000 ? $" · около {TimeSpan.FromSeconds(seconds):g}" : "";
-                if (!Dialogs.Ask("Незавершённая запись", $"{Path.GetFileName(file.Path)}\n{ByteSize.Format(file.Bytes)}{duration}\n" +
-                    "Восстановить целые кадры? Для ремонта нужна свободная память на диске. Отмена оставит файл на потом.", "Восстановить")) continue;
+                string duration = seconds is > 0 and < 8640000 ? (Loc.English ? $" · about {TimeSpan.FromSeconds(seconds):g}" : $" · около {TimeSpan.FromSeconds(seconds):g}") : "";
+                if (!Dialogs.Ask(Loc.Text("Незавершённая запись", "Unfinished recording"), $"{Path.GetFileName(file.Path)}\n{ByteSize.Format(file.Bytes)}{duration}\n" +
+                    Loc.Text("Восстановить целые кадры? Для ремонта нужна свободная память на диске. Отмена оставит файл на потом.", "Recover complete frames? Recovery requires free disk space. Cancel to leave this file for later."), Loc.Text("Восстановить", "Recover"))) continue;
                 string? result = await Task.Run(() => ClipRecovery.AsUser(() => ClipRecovery.Restore(file)));
-                if (result == null) Dialogs.Say("Не удалось восстановить", "Нет целых фрагментов. Исходный файл оставлен на диске.");
+                if (result == null) Dialogs.Say(Loc.Text("Не удалось восстановить", "Recovery failed"), Loc.Text("Нет целых фрагментов. Исходный файл оставлен на диске.", "No complete segments found. The original file is untouched."));
                 else
                 {
                     ClipCommands.RegisterSavedVideo(result);
-                    Dialogs.Say("Запись восстановлена", result);
+                    Dialogs.Say(Loc.Text("Запись восстановлена", "Recording recovered"), result);
                 }
             }
         }
-        catch (Exception ex) { Dialogs.Say("Восстановление", ex.Message); }
+        catch (Exception ex) { Dialogs.Say(Loc.Text("Восстановление", "Recovery"), ex.Message); }
         finally { button.IsEnabled = true; }
     }
 
@@ -551,7 +559,7 @@ public partial class ClipsPage : PageBase
     private void OpenVideo_Click(object sender, RoutedEventArgs e)
     {
         var picker = new Microsoft.Win32.OpenFileDialog
-        { Title = "Открыть видео", Filter = Core.Tools.VideoFiles.Filter, Multiselect = true };
+        { Title = Loc.Text("Открыть видео", "Open video"), Filter = Core.Tools.VideoFiles.Filter, Multiselect = true };
         if (picker.ShowDialog() == true) VideoFileDrop.Open(picker.FileNames);
     }
 
@@ -586,7 +594,7 @@ public partial class ClipsPage : PageBase
 
         // Кнопка-выключатель показывает то действие, которое сделает следующий клик
         bool all = AllShownSelected();
-        _selectAllLabel = all ? "Снять всё" : "Выбрать всё";
+        _selectAllLabel = all ? Loc.Text("Снять всё", "Deselect all") : Loc.Text("Выбрать всё", "Select all");
         Controls.Deco.SetIcon(SelectAllButton, (Geometry)FindResource(all ? "Ico.X" : "Ico.CheckSquare"));
         UpdateBarLayout();
         ApplyBarLabels();
@@ -595,7 +603,7 @@ public partial class ClipsPage : PageBase
         // известно лишь после раскладки, поэтому сдвиг считаем следующим заходом.
         Dispatcher.BeginInvoke(UpdateSelectionBarOffset, System.Windows.Threading.DispatcherPriority.Loaded);
 
-        SelectionText.Text = $"Выбрано {selected.Count}, {ByteSize.Format(selected.Sum(i => i.SizeBytes))}";
+        SelectionText.Text = (Loc.English ? $"{selected.Count} selected, {ByteSize.Format(selected.Sum(i => i.SizeBytes))}" : $"Выбрано {selected.Count}, {ByteSize.Format(selected.Sum(i => i.SizeBytes))}");
     }
 
     // ---------------- Действия над выделением ----------------
@@ -637,7 +645,7 @@ public partial class ClipsPage : PageBase
     /// бы собой ровно то, что человек выделяет.
     /// </summary>
     private bool _barCompact;
-    private string _selectAllLabel = "Выбрать всё";
+    private string _selectAllLabel = Loc.Text("Выбрать всё", "Select all");
 
     private void UpdateBarLayout()
     {
@@ -650,8 +658,8 @@ public partial class ClipsPage : PageBase
     private void ApplyBarLabels()
     {
         SetLabel(SelectAllButton, _selectAllLabel);
-        SetLabel(DeleteButton, "Удалить");
-        SetLabel(DoneButton, "Готово");
+        SetLabel(DeleteButton, Loc.Text("Удалить", "Delete"));
+        SetLabel(DoneButton, Loc.Text("Готово", "Done"));
         SelectAllButton.MinWidth = _barCompact ? 0 : 150;
     }
 
@@ -681,6 +689,7 @@ public partial class ClipsPage : PageBase
         bool many = selected.Count > 0;
         var clip = (source.DataContext ?? (FindCard(source) as FrameworkElement)?.DataContext) as ClipItem;
 
+        ClipCommands.AddPluginCommands(menu, clip);
         foreach (var element in menu.Items)
         {
             if (element is not FrameworkElement named) continue;
@@ -688,7 +697,7 @@ public partial class ClipsPage : PageBase
             {
                 case "EditItem" when named is MenuItem edit:
                     bool editSelection = selected.Count > 1 && clip?.IsSelected == true;
-                    edit.Header = editSelection ? "Редактировать выделенное в Aura" : "Редактировать в Aura";
+                    edit.Header = editSelection ? Loc.Text("Редактировать выделенное в Aura", "Edit selection in Aura") : Loc.Text("Редактировать в Aura", "Edit in Aura");
                     edit.Command = editSelection ? ClipCommands.EditMany : ClipCommands.Edit;
                     edit.CommandParameter = editSelection ? selected : clip;
                     break;
@@ -702,7 +711,7 @@ public partial class ClipsPage : PageBase
                 // которое сделает: на отмеченной записи это «Снять выделение».
                 case "SelectItem" when named is MenuItem select:
                     select.Visibility = Visibility.Visible;
-                    select.Header = clip?.IsSelected == true ? "Снять выделение" : "Выделить";
+                    select.Header = clip?.IsSelected == true ? Loc.Text("Снять выделение", "Deselect") : Loc.Text("Выделить", "Select");
                     break;
 
                 case "VegasItem":

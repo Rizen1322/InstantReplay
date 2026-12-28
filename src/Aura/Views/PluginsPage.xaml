@@ -1,0 +1,71 @@
+<views:PageBase x:Class="Aura.Views.PluginsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:l="clr-namespace:Aura.Core.Settings"
+    xmlns:c="clr-namespace:Aura.Controls" xmlns:views="clr-namespace:Aura.Views">
+    <views:PageBase.Resources>
+        <Style x:Key="RemovePlugin" TargetType="Button" BasedOn="{StaticResource BtnPlain}">
+            <Setter Property="Width" Value="32"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Margin" Value="8,0,0,0"/>
+            <Setter Property="c:Deco.Icon" Value="{DynamicResource Ico.Trash}"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Foreground" Value="{DynamicResource RecBrush}"/>
+                    <Setter Property="Background" Value="{DynamicResource RecSoftBrush}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <BooleanToVisibilityConverter x:Key="VisibleWhen"/>
+        <DataTemplate x:Key="OverlayPreview">
+            <WrapPanel Orientation="Horizontal" Margin="0,14,0,0"
+                       Visibility="{Binding CanPlace, Converter={StaticResource VisibleWhen}}">
+                <Border Background="#10141A" CornerRadius="10" BorderBrush="#283A4653" BorderThickness="1"
+                        Padding="12" Margin="0,0,16,0">
+                    <Image Source="{Binding Preview}" MaxWidth="264" MaxHeight="142" Stretch="Uniform"
+                           StretchDirection="DownOnly" RenderOptions.BitmapScalingMode="HighQuality"
+                           IsVisibleChanged="PreviewVisibility"/>
+                </Border>
+                <StackPanel VerticalAlignment="Center" Margin="0,8">
+                    <TextBlock Text="{l:Tr 'Где показывать', 'Display mode'}" Style="{StaticResource RowSub}" Margin="1,0,0,5"/>
+                    <ComboBox x:Name="ScreenModeChoice" Width="232" Margin="0,0,0,10" HorizontalAlignment="Left"
+                              SelectedIndex="{Binding ScreenMode, Mode=OneWay}" SelectionChanged="ScreenModeChanged"
+                              ToolTip="{l:Tr 'Оверлей будет виден на рабочем столе и в играх в оконном или безрамочном режиме.', 'The overlay appears on the desktop and over windowed or borderless games.'}">
+                        <ComboBoxItem Content="{l:Tr 'Только в видео', 'Video only'}"/>
+                        <ComboBoxItem Content="{l:Tr 'В видео и поверх игры', 'Video and in-game'}"/>
+                    </ComboBox>
+                    <Button Content="{l:Tr 'Разместить на экране', 'Place on screen'}" Style="{StaticResource Btn}"
+                            HorizontalAlignment="Left" Click="Place_Click" c:Deco.Icon="{DynamicResource Ico.Monitor}"/>
+                    <TextBlock Text="{l:Tr 'Изменения видны в новых кадрах записи и повтора', 'Changes appear in new frames of recordings and replays'}" Style="{StaticResource RowSub}" Margin="1,6,0,0" MaxWidth="240" HorizontalAlignment="Left"/>
+                </StackPanel>
+            </WrapPanel>
+        </DataTemplate>
+    </views:PageBase.Resources>
+    <StackPanel Margin="20,16,24,40">
+        <TextBlock Text="{l:Tr 'Плагины', 'Plugins'}" Style="{StaticResource PageTitle}"/>
+        <TextBlock Text="{l:Tr 'Сохраните файл .cs в папку плагинов. Aura сама соберёт его и предложит включить.', 'Drop a .cs file into the plugins folder. Aura will compile it automatically so you can enable it.'}"
+                   Style="{StaticResource Lede}" MaxWidth="720"/>
+        <WrapPanel>
+            <Button Content="{l:Tr 'Промпт для ИИ', 'Copy AI prompt'}" Style="{StaticResource BtnPri}" Click="Prompt_Click"
+                    c:Deco.Icon="{DynamicResource Ico.Copy}" Margin="0,0,8,6"/>
+            <Button Content="{l:Tr 'Папка плагинов', 'Plugins folder'}" Style="{StaticResource Btn}" Click="Folder_Click"
+                    c:Deco.Icon="{DynamicResource Ico.FolderOpen}" Margin="0,0,8,6"/>
+            <Button Content="{l:Tr 'Обновить список', 'Refresh list'}" Style="{StaticResource BtnPlain}" Click="Refresh_Click"
+                    c:Deco.Icon="{DynamicResource Ico.Refresh}" Margin="0,0,0,6"/>
+        </WrapPanel>
+        <TextBlock x:Name="Feedback" Style="{StaticResource RowSub}" Foreground="{DynamicResource AccentTxBrush}"/>
+        <TextBlock Text="{l:Tr 'Установленные', 'Installed'}" Style="{StaticResource GroupLabel}"/>
+        <StackPanel x:Name="Cards"/>
+        <TextBlock x:Name="Empty" Style="{StaticResource RowSub}" Margin="4,4,0,12" Visibility="Collapsed"
+                   Text="{l:Tr 'Нет установленных плагинов', 'No plugins installed'}"/>
+        <WrapPanel Margin="0,6,0,0">
+            <Button x:Name="RestoreKeyframe" Content="{l:Tr 'Вернуть Keyframe', 'Restore Keyframe'}"
+                    Visibility="Collapsed" Style="{StaticResource Btn}" Click="Restore_Click"
+                    c:Deco.Icon="{DynamicResource Ico.Undo}" Margin="0,0,8,0"/>
+            <Button Content="{l:Tr 'Создать проект DLL', 'Create DLL project'}" Style="{StaticResource BtnPlain}"
+                    Click="Create_Click" c:Deco.Icon="{DynamicResource Ico.Box}"/>
+        </WrapPanel>
+        <TextBlock Style="{StaticResource RowSub}" Margin="4,12,4,0"
+                   Text="{l:Tr 'Плагины выполняются с правами администратора. Проверяйте исходный код перед включением. Для запуска без плагинов используйте Aura.exe --no-plugins.', 'Plugins run as administrator. Review the source before enabling them. Start Aura.exe --no-plugins to skip plugins.'}"/>
+    </StackPanel>
+</views:PageBase>

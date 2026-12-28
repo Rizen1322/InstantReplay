@@ -21,7 +21,7 @@ public partial class AppSettingsPage : PageBase
         NotificationPosition.BottomLeft, null, NotificationPosition.BottomRight
     ];
 
-    public override string Title => "Приложение";
+    public override string Title => Loc.Text("Приложение", "App");
 
     public override bool FillsWindow => true;
 
@@ -36,6 +36,14 @@ public partial class AppSettingsPage : PageBase
     }
 
     public override void OnShown() => Load();
+
+    public override void OnLanguageChanged()
+    {
+        for (int i = 0; i < _positions.Length; i++)
+            _positions[i].ToolTip = PositionName(PositionOrder[i]);
+        UpdateStatus.Text = "";
+        Load();
+    }
 
     private void BuildPositions()
     {
@@ -66,6 +74,7 @@ public partial class AppSettingsPage : PageBase
         _loading = true;
         var s = Services.Settings.Current;
 
+        SelectTag(LanguageChoice, s.Language.ToString());
         AutoStart.IsChecked = s.AutoStartWithWindows;
         StartInTray.IsChecked = s.StartMinimizedToTray;
         AutoBuffer.IsChecked = s.AutoStartReplayBuffer;
@@ -73,7 +82,7 @@ public partial class AppSettingsPage : PageBase
         ShowNotifications.IsChecked = s.ShowNotifications;
         UpdateNotificationOptions();
         Duration.Value = s.NotificationDurationSeconds;
-        DurationValue.Text = $"{s.NotificationDurationSeconds:0.#} с".Replace('.', ',');
+        DurationValue.Text = s.NotificationDurationSeconds.ToString("0.#", Loc.Culture) + Loc.Text(" с", " s");
         MarkOn(Sounds, s.SaveSound.ToString());
         HighlightPosition(s.NotificationPosition);
 
@@ -86,18 +95,18 @@ public partial class AppSettingsPage : PageBase
 
         CheckUpdates.IsChecked = s.CheckForUpdates;
         DriverWatch.IsChecked = s.CheckNvidiaDriver;
-        VersionText.Text = $"Версия {typeof(App).Assembly.GetName().Version?.ToString(3)} · что нового";
+        VersionText.Text = (Loc.English ? $"Version {typeof(App).Assembly.GetName().Version?.ToString(3)} · release notes" : $"Версия {typeof(App).Assembly.GetName().Version?.ToString(3)} · что нового");
         // Обновление могли уже найти при запуске — показываем его сразу, вместе
         // с кнопкой установки. Иначе переход по карточке «Есть обновление»
         // приводил на страницу, где ничего про обновление не сказано.
         if (Services.Updates.Available is { } found)
         {
-            UpdateStatus.Text = $"Доступна версия {found.Version}";
+            UpdateStatus.Text = (Loc.English ? $"Version {found.Version} available" : $"Доступна версия {found.Version}");
             UpdateStatus.Foreground = (Brush)FindResource("AccentTxBrush");
             InstallButton.Visibility = Visibility.Visible;
             InstallButton.Tag = found;
         }
-        else if (UpdateStatus.Text.Length == 0) UpdateStatus.Text = "Обновлений не искали";
+        else if (UpdateStatus.Text.Length == 0) UpdateStatus.Text = Loc.Text("Обновлений не искали", "No checks yet");
 
         ShowThumbCacheSize();
         _loading = false;
@@ -108,13 +117,13 @@ public partial class AppSettingsPage : PageBase
     /// <summary>Размер кэша считаем в фоне: это обход папки, иногда на тысячи файлов.</summary>
     private void ShowThumbCacheSize()
     {
-        ThumbCacheSize.Text = "считаю…";
+        ThumbCacheSize.Text = Loc.Text("считаю…", "calculating…");
         _ = Task.Run(() =>
         {
             long bytes = Core.Library.ClipThumbnails.CacheBytes();
             Dispatcher.BeginInvoke(() => ThumbCacheSize.Text = bytes == 0
-                ? "кэш пуст"
-                : $"{Core.Storage.ByteSize.Format(bytes)}: кадры карточек, соберутся заново");
+                ? Loc.Text("кэш пуст", "cache is empty")
+                : (Loc.English ? $"{Core.Storage.ByteSize.Format(bytes)} · thumbnails will be regenerated" : $"{Core.Storage.ByteSize.Format(bytes)}: кадры карточек, соберутся заново"));
         });
     }
 
@@ -190,6 +199,13 @@ public partial class AppSettingsPage : PageBase
 
     // ---------------- Обработчики ----------------
 
+    private void Language_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || LanguageChoice.SelectedItem is not ComboBoxItem { Tag: string tag } ||
+            !Enum.TryParse<AppLanguage>(tag, out var language) || Services.Settings.Current.Language == language) return;
+        Services.Settings.Update(s => s.Language = language, "language");
+    }
+
     private void System_Changed(object sender, RoutedEventArgs e)
     {
         if (_loading) return;
@@ -221,17 +237,17 @@ public partial class AppSettingsPage : PageBase
 
     private static string PositionName(NotificationPosition? position) => position switch
     {
-        NotificationPosition.TopLeft => "слева вверху",
-        NotificationPosition.TopCenter => "сверху по центру",
-        NotificationPosition.TopRight => "справа вверху",
-        NotificationPosition.BottomLeft => "слева внизу",
-        NotificationPosition.BottomRight => "справа внизу",
+        NotificationPosition.TopLeft => Loc.Text("слева вверху", "top left"),
+        NotificationPosition.TopCenter => Loc.Text("сверху по центру", "top center"),
+        NotificationPosition.TopRight => Loc.Text("справа вверху", "top right"),
+        NotificationPosition.BottomLeft => Loc.Text("слева внизу", "bottom left"),
+        NotificationPosition.BottomRight => Loc.Text("справа внизу", "bottom right"),
         _ => ""
     };
 
     private void Duration_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        DurationValue.Text = $"{Duration.Value:0.#} с".Replace('.', ',');
+        DurationValue.Text = Duration.Value.ToString("0.#", Loc.Culture) + Loc.Text(" с", " s");
         if (_loading) return;
         Services.Settings.UpdateDeferred(s => s.NotificationDurationSeconds = Duration.Value, "ui");
     }
@@ -241,7 +257,7 @@ public partial class AppSettingsPage : PageBase
         if (((Button)sender).Tag is not NotificationPosition position) return;
         Services.Settings.Update(s => s.NotificationPosition = position, "ui");
         HighlightPosition(position);
-        Services.Notifications.Show(NotificationKind.ReplayOn, "Уведомления теперь здесь");
+        Services.Notifications.Show(NotificationKind.ReplayOn, Loc.Text("Уведомления теперь здесь", "Notifications will appear here"));
     }
 
     private void HighlightPosition(NotificationPosition current)
@@ -253,7 +269,7 @@ public partial class AppSettingsPage : PageBase
                 ? (Brush)FindResource("AccentBrush")
                 : (Brush)FindResource("TrackBrush");
         }
-        PositionNote.Text = $"Нажми на место на экране. Сейчас: {PositionName(current)}.";
+        PositionNote.Text = (Loc.English ? $"Click a position on the display. Current position — {PositionName(current)}." : $"Нажми на место на экране. Сейчас: {PositionName(current)}.");
     }
 
     private void Sound_Click(object sender, RoutedEventArgs e)
@@ -265,8 +281,8 @@ public partial class AppSettingsPage : PageBase
         {
             var dialog = new Microsoft.Win32.OpenFileDialog
             {
-                Title = "Звук сохранения",
-                Filter = "Звук (*.wav)|*.wav"
+                Title = Loc.Text("Звук сохранения", "Save sound"),
+                Filter = Loc.Text("Звук (*.wav)|*.wav", "Audio (*.wav)|*.wav")
             };
             if (dialog.ShowDialog() == true)
                 customPath = dialog.FileName;
@@ -289,14 +305,14 @@ public partial class AppSettingsPage : PageBase
     }
 
     private void DemoReplay_Click(object sender, RoutedEventArgs e) =>
-        Services.Notifications.Show(NotificationKind.Saved, "Повтор сохранён, 3:00", "Counter-Strike 2, 214 МБ");
+        Services.Notifications.Show(NotificationKind.Saved, Loc.Text("Повтор сохранён, 3:00", "Replay saved, 3:00"), Loc.Text("Counter-Strike 2, 214 МБ", "Counter-Strike 2, 214 MB"));
 
     private void DemoShot_Click(object sender, RoutedEventArgs e) =>
-        Services.Notifications.Show(NotificationKind.Screenshot, "Скриншот сохранён", "2560×1440, 4,1 МБ");
+        Services.Notifications.Show(NotificationKind.Screenshot, Loc.Text("Скриншот сохранён", "Screenshot saved"), Loc.Text("2560×1440, 4,1 МБ", "2560×1440, 4.1 MB"));
 
     private void DemoError_Click(object sender, RoutedEventArgs e) =>
-        Services.Notifications.Show(NotificationKind.Warning, "Повтор не включён: нет места",
-                                    "На диске E: осталось 1,2 ГБ. Освободи место или смени папку");
+        Services.Notifications.Show(NotificationKind.Warning, Loc.Text("Повтор не включён: нет места", "Replay off · disk full"),
+                                    Loc.Text("На диске E: осталось 1,2 ГБ. Освободи место или смени папку", "Drive E has 1.2 GB left. Free space or change folders."));
 
     private void Theme_Click(object sender, RoutedEventArgs e)
     {
@@ -320,24 +336,24 @@ public partial class AppSettingsPage : PageBase
     {
         CheckButton.IsEnabled = false;
         UpdateStatus.ClearValue(TextBlock.ForegroundProperty);
-        UpdateStatus.Text = "Проверяю…";
+        UpdateStatus.Text = Loc.Text("Проверяю…", "Checking…");
         try
         {
             var info = await Services.Updates.CheckAsync(manual: true);
             if (info is null)
             {
-                UpdateStatus.Text = $"Установлена последняя версия {UpdateService.CurrentVersion.ToString(3)} · {DateTime.Now:HH:mm:ss}";
+                UpdateStatus.Text = (Loc.English ? $"Up to date · {UpdateService.CurrentVersion.ToString(3)} · {DateTime.Now:HH:mm:ss}" : $"Установлена последняя версия {UpdateService.CurrentVersion.ToString(3)} · {DateTime.Now:HH:mm:ss}");
                 InstallButton.Visibility = Visibility.Collapsed;
             }
             else
             {
-                UpdateStatus.Text = $"Доступна версия {info.Version}";
+                UpdateStatus.Text = (Loc.English ? $"Version {info.Version} available" : $"Доступна версия {info.Version}");
                 UpdateStatus.Foreground = (Brush)FindResource("AccentTxBrush");
                 InstallButton.Visibility = Visibility.Visible;
                 InstallButton.Tag = info;
             }
         }
-        catch (Exception ex) { UpdateStatus.Text = "Не удалось проверить: " + ex.Message; }
+        catch (Exception ex) { UpdateStatus.Text = Loc.Text("Не удалось проверить: ", "Check failed · ") + ex.Message; }
         finally { CheckButton.IsEnabled = true; }
     }
 
@@ -379,7 +395,7 @@ public partial class AppSettingsPage : PageBase
             string? root = Core.SystemIntegration.UpdateService.InstallRoot;
             // В фоне: запуск ждёт до 2.5 с, не упал ли установщик сразу
             if (root is null || !await Task.Run(() => Core.SystemIntegration.UpdateService.LaunchInstaller(installer, root)))
-                throw new InvalidOperationException("не удалось запустить установщик. Скачай его вручную: " +
+                throw new InvalidOperationException(Loc.Text("не удалось запустить установщик. Скачай его вручную: ", "Could not start the installer. Download it manually from ") +
                                                     "github.com/Rizen1322/InstantReplay/releases");
 
             // Закрываемся сами и штатно, настройки сохраняются. Идущая запись в
@@ -389,7 +405,7 @@ public partial class AppSettingsPage : PageBase
         }
         catch (Exception ex)
         {
-            UpdateStatus.Text = "Не удалось обновить: " + ex.Message;
+            UpdateStatus.Text = Loc.Text("Не удалось обновить: ", "Update failed · ") + ex.Message;
             UpdateProgress.Visibility = Visibility.Collapsed;
             InstallButton.IsEnabled = true;
         }
@@ -417,8 +433,8 @@ public partial class AppSettingsPage : PageBase
 
     private void Reset_Click(object sender, RoutedEventArgs e)
     {
-        if (!Dialogs.Ask("Сбросить настройки?",
-                "Все настройки вернутся к исходным. Клипы и скриншоты останутся на месте.", "Сбросить")) return;
+        if (!Dialogs.Ask(Loc.Text("Сбросить настройки?", "Reset settings?"),
+                Loc.Text("Все настройки вернутся к исходным. Клипы и скриншоты останутся на месте.", "All settings will return to their defaults. Clips and screenshots will be kept."), Loc.Text("Сбросить", "Reset"))) return;
 
         Services.Settings.Reset();
         (Window.GetWindow(this) as MainWindow)?.RevertAllPending();

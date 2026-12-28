@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Aura.Core.Settings;
 
 namespace Aura.Core.Storage;
 
@@ -76,6 +77,10 @@ public static partial class DiskSpace
         string root;
         try { root = Path.GetPathRoot(Path.GetFullPath(path)) ?? path; }
         catch { root = path; }
+        if (Loc.English)
+            throw new InsufficientDiskSpaceException(
+                $"Not enough space on {root.TrimEnd('\\')}. {ByteSize.Format(available)} available, " +
+                $"{ByteSize.Format(required)} needed for {what}. Free up space or choose a different folder in Files.");
         throw new InsufficientDiskSpaceException(
             $"Нет места на диске {root.TrimEnd('\\')}: свободно {ByteSize.Format(available)}, " +
             $"для {what} нужно {ByteSize.Format(required)}. Освободите место или выберите " +

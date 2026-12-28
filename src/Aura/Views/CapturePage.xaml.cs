@@ -26,7 +26,7 @@ public partial class CapturePage : PageBase
     private List<VideoCodec> _supported = [VideoCodec.H264, VideoCodec.HEVC];
     private VideoCodec _selectedCodec;
 
-    public override string Title => "Видео";
+    public override string Title => Loc.Text("Видео", "Video");
 
     public override bool FillsWindow => true;
 
@@ -42,12 +42,12 @@ public partial class CapturePage : PageBase
     /// </summary>
     private sealed record Preset(string Name, string Detail, int Height, int Fps);
 
-    private static readonly Preset[] AllPresets =
+    private static Preset[] AllPresets =>
     [
-        new("Экономный", "720p, 30 кадров", 720, 30),
-        new("Обычный", "1080p, 60 кадров", 1080, 60),
-        new("Высокий", "1440p, 60 кадров", 1440, 60),
-        new("Максимум", "4K, 60 кадров", 2160, 60)
+        new(Loc.Text("Экономный", "Economy"), Loc.Text("720p, 30 кадров", "720p, 30 fps"), 720, 30),
+        new(Loc.Text("Обычный", "Standard"), Loc.Text("1080p, 60 кадров", "1080p, 60 fps"), 1080, 60),
+        new(Loc.Text("Высокий", "High"), Loc.Text("1440p, 60 кадров", "1440p, 60 fps"), 1440, 60),
+        new(Loc.Text("Максимум", "Maximum"), Loc.Text("4K, 60 кадров", "4K, 60 fps"), 2160, 60)
     ];
 
     public CapturePage()
@@ -78,6 +78,25 @@ public partial class CapturePage : PageBase
 
     /// <summary>Неприменённые правки переживают уход в другой раздел.</summary>
     public override void OnShown() { if (!_dirty) LoadFromSettings(); }
+
+    public override void OnLanguageChanged()
+    {
+        Presets.Children.Clear();
+        Lengths.Children.Clear();
+        BuildPresets();
+        BuildLengths();
+        BuildCodecs();
+        HighlightPreset();
+        HighlightLength(ParseLength());
+        ShowBitrate();
+        ShowRam();
+        UpdateTenBitRow();
+        foreach (ComboBoxItem item in Monitor.Items)
+            item.Content = item.Tag is MonitorDescription m
+                ? MonitorDescription.DisplayName(m.Index, m.Width, m.Height, m.IsPrimary)
+                : Loc.Text("Выбранный монитор отключён", "Selected monitor disconnected");
+        UpdateMonitorFps();
+    }
 
     public override void ApplyPending() => Apply_Click(this, new RoutedEventArgs());
 
@@ -122,7 +141,7 @@ public partial class CapturePage : PageBase
     }
 
     private string PresetDetail(Preset preset) =>
-        $"{BitrateFor(RecordingQualityTier.Normal, preset.Height, preset.Fps, CurrentCodec())} Мбит/с";
+        (Loc.English ? $"{BitrateFor(RecordingQualityTier.Normal, preset.Height, preset.Fps, CurrentCodec())} Mbps" : $"{BitrateFor(RecordingQualityTier.Normal, preset.Height, preset.Fps, CurrentCodec())} Мбит/с");
 
     private void UpdatePresetDetails()
     {
@@ -149,7 +168,7 @@ public partial class CapturePage : PageBase
     }
 
     private static string LengthText(int seconds) =>
-        seconds < 60 ? $"{seconds} с" : $"{seconds / 60} мин";
+        seconds < 60 ? (Loc.English ? $"{seconds} sec" : $"{seconds} с") : (Loc.English ? $"{seconds / 60} min" : $"{seconds / 60} мин");
 
     /// <summary>
     /// Подпись под переключателем десяти бит. Он полезен только с HEVC: у H.264
@@ -161,8 +180,8 @@ public partial class CapturePage : PageBase
         bool supported = Core.Encoding.VideoEncoder.SupportsTenBit(CurrentCodec());
         TenBitSwitch.IsEnabled = supported;
         TenBitSub.Text = supported
-            ? "Меньше полос на небе и в тёмных сценах. Размер файла не меняется"
-            : "Доступно с кодеками HEVC и AV1";
+            ? Loc.Text("Меньше полос на небе и в тёмных сценах. Размер файла не меняется", "Reduce banding in skies and dark scenes without increasing file size")
+            : Loc.Text("Доступно с кодеками HEVC и AV1", "Available with HEVC and AV1");
     }
 
     private void BuildCodecs()
@@ -170,9 +189,9 @@ public partial class CapturePage : PageBase
         Codecs.Children.Clear();
         (VideoCodec Codec, string Name, string Detail, string Tile, string Color)[] all =
         [
-            (VideoCodec.H264, "H.264", "Открывается везде и всегда", "Ico.Film", "BlueBrush"),
-            (VideoCodec.HEVC, "HEVC", "Файлы вдвое меньше при том же качестве", "Ico.Film", "PurpleBrush"),
-            (VideoCodec.AV1, "AV1", "Самые лёгкие файлы, нужна новая видеокарта", "Ico.Cpu", "GrayBrush")
+            (VideoCodec.H264, "H.264", Loc.Text("Открывается везде и всегда", "Widely supported"), "Ico.Film", "BlueBrush"),
+            (VideoCodec.HEVC, "HEVC", Loc.Text("Файлы вдвое меньше при том же качестве", "Half the file size at similar quality"), "Ico.Film", "PurpleBrush"),
+            (VideoCodec.AV1, "AV1", Loc.Text("Самые лёгкие файлы, нужна новая видеокарта", "Smallest files, requires a recent GPU"), "Ico.Cpu", "GrayBrush")
         ];
 
         foreach (var (codec, name, detail, _, _) in all)
@@ -187,8 +206,8 @@ public partial class CapturePage : PageBase
             text.Children.Add(new TextBlock
             {
                 Text = available ? detail
-                     : !hasEncoder ? "Видеокарта не поддерживает"
-                     : "Эта Windows не сохраняет AV1",
+                     : !hasEncoder ? Loc.Text("Видеокарта не поддерживает", "GPU not supported")
+                     : Loc.Text("Эта Windows не сохраняет AV1", "This version of Windows cannot save AV1"),
                 Style = (Style)FindResource("RowSub"),
                 Margin = new Thickness(0, 3, 0, 0)
             });
@@ -216,7 +235,7 @@ public partial class CapturePage : PageBase
         _selectedCodec = s.Codec;
 
         Select(ResolutionSeg, s.VerticalResolution.ToString());
-        Select(FpsSeg, s.Fps.ToString());
+        SetFps(s.Fps);
         Bitrate.Value = s.BitrateMbps;
         ShowBitrate();
         SelectBitrateMode(s.BitrateMode);
@@ -233,6 +252,7 @@ public partial class CapturePage : PageBase
         DiskBufferSwitch.IsChecked = s.ReplayBufferOnDisk;
         ShowRam();
         FillMonitors(s);
+        UpdateMonitorFps();
         CursorSwitch.IsChecked = s.RecordCursor;
         TenBitSwitch.IsChecked = s.BitDepth != VideoBitDepth.Eight;
         UpdateTenBitRow();
@@ -255,7 +275,7 @@ public partial class CapturePage : PageBase
                 });
         }
         catch { }
-        if (Monitor.Items.Count == 0) Monitor.Items.Add(new ComboBoxItem { Content = "Мониторы недоступны" });
+        if (Monitor.Items.Count == 0) Monitor.Items.Add(new ComboBoxItem { Content = Loc.Text("Мониторы недоступны", "No displays available") });
         Monitor.SelectedIndex = -1;
         foreach (ComboBoxItem item in Monitor.Items)
             if (item.Tag is MonitorDescription m &&
@@ -264,18 +284,19 @@ public partial class CapturePage : PageBase
                     : m.Index == s.MonitorIndex)) Monitor.SelectedItem = item;
         if (Monitor.SelectedIndex < 0)
         {
-            Monitor.Items.Insert(0, new ComboBoxItem { Content = "Выбранный монитор отключён", Tag = null });
+            Monitor.Items.Insert(0, new ComboBoxItem { Content = Loc.Text("Выбранный монитор отключён", "Selected monitor disconnected"), Tag = null });
             Monitor.SelectedIndex = 0;
         }
     }
 
     private void Apply_Click(object sender, RoutedEventArgs e)
     {
+        CustomFps_Commit(this, e);
         int replayLength = ParseLength();
         Services.Settings.Update(s =>
         {
             s.VerticalResolution = int.Parse((string)((ListBoxItem)ResolutionSeg.SelectedItem).Tag);
-            s.Fps = int.Parse((string)((ListBoxItem)FpsSeg.SelectedItem).Tag);
+            s.Fps = _fps;
             s.BitrateMbps = (int)Bitrate.Value;
             s.BitrateMode = SelectedBitrateMode();
             s.Codec = _selectedCodec;
@@ -300,8 +321,18 @@ public partial class CapturePage : PageBase
 
     // ---------------- Обработчики ----------------
 
-    // У Click и SelectionChanged разные делегаты, поэтому две обёртки на одну логику
-    private void VideoSelection_Changed(object sender, SelectionChangedEventArgs e) => Video_Changed(sender, e);
+    private void VideoSelection_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || _syncFps) return;
+        if (sender == Monitor) UpdateMonitorFps();
+        if (sender == FpsSeg)
+        {
+            if (FpsSeg.SelectedItem is ListBoxItem { Tag: string tag }) ChangeFps(int.Parse(tag));
+            else SetFps(_fps);
+            return;
+        }
+        Video_Changed(sender, e);
+    }
 
     private void Video_Changed(object sender, RoutedEventArgs e)
     {
@@ -309,7 +340,7 @@ public partial class CapturePage : PageBase
         // Разрешение или частота изменились — держимся того же УРОВНЯ качества,
         // а не числа: 30 Мбит/с это «высокое» для 1080p и «лёгкое» для 4K.
         if (QualityForCurrent() is RecordingQualityTier quality)
-            Bitrate.Value = BitrateFor(quality, SelectedHeight(), SelectedFps(), CurrentCodec());
+            Bitrate.Value = BitrateFor(quality, SelectedHeight(), _fps, CurrentCodec());
         HighlightPreset();
         ShowRam();
         SetDirty(true);
@@ -336,10 +367,10 @@ public partial class CapturePage : PageBase
     {
         if (BitrateModeSub is null) return;
         BitrateModeSub.Text = SelectedBitrateMode() == BitrateMode.Economy
-            ? "Ровно заданный битрейт: размер клипа предсказуем"
+            ? Loc.Text("Ровно заданный битрейт: размер клипа предсказуем", "Constant bitrate for predictable file sizes")
             : !QualityModeActive()
-                ? "Для этого кодека или видеокарты пока только ровный битрейт, как в экономии"
-                : "Заданный битрейт ориентир, а не среднее: спокойные сцены легче, в динамике до двух заданных";
+                ? Loc.Text("Для этого кодека или видеокарты пока только ровный битрейт, как в экономии", "Only constant bitrate is available with this codec or GPU")
+                : Loc.Text("Заданный битрейт ориентир, а не среднее: спокойные сцены легче, в динамике до двух заданных", "Quiet scenes use less data. Fast action can reach twice the target bitrate.");
     }
 
     private void Bitrate_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -365,7 +396,7 @@ public partial class CapturePage : PageBase
         if (((Button)sender).DataContext is not Preset preset) return;
         _loading = true;
         Select(ResolutionSeg, preset.Height.ToString());
-        Select(FpsSeg, preset.Fps.ToString());
+        SetFps(preset.Fps);
         Bitrate.Value = BitrateFor(
             RecordingQualityTier.Normal,
             preset.Height,
@@ -443,11 +474,11 @@ public partial class CapturePage : PageBase
         string codec = _selectedCodec switch { VideoCodec.HEVC => "HEVC", VideoCodec.AV1 => "AV1", _ => "H.264" };
         string vendor = _vendor switch
         {
-            "" => "видеокарта",
+            "" => Loc.Text("видеокарта", "GPU"),
             _ when _vendor.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) => "NVENC",
             _ => _vendor
         };
-        return $"{codec} на {vendor}, {(QualityModeActive() ? "качество" : "ровный битрейт")}";
+        return (Loc.English ? $"{codec} on {vendor}, {(QualityModeActive() ? "quality" : "constant bitrate")}" : $"{codec} на {vendor}, {(QualityModeActive() ? "качество" : "ровный битрейт")}");
     }
 
     /// <summary>
@@ -468,7 +499,7 @@ public partial class CapturePage : PageBase
     private void HighlightPreset()
     {
         int height = int.TryParse((string?)(ResolutionSeg.SelectedItem as ListBoxItem)?.Tag, out int h) ? h : 1080;
-        int fps = int.TryParse((string?)(FpsSeg.SelectedItem as ListBoxItem)?.Tag, out int f) ? f : 60;
+        int fps = _fps;
         int bitrate = (int)Bitrate.Value;
 
         foreach (Button button in Presets.Children)
@@ -501,7 +532,7 @@ public partial class CapturePage : PageBase
     /// <summary>Какому уровню соответствует текущий битрейт; null — ни одному.</summary>
     private RecordingQualityTier? QualityForCurrent()
     {
-        int height = SelectedHeight(), fps = SelectedFps(), value = (int)Bitrate.Value;
+        int height = SelectedHeight(), fps = _fps, value = (int)Bitrate.Value;
         foreach (RecordingQualityTier quality in Enum.GetValues<RecordingQualityTier>())
             if (BitrateFor(quality, height, fps, CurrentCodec()) == value) return quality;
         return null;
@@ -510,13 +541,67 @@ public partial class CapturePage : PageBase
     private int SelectedHeight() =>
         int.TryParse((ResolutionSeg.SelectedItem as ListBoxItem)?.Tag?.ToString(), out int h) ? h : 1080;
 
-    private int SelectedFps() =>
-        int.TryParse((FpsSeg.SelectedItem as ListBoxItem)?.Tag?.ToString(), out int f) ? f : 60;
+    private int _fps = 60;
+    private bool _syncFps;
+
+    private void SetFps(int value, bool typing = false)
+    {
+        _syncFps = true;
+        try
+        {
+            _fps = Math.Clamp(value, AppSettings.MinFps, AppSettings.MaxFps);
+            if (!typing) CustomFps.Text = _fps.ToString();
+            FpsSeg.SelectedItem = FpsSeg.Items.Cast<ListBoxItem>().FirstOrDefault(i => (string)i.Tag == _fps.ToString());
+        }
+        finally { _syncFps = false; }
+    }
+
+    private void ChangeFps(int value, bool typing = false)
+    {
+        var quality = QualityForCurrent();
+        SetFps(value, typing);
+        if (quality.HasValue)
+            Bitrate.Value = BitrateFor(quality.Value, SelectedHeight(), _fps, CurrentCodec());
+        HighlightPreset();
+        ShowRam();
+        SetDirty(true);
+    }
+
+    private void CustomFps_Changed(object sender, TextChangedEventArgs e)
+    {
+        if (_syncFps || _loading) return;
+        if (int.TryParse(CustomFps.Text, out int fps) && fps is >= AppSettings.MinFps and <= AppSettings.MaxFps)
+            ChangeFps(fps, typing: true);
+    }
+
+    private void CustomFps_Commit(object sender, RoutedEventArgs e)
+    {
+        if (int.TryParse(CustomFps.Text, out int fps) && fps != _fps) ChangeFps(fps);
+        else SetFps(_fps);
+    }
+
+    private void CustomFps_Key(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter) CustomFps_Commit(sender, e);
+    }
+
+    private int SelectedHz => (Monitor.SelectedItem as ComboBoxItem)?.Tag is MonitorDescription m ? m.RefreshHz : 0;
+
+    private void UpdateMonitorFps()
+    {
+        int hz = SelectedHz;
+        MonitorFps.IsEnabled = hz >= AppSettings.MinFps;
+        MonitorFps.Content = hz == 0 ? Loc.Text("Частота неизвестна", "Unknown refresh rate")
+            : hz > AppSettings.MaxFps ? (Loc.English ? $"{hz} Hz → {AppSettings.MaxFps} FPS" : $"{hz} Гц → {AppSettings.MaxFps} FPS") : (Loc.English ? $"Match display · {hz} Hz" : $"Как монитор · {hz} Гц");
+        MonitorFps.ToolTip = Loc.Text("Подставить частоту выбранного экрана", "Use the refresh rate of the selected display");
+    }
+
+    private void MonitorFps_Click(object sender, RoutedEventArgs e) => ChangeFps(SelectedHz);
 
     private void ShowBitrate()
     {
         int value = (int)Bitrate.Value;
-        BitrateValue.Text = $"{value} Мбит/с";
+        BitrateValue.Text = (Loc.English ? $"{value} Mbps" : $"{value} Мбит/с");
 
         // Вес именно ВАШЕГО повтора, а не абстрактной минуты: длина буфера задана
         // рядом, и человек хочет знать, во что обойдётся файл, который он сохранит.
@@ -524,10 +609,10 @@ public partial class CapturePage : PageBase
         // В режиме качества размер зависит от игры: честно показываем только потолок
         bool quality = QualityModeActive();
         double factor = quality ? 2 : 1;
-        string prefix = quality ? "до" : "≈";
+        string prefix = quality ? Loc.Text("до", "up to") : "≈";
         double clipMb = value * 0.125 * seconds * factor;
-        KvMinute.Text = $"{prefix} {value * 0.125 * 60 * factor:0} МБ";
-        KvClip.Text = clipMb >= 1024 ? $"{prefix} {clipMb / 1024:0.#} ГБ" : $"{prefix} {clipMb:0} МБ";
+        KvMinute.Text = (Loc.English ? $"{prefix} {value * 0.125 * 60 * factor:0} MB" : $"{prefix} {value * 0.125 * 60 * factor:0} МБ");
+        KvClip.Text = clipMb >= 1024 ? (Loc.English ? $"{prefix} {clipMb / 1024:0.#} GB" : $"{prefix} {clipMb / 1024:0.#} ГБ") : (Loc.English ? $"{prefix} {clipMb:0} MB" : $"{prefix} {clipMb:0} МБ");
         KvEncoder.Text = EncoderName();
         ShowBitrateMode();   // фактический режим зависит и от кодека
 
@@ -536,6 +621,7 @@ public partial class CapturePage : PageBase
     /// <summary>«30 секунд», «2 минуты», «3 мин 30 сек» — как человек это произносит.</summary>
     private static string LengthWords(int seconds)
     {
+        if (Loc.English) return Loc.Duration(seconds);
         if (seconds < 60) return $"{seconds} сек";
         int minutes = seconds / 60, rest = seconds % 60;
         string m = (minutes % 10, minutes % 100) switch
@@ -559,15 +645,15 @@ public partial class CapturePage : PageBase
         bool disk = DiskBuffer;
         long bytes = ReplayVideoBuffer.AllocatedCapacityBytes(bitrate, seconds, disk);
         int supported = Math.Min(1800, ReplayVideoBuffer.MaximumDurationSeconds(bitrate, disk));
-        string size = bytes >= 1L << 30 ? $"{bytes / (double)(1L << 30):0.#} ГБ" : $"{bytes / (1024 * 1024)} МБ";
+        string size = bytes >= 1L << 30 ? (Loc.English ? $"{bytes / (double)(1L << 30):0.#} GB" : $"{bytes / (double)(1L << 30):0.#} ГБ") : (Loc.English ? $"{bytes / (1024 * 1024)} MB" : $"{bytes / (1024 * 1024)} МБ");
         EstBig.Text = size;
-        EstWhere.Text = disk ? "на диске" : "в памяти";
+        EstWhere.Text = disk ? Loc.Text("на диске", "on disk") : Loc.Text("в памяти", "in memory");
         string held = disk
-            ? $"Столько займёт файл буфера на {LengthWords(seconds)}. Память почти не тратится."
-            : $"Предел памяти для буфера на {LengthWords(seconds)}.";
+            ? (Loc.English ? $"Disk space needed for a {LengthWords(seconds)} buffer. RAM use is minimal." : $"Столько займёт файл буфера на {LengthWords(seconds)}. Память почти не тратится.")
+            : (Loc.English ? $"Memory limit for a {LengthWords(seconds)} buffer." : $"Предел памяти для буфера на {LengthWords(seconds)}.");
         RamEstimate.Text = seconds >= supported
-            ? $"{held} Это предел для такого битрейта: {LengthWords(supported)}."
-            : $"{held} Размер ограничен заранее, память занимается по мере заполнения повтора.";
+            ? (Loc.English ? $"{held} Maximum duration at this bitrate is {LengthWords(supported)}." : $"{held} Это предел для такого битрейта: {LengthWords(supported)}.")
+            : (Loc.English ? $"{held} Memory is allocated as the replay buffer fills." : $"{held} Размер ограничен заранее, память занимается по мере заполнения повтора.");
     }
 
     /// <summary>

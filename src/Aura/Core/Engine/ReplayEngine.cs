@@ -492,8 +492,8 @@ public sealed partial class ReplayEngine : IDisposable
 
         _hdrWarnedMonitor = monitorIndex;
         Log.Warn("Capture", "Монитор работает в HDR — запись будет бледнее картинки на экране");
-        Warning?.Invoke("На мониторе включён HDR. Запись выйдет бледной и тёмной: " +
-                        "захват идёт в восьми битах. Отключите HDR в Windows на время записи.");
+        Warning?.Invoke(Loc.Text("На мониторе включён HDR. Запись выйдет бледной и тёмной: " +
+                        "захват идёт в восьми битах. Отключите HDR в Windows на время записи.", "HDR is on. The 8-bit recording will look dim and washed out. Turn off HDR in Windows while recording."));
     }
 
     private CaptureBackend MonitorFallbackFor(CaptureBackend backend) =>
@@ -520,8 +520,8 @@ public sealed partial class ReplayEngine : IDisposable
         }
 
         return new InvalidOperationException(
-            "Захват не восстановился после зависания. Накопленный повтор можно сохранить. " +
-            "Для продолжения перезапустите Aura.");
+            Loc.Text("Захват не восстановился после зависания. Накопленный повтор можно сохранить. " +
+            "Для продолжения перезапустите Aura.", "Capture did not recover after freezing. You can save the buffered replay. Restart Aura to continue."));
     }
 
     private static bool BackendUsesHeldDdaOutput(
@@ -949,7 +949,10 @@ public sealed partial class ReplayEngine : IDisposable
         using var mmcss = Interop.Mmcss.Join(Interop.Mmcss.Capture, "AuraFrameWorker");
         while (token.Running)
         {
-            if (!ready.WaitOne(100)) continue;
+            // В режиме push у статичного рабочего стола нет сигнала от захвата.
+            var overlays = Services.Plugins.Overlays;
+            if (!ready.WaitOne(overlays.Layers.Length > 0 ? 16 : 100) &&
+                Services.Plugins.Overlays.ChangedAt <= token.LastConvertedTicks) continue;
             if (!token.Running) break;
             ProcessLatestFrame(generation, token);
         }
@@ -964,13 +967,16 @@ public sealed partial class ReplayEngine : IDisposable
         {
             // Брошенный worker может проснуться после пересборки: все стадии — из его сессии.
             var pipeline = _pipeline;
-            if (!_pipelineOpen || pipeline.Id != generation || pipeline.FrameBroker is null ||
+            if (!_pipelineOpen || pipeline.Id != generation || pipeline.FrameBroker is null) return;
+            var overlays = Services.Plugins.Overlays;
+            if (overlays.TimestampFor(pipeline.FrameBroker.LatestTimestamp) <= token.LastConvertedTicks ||
                 !pipeline.FrameBroker.TryLeaseLatest(generation, out GpuCaptureFrameLease? lease)) return;
 
             GpuCaptureFrameLease current = lease!;
             using (current)
             {
-                if (current.Timestamp <= token.LastConvertedTicks) return;
+                long timestamp = overlays.TimestampFor(current.Timestamp);
+                if (timestamp <= token.LastConvertedTicks) return;
                 // Очередь энкодера забита — кадр всё равно вытеснит другой такой же.
                 // Тратить на него видеокарту, которая и так не справляется, незачем:
                 // см. VideoEncoder.InputQueueSaturated.
@@ -981,7 +987,7 @@ public sealed partial class ReplayEngine : IDisposable
                 }
 
                 // Слот сетки уже занят прошлым кадром: см. VideoEncoder.SameSlotAsLastFrame
-                if (pipeline.Encoder is { } slotCheck && slotCheck.SameSlotAsLastFrame(current.Timestamp))
+                if (pipeline.Encoder is { } slotCheck && slotCheck.SameSlotAsLastFrame(timestamp))
                 {
                     Interlocked.Increment(ref slotCheck.FramesSkippedSameSlot);
                     return;
@@ -997,12 +1003,12 @@ public sealed partial class ReplayEngine : IDisposable
                 {
                     long t0 = Diagnostics.PipelineProbe.Now();
                     var input = pipeline.Scaler?.Scale(current.Texture) ?? current.Texture;
-                    var nv12 = pipeline.Processor!.Convert(input);
+                    var nv12 = pipeline.Processor!.Convert(input, overlays.Layers);
                     long t1 = Diagnostics.PipelineProbe.Now();
                     if (timed) pipeline.GpuTimer!.Mark(context);
 
-                    pipeline.Encoder!.SubmitFrame(nv12, current.Timestamp, context, timed ? pipeline.GpuTimer : null);
-                    token.LastConvertedTicks = current.Timestamp;
+                    pipeline.Encoder!.SubmitFrame(nv12, timestamp, context, timed ? pipeline.GpuTimer : null);
+                    token.LastConvertedTicks = timestamp;
                     Interlocked.Increment(ref pipeline.FramesProcessed);
 
                     Diagnostics.PipelineProbe.Convert.Add(t0, t1);
@@ -1218,8 +1224,8 @@ public sealed partial class ReplayEngine : IDisposable
         // конвейера, и этого достаточно.
         _settings.Update(x => x.BitDepth = VideoBitDepth.Eight, "stats");
         Log.Warn("Engine", "MP4 не принял десятибитный поток — запись переведена на восемь бит");
-        Warning?.Invoke("Windows не собрала MP4 из десятибитной записи. " +
-                        "Глубина цвета переключена на восемь бит, следующие клипы сохранятся.");
+        Warning?.Invoke(Loc.Text("Windows не собрала MP4 из десятибитной записи. " +
+                        "Глубина цвета переключена на восемь бит, следующие клипы сохранятся.", "Windows could not create an MP4 from the 10-bit recording. Aura switched to 8-bit for future clips."));
     }
 
     /// <summary>
@@ -1422,7 +1428,7 @@ public sealed partial class ReplayEngine : IDisposable
             catch (Exception ex)
             {
                 Log.Error("Engine", ex);
-                Warning?.Invoke($"Не удалось возобновить запись после события «{reason}»: {ex.Message}");
+                Warning?.Invoke((Loc.English ? $"Could not resume recording: {ex.Message}" : $"Не удалось возобновить запись после события «{reason}»: {ex.Message}"));
             }
         }
     }
@@ -1491,7 +1497,7 @@ public sealed partial class ReplayEngine : IDisposable
                         catch (Exception ex)
                         {
                             Log.Error("Engine", ex);
-                            Warning?.Invoke($"Не удалось возобновить запись после события «{reason}»: {ex.Message}");
+                            Warning?.Invoke((Loc.English ? $"Could not resume recording: {ex.Message}" : $"Не удалось возобновить запись после события «{reason}»: {ex.Message}"));
                         }
                         return;
                     }
@@ -1831,7 +1837,7 @@ public sealed partial class ReplayEngine : IDisposable
             _ = Task.Run(() =>
             {
                 try { Stop(); } catch (Exception ex) { Log.Error("Engine", ex); }
-                Warning?.Invoke("Запись остановлена: видеокарта несколько раз не отпустила захват. Перезапустите Aura.");
+                Warning?.Invoke(Loc.Text("Запись остановлена: видеокарта несколько раз не отпустила захват. Перезапустите Aura.", "Recording stopped because the GPU repeatedly failed to release capture. Restart Aura."));
             });
         }
     }

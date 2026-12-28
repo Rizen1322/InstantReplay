@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -117,7 +118,7 @@ public static class WhatsNewVideo
 
         var volumeLabel = new TextBlock
         {
-            Text = "Громкость",
+            Text = Loc.Text("Громкость", "Volume"),
             Style = (Style)app.FindResource("RowSub"),
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -133,7 +134,7 @@ public static class WhatsNewVideo
         var progress = new ProgressBar { Maximum = 1, Height = 4, Margin = new Thickness(0, 12, 0, 0) };
         var button = new Button
         {
-            Content = "Досмотри до конца",
+            Content = Loc.Text("Досмотри до конца", "Watch to the end"),
             Style = (Style)app.FindResource("BtnPri"),
             MinWidth = 180,
             Height = 38,
@@ -187,12 +188,12 @@ public static class WhatsNewVideo
         // Страховка: ролик 20 секунд. Если конец так и не пришёл (плеер завис),
         // через минуту окно всё равно можно закрыть.
         var safety = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
-        safety.Tick += (_, _) => { safety.Stop(); AllowClose("Закрыть"); };
+        safety.Tick += (_, _) => { safety.Stop(); AllowClose(Loc.Text("Закрыть", "Close")); };
 
         void Fail(string why)
         {
             Log.Warn("App", $"Ролик «что нового» не проигрывается: {why}");
-            AllowClose("Закрыть");
+            AllowClose(Loc.Text("Закрыть", "Close"));
             window.Close();
         }
 
@@ -227,13 +228,13 @@ public static class WhatsNewVideo
                 {
                     progress.Value = 1;
                     Log.Info("App", "Ролик «что нового» досмотрен до конца");
-                    AllowClose("Отлично");
+                    AllowClose(Loc.Text("Отлично", "Great"));
                     if (offscreenTest) window.Close();
                 });
-                player.EncounteredError += (_, _) => window.Dispatcher.BeginInvoke(() => Fail("ошибка LibVLC"));
+                player.EncounteredError += (_, _) => window.Dispatcher.BeginInvoke(() => Fail(Loc.Text("ошибка LibVLC", "LibVLC error")));
                 player.Playing += (_, _) => window.Dispatcher.BeginInvoke(() => player.Volume = (int)volume.Value);
                 view.MediaPlayer = player;
-                if (!player.Play(media)) { Fail("LibVLC не принял файл"); return; }
+                if (!player.Play(media)) { Fail(Loc.Text("LibVLC не принял файл", "LibVLC rejected this file")); return; }
                 tick.Start();
             }
             catch (Exception ex) { Fail(ex.Message); }

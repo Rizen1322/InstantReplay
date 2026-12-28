@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Security.Cryptography;
 using Aura.Core.Logging;
 
@@ -117,7 +118,7 @@ internal static class UpdateVerification
     public static bool VerifySignature(string publicKeyBase64, string digestHex, byte[] signature, out string error)
     {
         error = "";
-        if (publicKeyBase64.Length == 0) { error = "открытый ключ не заведён"; return false; }
+        if (publicKeyBase64.Length == 0) { error = Loc.Text("открытый ключ не заведён", "No public key configured"); return false; }
 
         try
         {
@@ -128,7 +129,7 @@ internal static class UpdateVerification
             if (ecdsa.VerifyHash(hash, signature)) return true;
             if (ecdsa.VerifyHash(hash, signature, DSASignatureFormat.Rfc3279DerSequence)) return true;
 
-            error = "подпись не соответствует слепку";
+            error = Loc.Text("подпись не соответствует слепку", "Signature does not match the digest");
             return false;
         }
         catch (Exception ex)
@@ -156,7 +157,7 @@ internal static class UpdateVerification
                                               byte[] signature, out string error)
     {
         error = "";
-        if (publicKeyBase64.Length == 0) { error = "открытый ключ не заведён"; return false; }
+        if (publicKeyBase64.Length == 0) { error = Loc.Text("открытый ключ не заведён", "No public key configured"); return false; }
         try
         {
             using var ecdsa = ECDsa.Create();
@@ -164,7 +165,7 @@ internal static class UpdateVerification
             byte[] message = VersionMessage(version, digestHex);
             if (ecdsa.VerifyData(message, signature, HashAlgorithmName.SHA256)) return true;
             if (ecdsa.VerifyData(message, signature, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence)) return true;
-            error = "подпись не соответствует версии и слепку";
+            error = Loc.Text("подпись не соответствует версии и слепку", "Signature does not match the version and digest");
             return false;
         }
         catch (Exception ex)
@@ -222,12 +223,12 @@ internal static class UpdateVerification
             if (key.Length == 0) return stream;
             if (versionSignature is null || versionSignature.Length == 0)
                 throw new InvalidOperationException(
-                    "В релизе нет подписи, привязанной к версии, — обновление отменено.");
+                    Loc.Text("В релизе нет подписи, привязанной к версии, — обновление отменено.", "Update canceled because this release has no version signature."));
             string actual = Sha256Stream(stream);
             stream.Position = 0;
             if (!VerifyVersionSignature(key, version, actual, versionSignature, out string error))
                 throw new InvalidOperationException(
-                    $"Подпись версии {version} недействительна ({error}) — обновление отменено.");
+                    (Loc.English ? $"Update canceled. Invalid signature for version {version} ({error})." : $"Подпись версии {version} недействительна ({error}) — обновление отменено."));
             Log.Info("Update", $"Подпись версии {version} верна");
             return stream;
         }
@@ -266,18 +267,18 @@ internal static class UpdateVerification
         // Установщик весит ~156 МБ; крохотный файл = страница ошибки, а не сборка
         if (stream.Length < 1024 * 1024)
             throw new InvalidOperationException(
-                $"Скачанный файл подозрительно мал ({stream.Length} байт) — ссылка на релиз битая.");
+                (Loc.English ? $"The download is too small ({stream.Length} bytes). The release link may be broken." : $"Скачанный файл подозрительно мал ({stream.Length} байт) — ссылка на релиз битая."));
 
         if (!LooksLikeWindowsExecutable(stream))
             throw new InvalidOperationException(
-                "Скачанный файл не является программой Windows — обновление отменено.");
+                Loc.Text("Скачанный файл не является программой Windows — обновление отменено.", "Update canceled. The downloaded file is not a Windows executable."));
 
         string actual = Sha256Stream(stream);
         string? expected = ParseDigest(publishedDigest);
 
         if (expected is not null && !string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException(
-                "Контрольная сумма установщика не совпадает с опубликованной — обновление отменено.");
+                Loc.Text("Контрольная сумма установщика не совпадает с опубликованной — обновление отменено.", "Update canceled. The installer checksum differs from the published checksum."));
 
         if (publicKeyBase64.Length == 0)
         {
@@ -286,16 +287,16 @@ internal static class UpdateVerification
                                $"по контрольной сумме ({(expected is null ? "и та не опубликована" : "совпала")})");
             if (expected is null)
                 throw new InvalidOperationException(
-                    "В релизе нет ни подписи, ни контрольной суммы — проверить установщик нечем.");
+                    Loc.Text("В релизе нет ни подписи, ни контрольной суммы — проверить установщик нечем.", "Cannot verify the installer because this release has no signature or checksum."));
             return;
         }
 
         if (signature is null || signature.Length == 0)
             throw new InvalidOperationException(
-                "Релиз не подписан ключом проекта — обновление отменено.");
+                Loc.Text("Релиз не подписан ключом проекта — обновление отменено.", "Update canceled because the release lacks a signature from the project key."));
 
         if (!VerifySignature(publicKeyBase64, actual, signature, out string error))
-            throw new InvalidOperationException($"Подпись установщика недействительна ({error}) — обновление отменено.");
+            throw new InvalidOperationException((Loc.English ? $"Update canceled. Invalid installer signature ({error})." : $"Подпись установщика недействительна ({error}) — обновление отменено."));
 
         Log.Info("Update", $"Установщик проверен: SHA-256 {actual[..16]}…, подпись ключом проекта верна");
     }

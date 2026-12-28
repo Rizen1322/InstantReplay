@@ -1,6 +1,7 @@
 <views:PageBase x:Class="Aura.Views.ClipsPage"
                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                xmlns:l="clr-namespace:Aura.Core.Settings"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                 xmlns:c="clr-namespace:Aura.Controls"
                 xmlns:views="clr-namespace:Aura.Views">
 
@@ -14,10 +15,10 @@
         </Grid.RowDefinitions>
 
         <StackPanel Orientation="Horizontal" Margin="2,0,0,12">
-            <TextBlock Text="Клипы" Style="{StaticResource PageTitle}" Margin="0"/>
-            <Button Content="Открыть видео…" Click="OpenVideo_Click" Margin="14,0,0,0" ToolTip="Открыть стороннее видео для обрезки или несколько видео для сборки"/>
-            <Button Content="Восстановить…" Click="Recover_Click" Margin="8,0,0,0" ToolTip="Проверить незавершённые записи после сбоя"/>
-            <TextBlock x:Name="Summary" Style="{StaticResource Lede}" Text="Считаю записи…"
+            <TextBlock Text="{l:Tr 'Клипы', 'Clips'}" Style="{StaticResource PageTitle}" Margin="0"/>
+            <Button Content="{l:Tr 'Открыть видео…', 'Open video…'}" Click="OpenVideo_Click" Margin="14,0,0,0" ToolTip="{l:Tr 'Открыть стороннее видео для обрезки или несколько видео для сборки', 'Open a video to trim it or several to merge them'}"/>
+            <Button Content="{l:Tr 'Восстановить…', 'Recover…'}" Click="Recover_Click" Margin="8,0,0,0" ToolTip="{l:Tr 'Проверить незавершённые записи после сбоя', 'Check for unfinished recordings after a crash'}"/>
+            <TextBlock x:Name="Summary" Style="{StaticResource Lede}" Text="{l:Tr 'Считаю записи…', 'Counting clips…'}"
                        Margin="12,0,0,5" VerticalAlignment="Bottom"/>
         </StackPanel>
 
@@ -29,18 +30,18 @@
             </Grid.ColumnDefinitions>
             <WrapPanel>
                 <c:Segmented x:Name="TypeFilter" SelectionChanged="Filter_Changed" Margin="0,0,9,6">
-                    <ListBoxItem Content="Всё" IsSelected="True"/>
-                    <ListBoxItem Content="Клипы"/>
-                    <ListBoxItem Content="Скриншоты"/>
-                    <ListBoxItem Content="Защищённые"/>
+                    <ListBoxItem Content="{l:Tr 'Всё', 'All'}" IsSelected="True"/>
+                    <ListBoxItem Content="{l:Tr 'Клипы', 'Clips'}"/>
+                    <ListBoxItem Content="{l:Tr 'Скриншоты', 'Screenshots'}"/>
+                    <ListBoxItem Content="{l:Tr 'Защищённые', 'Protected'}"/>
                 </c:Segmented>
 
                 <Grid Width="230" Height="32" Margin="0,0,9,6">
                     <TextBox x:Name="SearchBox" Padding="30,0,8,0" VerticalContentAlignment="Center"
-                             TextChanged="Search_Changed" ToolTip="Поиск по игре, имени файла или разрешению"/>
+                             TextChanged="Search_Changed" ToolTip="{l:Tr 'Поиск по игре, имени файла или разрешению', 'Search by game, file name or resolution'}"/>
                     <c:Icon Data="{DynamicResource Ico.Search}" Size="14" Foreground="{DynamicResource Tx3Brush}"
                             HorizontalAlignment="Left" VerticalAlignment="Center" Margin="10,0,0,0"/>
-                    <TextBlock x:Name="SearchHint" Text="Игра, файл, 1080p…" FontSize="12.5"
+                    <TextBlock x:Name="SearchHint" Text="{l:Tr 'Игра, файл, 1080p…', 'Game, file, 1080p…'}" FontSize="12.5"
                                Foreground="{DynamicResource Tx3Brush}" IsHitTestVisible="False"
                                VerticalAlignment="Center" Margin="31,0,0,1"/>
                 </Grid>
@@ -49,48 +50,48 @@
                           SelectionChanged="Filter_Changed"/>
 
                 <ComboBox x:Name="DateFilter" MinWidth="126" Margin="0,0,9,6"
-                          ToolTip="Фильтр по дате сохранения"
+                          ToolTip="{l:Tr 'Фильтр по дате сохранения', 'Filter by date saved'}"
                           SelectionChanged="Filter_Changed">
-                    <ComboBoxItem Content="Все даты" IsSelected="True"/>
-                    <ComboBoxItem Content="Сегодня"/>
-                    <ComboBoxItem Content="За 7 дней"/>
-                    <ComboBoxItem Content="За 30 дней"/>
-                    <ComboBoxItem Content="За год"/>
+                    <ComboBoxItem Content="{l:Tr 'Все даты', 'All dates'}" IsSelected="True"/>
+                    <ComboBoxItem Content="{l:Tr 'Сегодня', 'Today'}"/>
+                    <ComboBoxItem Content="{l:Tr 'За 7 дней', 'Last 7 days'}"/>
+                    <ComboBoxItem Content="{l:Tr 'За 30 дней', 'Last 30 days'}"/>
+                    <ComboBoxItem Content="{l:Tr 'За год', 'Last year'}"/>
                 </ComboBox>
 
                 <ComboBox x:Name="DurationFilter" MinWidth="136" Margin="0,0,9,6"
-                          ToolTip="Фильтр по длительности видео (клипы, чья длина ещё не загружена, остаются видны)"
+                          ToolTip="{l:Tr 'Фильтр по длительности видео (клипы, чья длина ещё не загружена, остаются видны)', 'Filter by video length. Clips with unknown durations remain visible.'}"
                           SelectionChanged="Filter_Changed">
-                    <ComboBoxItem Content="Любая длина" IsSelected="True"/>
-                    <ComboBoxItem Content="До 30 с"/>
-                    <ComboBoxItem Content="30 с – 2 мин"/>
-                    <ComboBoxItem Content="Дольше 2 мин"/>
+                    <ComboBoxItem Content="{l:Tr 'Любая длина', 'Any length'}" IsSelected="True"/>
+                    <ComboBoxItem Content="{l:Tr 'До 30 с', 'Under 30 sec'}"/>
+                    <ComboBoxItem Content="{l:Tr '30 с – 2 мин', '30 sec – 2 min'}"/>
+                    <ComboBoxItem Content="{l:Tr 'Дольше 2 мин', 'Over 2 min'}"/>
                 </ComboBox>
 
                 <ComboBox x:Name="SizeFilter" MinWidth="136" Margin="0,0,9,6"
-                          ToolTip="Фильтр по размеру файла"
+                          ToolTip="{l:Tr 'Фильтр по размеру файла', 'Filter by file size'}"
                           SelectionChanged="Filter_Changed">
-                    <ComboBoxItem Content="Любой размер" IsSelected="True"/>
-                    <ComboBoxItem Content="До 10 МБ"/>
-                    <ComboBoxItem Content="10–100 МБ"/>
-                    <ComboBoxItem Content="100–500 МБ"/>
-                    <ComboBoxItem Content="Больше 500 МБ"/>
+                    <ComboBoxItem Content="{l:Tr 'Любой размер', 'Any size'}" IsSelected="True"/>
+                    <ComboBoxItem Content="{l:Tr 'До 10 МБ', 'Under 10 MB'}"/>
+                    <ComboBoxItem Content="{l:Tr '10–100 МБ', '10–100 MB'}"/>
+                    <ComboBoxItem Content="{l:Tr '100–500 МБ', '100–500 MB'}"/>
+                    <ComboBoxItem Content="{l:Tr 'Больше 500 МБ', 'Over 500 MB'}"/>
                 </ComboBox>
 
-                <Button x:Name="ResetFiltersButton" Content="Сбросить" Click="ResetFilters_Click"
+                <Button x:Name="ResetFiltersButton" Content="{l:Tr 'Сбросить', 'Reset'}" Click="ResetFilters_Click"
                         Style="{StaticResource BtnPlain}" Height="32" Margin="0,0,9,6"
-                        Visibility="Collapsed" ToolTip="Сбросить поиск и все фильтры"/>
+                        Visibility="Collapsed" ToolTip="{l:Tr 'Сбросить поиск и все фильтры', 'Clear search and filters'}"/>
             </WrapPanel>
 
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
                 <ComboBox x:Name="SortOrder" MinWidth="170" Margin="0,0,8,6"
                           SelectionChanged="Filter_Changed">
-                    <ComboBoxItem Content="Сначала новые" IsSelected="True"/>
-                    <ComboBoxItem Content="Сначала старые"/>
-                    <ComboBoxItem Content="Крупные первыми"/>
-                    <ComboBoxItem Content="По названию"/>
+                    <ComboBoxItem Content="{l:Tr 'Сначала новые', 'Newest first'}" IsSelected="True"/>
+                    <ComboBoxItem Content="{l:Tr 'Сначала старые', 'Oldest first'}"/>
+                    <ComboBoxItem Content="{l:Tr 'Крупные первыми', 'Largest first'}"/>
+                    <ComboBoxItem Content="{l:Tr 'По названию', 'By name'}"/>
                 </ComboBox>
-                <Button Style="{StaticResource BtnSquare}" Click="Refresh_Click" ToolTip="Обновить список"
+                <Button Style="{StaticResource BtnSquare}" Click="Refresh_Click" ToolTip="{l:Tr 'Обновить список', 'Refresh'}"
                         Margin="0,0,0,6" c:Deco.Icon="{DynamicResource Ico.Refresh}"/>
             </StackPanel>
         </Grid>
@@ -147,10 +148,10 @@
                 <StackPanel x:Name="EmptyState" Visibility="Collapsed" Margin="0,60,0,0" HorizontalAlignment="Center">
                     <c:Icon Data="{DynamicResource Ico.Clips}" Size="40" Opacity="0.35"
                             Foreground="{DynamicResource Tx3Brush}" HorizontalAlignment="Center"/>
-                    <TextBlock x:Name="EmptyTitle" Text="Здесь пока пусто" FontFamily="{DynamicResource DispFont}"
+                    <TextBlock x:Name="EmptyTitle" Text="{l:Tr 'Здесь пока пусто', 'Nothing here yet'}" FontFamily="{DynamicResource DispFont}"
                                FontSize="17" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,12,0,0"/>
                     <TextBlock x:Name="EmptyHint" Style="{StaticResource RowSub}" TextAlignment="Center" MaxWidth="360"
-                               Text="Включи мгновенный повтор и сохрани момент: запись появится здесь."/>
+                               Text="{l:Tr 'Включи мгновенный повтор и сохрани момент: запись появится здесь.', 'Enable instant replay and save a moment to see it here.'}"/>
                 </StackPanel>
         </Grid>
 
@@ -166,14 +167,14 @@
                 <TextBlock x:Name="SelectionText" VerticalAlignment="Center" FontWeight="SemiBold"
                            TextTrimming="CharacterEllipsis"/>
                 <WrapPanel x:Name="SelectionActions" HorizontalAlignment="Right">
-                    <Button Content="Собрать ролик" Click="AssembleSelected_Click" Margin="0,0,6,0" Height="34"/>
+                    <Button Content="{l:Tr 'Собрать ролик', 'Merge videos'}" Click="AssembleSelected_Click" Margin="0,0,6,0" Height="34"/>
                     <!-- Одна кнопка на два действия: пока выделено не всё — «Выбрать
                          всё», когда выделено всё — «Снять всё». -->
-                    <Button x:Name="SelectAllButton" Content="Выбрать всё" Click="SelectAll_Click"
+                    <Button x:Name="SelectAllButton" Content="{l:Tr 'Выбрать всё', 'Select all'}" Click="SelectAll_Click"
                             Style="{StaticResource BtnPlain}" Height="34" Margin="0,0,6,0" c:Deco.Icon="{DynamicResource Ico.CheckSquare}"/>
-                    <Button x:Name="DeleteButton" Content="Удалить" Margin="0,0,6,0" Click="DeleteSelected_Click" Height="34"
+                    <Button x:Name="DeleteButton" Content="{l:Tr 'Удалить', 'Delete'}" Margin="0,0,6,0" Click="DeleteSelected_Click" Height="34"
                             Style="{StaticResource BtnDanger}" c:Deco.Icon="{DynamicResource Ico.Trash}"/>
-                    <Button x:Name="DoneButton" Content="Готово" Click="ClearSelection_Click" Height="34"
+                    <Button x:Name="DoneButton" Content="{l:Tr 'Готово', 'Done'}" Click="ClearSelection_Click" Height="34"
                             Style="{StaticResource BtnPri}"/>
                 </WrapPanel>
             </c:AdaptiveRow>

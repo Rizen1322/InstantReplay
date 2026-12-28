@@ -61,6 +61,33 @@ public sealed class NotificationService(SettingsManager settings, UiDispatcher d
         });
     }
 
+    public void ShowExport(string path, bool copied = false)
+    {
+        if (Muted) return;
+        var s = settings.Current;
+        NotificationSounds.Play(s.SaveSound, s.CustomSaveSoundPath);
+        if (!s.ShowNotifications) return;
+        dispatcher.Enqueue(async () =>
+        {
+            Library.ClipItem? item = null;
+            try { item = new Library.ClipItem(path, s.SaveRootPath); }
+            catch (Exception ex) { Logging.Log.Warn("Export", ex.Message); }
+            var content = ExportContent(item?.SizeText ?? Path.GetFileName(path), copied);
+            var window = Window();
+            window.ShowToast(content, s.NotificationPosition, s.NotificationDurationSeconds, null);
+            // Не подставляем кадр рабочего стола, даже если декодер файла недоступен.
+            if (item != null && await Library.ClipThumbnails.LoadAsync(item) == Library.ClipThumbnails.ThumbResult.Ok
+                && item.Thumbnail is { } image)
+                window.SetThumbnail(content, image);
+        });
+    }
+
+    internal static ToastContent ExportContent(string detail, bool copied)
+    {
+        var (icon, tint) = Look(NotificationKind.Saved);
+        return new ToastContent(Loc.Text("Готово для отправки", "Ready to share"), copied ? detail + Loc.Text(" · скопировано в буфер", " · copied") : detail, icon, tint);
+    }
+
     /// <summary>Отдельное окно до конца сжатия. Сохранение повтора не заменяет кнопку отмены.</summary>
     public ToastWindow? ShowCompression(string title, Action cancel)
     {
@@ -83,7 +110,7 @@ public sealed class NotificationService(SettingsManager settings, UiDispatcher d
         {
             var (icon, tint) = Look(NotificationKind.Saved);
             Window().ShowToast(
-                new ToastContent("Готово", "", icon, tint, BusyTitle: busyTitle, WantsThumbnail: true,
+                new ToastContent(Loc.Text("Готово", "Done"), "", icon, tint, BusyTitle: busyTitle, WantsThumbnail: true,
                                  Hint: string.IsNullOrWhiteSpace(s.HotkeySaveReplay) ? null : s.HotkeySaveReplay),
                 s.NotificationPosition, s.NotificationDurationSeconds, Thumbnail, maxWaitSeconds);
         });

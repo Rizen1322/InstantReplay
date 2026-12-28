@@ -1,6 +1,7 @@
 <views:PageBase x:Class="Aura.Views.CapturePage"
                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                xmlns:l="clr-namespace:Aura.Core.Settings"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                 xmlns:c="clr-namespace:Aura.Controls"
                 xmlns:views="clr-namespace:Aura.Views">
 
@@ -15,21 +16,21 @@
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,14,0">
             <StackPanel Margin="0,0,0,90">
                 <StackPanel Orientation="Horizontal" Margin="2,0,0,10">
-                    <TextBlock Text="Видео" Style="{StaticResource PageTitle}" Margin="0"/>
-                    <TextBlock Text="Качество картинки и длина повтора" Style="{StaticResource Lede}"
+                    <TextBlock Text="{l:Tr 'Видео', 'Video'}" Style="{StaticResource PageTitle}" Margin="0"/>
+                    <TextBlock Text="{l:Tr 'Качество картинки и длина повтора', 'Recording quality and replay length'}" Style="{StaticResource Lede}"
                                Margin="12,0,0,5" VerticalAlignment="Bottom"/>
                 </StackPanel>
 
                 <!-- ==================== ПРЕСЕТЫ ==================== -->
-                <TextBlock Text="Готовые наборы" Style="{StaticResource GroupLabel}" Margin="4,4,4,7"/>
+                <TextBlock Text="{l:Tr 'Готовые наборы', 'Presets'}" Style="{StaticResource GroupLabel}" Margin="4,4,4,7"/>
                 <UniformGrid x:Name="Presets" Rows="1" Columns="4" Margin="0,0,-8,0"/>
 
                 <!-- ==================== КАЧЕСТВО ==================== -->
-                <TextBlock Text="Качество" Style="{StaticResource GroupLabel}"/>
+                <TextBlock Text="{l:Tr 'Качество', 'Quality'}" Style="{StaticResource GroupLabel}"/>
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
                         <c:AdaptiveRow Margin="16,12,16,12">
-                            <TextBlock Text="Разрешение" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
+                            <TextBlock Text="{l:Tr 'Разрешение', 'Resolution'}" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
                             <c:Segmented x:Name="ResolutionSeg" HorizontalAlignment="Right"
                                          SelectionChanged="VideoSelection_Changed">
                                 <ListBoxItem Content="720p" Tag="720"/>
@@ -40,19 +41,33 @@
                         </c:AdaptiveRow>
 
                         <c:AdaptiveRow Margin="16,12,16,12">
-                            <TextBlock Text="Кадров в секунду" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
-                            <c:Segmented x:Name="FpsSeg" HorizontalAlignment="Right" SelectionChanged="VideoSelection_Changed">
-                                <ListBoxItem Content="30" Tag="30"/>
-                                <ListBoxItem Content="60" Tag="60"/>
-                                <ListBoxItem Content="120" Tag="120"/>
-                                <ListBoxItem Content="144" Tag="144"/>
-                            </c:Segmented>
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="{l:Tr 'Кадров в секунду', 'Frames per second'}" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'От 15 до 240 FPS', '15 to 240 FPS'}" Style="{StaticResource RowSub}"/>
+                            </StackPanel>
+                            <StackPanel HorizontalAlignment="Right">
+                                <c:Segmented x:Name="FpsSeg" HorizontalAlignment="Right" SelectionChanged="VideoSelection_Changed">
+                                    <ListBoxItem Content="30" Tag="30"/>
+                                    <ListBoxItem Content="60" Tag="60"/>
+                                    <ListBoxItem Content="120" Tag="120"/>
+                                    <ListBoxItem Content="144" Tag="144"/>
+                                </c:Segmented>
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
+                                    <Button x:Name="MonitorFps" Style="{StaticResource BtnPlain}" Height="30"
+                                            Click="MonitorFps_Click" c:Deco.Icon="{DynamicResource Ico.Monitor}"/>
+                                    <TextBox x:Name="CustomFps" Width="76" Height="30" Padding="4,0" MaxLength="3" TextAlignment="Center" Margin="8,0,0,0"
+                                             FontFamily="{DynamicResource DispFont}" FontWeight="SemiBold"
+                                             PreviewTextInput="Digits_Only" TextChanged="CustomFps_Changed"
+                                             LostFocus="CustomFps_Commit" KeyDown="CustomFps_Key"
+                                             ToolTip="{l:Tr 'Своя частота от 15 до 240 FPS', 'Enter a frame rate from 15 to 240 FPS'}"/>
+                                </StackPanel>
+                            </StackPanel>
                         </c:AdaptiveRow>
 
                         <c:AdaptiveRow Margin="16,12,16,12">
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Text="Битрейт" Style="{StaticResource RowLabel}"/>
-                                <TextBlock x:Name="BitrateSub" Text="Выше битрейт: чётче в динамике, но тяжелее файл"
+                                <TextBlock Text="{l:Tr 'Битрейт', 'Bitrate'}" Style="{StaticResource RowLabel}"/>
+                                <TextBlock x:Name="BitrateSub" Text="{l:Tr 'Выше битрейт: чётче в динамике, но тяжелее файл', 'Higher rates keep motion sharper but increase file size'}"
                                            Style="{StaticResource RowSub}"/>
                             </StackPanel>
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -66,12 +81,12 @@
 
                         <c:AdaptiveRow Margin="16,12,16,12">
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Text="Режим битрейта" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Режим битрейта', 'Bitrate mode'}" Style="{StaticResource RowLabel}"/>
                                 <TextBlock x:Name="BitrateModeSub" Style="{StaticResource RowSub}" TextWrapping="Wrap"/>
                             </StackPanel>
                             <c:Segmented x:Name="BitrateModeSeg" HorizontalAlignment="Right" SelectionChanged="BitrateMode_Changed">
-                                <ListBoxItem Content="Качество" Tag="Quality"/>
-                                <ListBoxItem Content="Экономия" Tag="Economy"/>
+                                <ListBoxItem Content="{l:Tr 'Качество', 'Quality'}" Tag="Quality"/>
+                                <ListBoxItem Content="{l:Tr 'Экономия', 'Economy'}" Tag="Economy"/>
                             </c:Segmented>
                         </c:AdaptiveRow>
 
@@ -80,7 +95,7 @@
 
                         <c:AdaptiveRow Margin="16,12,16,12">
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Text="Десять бит цвета" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Десять бит цвета', '10-bit color'}" Style="{StaticResource RowLabel}"/>
                                 <TextBlock x:Name="TenBitSub" Style="{StaticResource RowSub}"/>
                             </StackPanel>
                             <c:Switch x:Name="TenBitSwitch" Click="Video_Changed"/>
@@ -89,20 +104,20 @@
                 </Border>
 
                 <!-- ==================== ПОВТОР ==================== -->
-                <TextBlock Text="Повтор" Style="{StaticResource GroupLabel}"/>
+                <TextBlock Text="{l:Tr 'Повтор', 'Replay'}" Style="{StaticResource GroupLabel}"/>
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
                         <StackPanel Margin="16,13,16,8">
-                            <TextBlock Text="Длина повтора" Style="{StaticResource RowLabel}"/>
-                            <TextBlock Text="Длинный повтор занимает больше памяти или места на диске" Style="{StaticResource RowSub}"/>
+                            <TextBlock Text="{l:Tr 'Длина повтора', 'Replay length'}" Style="{StaticResource RowLabel}"/>
+                            <TextBlock Text="{l:Tr 'Длинный повтор занимает больше памяти или места на диске', 'Longer replays use more memory or disk space'}" Style="{StaticResource RowSub}"/>
                             <WrapPanel Margin="0,10,0,0">
                                 <WrapPanel x:Name="Lengths"/>
                                 <StackPanel Orientation="Horizontal" Margin="4,0,0,6" VerticalAlignment="Top">
                                     <TextBox x:Name="CustomLength" Width="64" Height="30" TextAlignment="Center"
                                              FontFamily="{DynamicResource DispFont}" FontWeight="SemiBold"
                                              PreviewTextInput="Digits_Only" LostFocus="CustomLength_Commit"
-                                             KeyDown="CustomLength_Key" ToolTip="Своё значение в секундах"/>
-                                    <TextBlock Text="сек" Style="{StaticResource RowValue}" Margin="8,0,0,0"/>
+                                             KeyDown="CustomLength_Key" ToolTip="{l:Tr 'Своё значение в секундах', 'Custom duration in seconds'}"/>
+                                    <TextBlock Text="{l:Tr 'сек', 'sec'}" Style="{StaticResource RowValue}" Margin="8,0,0,0"/>
                                 </StackPanel>
                             </WrapPanel>
                         </StackPanel>
@@ -111,8 +126,8 @@
                              можно включить в settings.json (ReplayBufferOnDisk). -->
                         <c:AdaptiveRow Margin="16,6,16,13" Visibility="Collapsed">
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Text="Буфер на диске" Style="{StaticResource RowLabel}"/>
-                                <TextBlock Text="Для длинного повтора: память почти не занимает, но диск пишется постоянно"
+                                <TextBlock Text="{l:Tr 'Буфер на диске', 'Disk buffer'}" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Для длинного повтора: память почти не занимает, но диск пишется постоянно', 'Save RAM on long replays by writing continuously to disk'}"
                                            Style="{StaticResource RowSub}" TextWrapping="Wrap"/>
                             </StackPanel>
                             <c:Switch x:Name="DiskBufferSwitch" Click="DiskBuffer_Changed"/>
@@ -121,20 +136,20 @@
                 </Border>
 
                 <!-- ==================== ЧТО ЗАПИСЫВАТЬ ==================== -->
-                <TextBlock Text="Что записывать" Style="{StaticResource GroupLabel}"/>
+                <TextBlock Text="{l:Tr 'Что записывать', 'Capture'}" Style="{StaticResource GroupLabel}"/>
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
                         <c:AdaptiveRow Margin="16,12,16,12">
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Text="Экран" Style="{StaticResource RowLabel}"/>
-                                <TextBlock Text="Игра на весь экран пишется с этого монитора" Style="{StaticResource RowSub}"/>
+                                <TextBlock Text="{l:Tr 'Экран', 'Display'}" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Игра на весь экран пишется с этого монитора', 'Record full-screen games on this monitor'}" Style="{StaticResource RowSub}"/>
                             </StackPanel>
                             <ComboBox x:Name="Monitor" MinWidth="240" SelectionChanged="VideoSelection_Changed"/>
                         </c:AdaptiveRow>
                         <c:AdaptiveRow Margin="16,12,16,12">
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Text="Курсор мыши" Style="{StaticResource RowLabel}"/>
-                                <TextBlock x:Name="CursorSub" Text="В шутерах обычно не нужен" Style="{StaticResource RowSub}"/>
+                                <TextBlock Text="{l:Tr 'Курсор мыши', 'Mouse cursor'}" Style="{StaticResource RowLabel}"/>
+                                <TextBlock x:Name="CursorSub" Text="{l:Tr 'В шутерах обычно не нужен', 'Usually unnecessary for shooters'}" Style="{StaticResource RowSub}"/>
                             </StackPanel>
                             <c:Switch x:Name="CursorSwitch" Click="Video_Changed"/>
                         </c:AdaptiveRow>
@@ -147,10 +162,10 @@
         <StackPanel x:Name="Aside" Grid.Column="1" Margin="2,0,0,0">
             <Border Style="{StaticResource AsidePanel}">
                 <StackPanel>
-                    <TextBlock Text="Во что это обойдётся" Style="{StaticResource AsideTitle}"/>
+                    <TextBlock Text="{l:Tr 'Во что это обойдётся', 'Estimated usage'}" Style="{StaticResource AsideTitle}"/>
                     <StackPanel Orientation="Horizontal">
-                        <TextBlock x:Name="EstBig" Style="{StaticResource BigNum}" Text="0 МБ"/>
-                        <TextBlock x:Name="EstWhere" Text="в памяти" FontSize="13" FontWeight="SemiBold"
+                        <TextBlock x:Name="EstBig" Style="{StaticResource BigNum}" Text="{l:Tr '0 МБ', '0 MB'}"/>
+                        <TextBlock x:Name="EstWhere" Text="{l:Tr 'в памяти', 'in memory'}" FontSize="13" FontWeight="SemiBold"
                                    Foreground="{DynamicResource Tx3Brush}" VerticalAlignment="Bottom" Margin="8,0,0,6"/>
                     </StackPanel>
                     <TextBlock x:Name="RamEstimate" Style="{StaticResource AsideNote}" Margin="0,8,0,12"/>
@@ -162,11 +177,11 @@
                         <Grid.RowDefinitions>
                             <RowDefinition/><RowDefinition/><RowDefinition/>
                         </Grid.RowDefinitions>
-                        <TextBlock Text="Кодирует" Style="{StaticResource KvKey}"/>
+                        <TextBlock Text="{l:Tr 'Кодирует', 'Encoder'}" Style="{StaticResource KvKey}"/>
                         <TextBlock x:Name="KvEncoder" Grid.Column="1" Style="{StaticResource KvVal}"/>
-                        <TextBlock Grid.Row="1" Text="Минута записи" Style="{StaticResource KvKey}"/>
+                        <TextBlock Grid.Row="1" Text="{l:Tr 'Минута записи', 'One minute of video'}" Style="{StaticResource KvKey}"/>
                         <TextBlock x:Name="KvMinute" Grid.Row="1" Grid.Column="1" Style="{StaticResource KvVal}"/>
-                        <TextBlock Grid.Row="2" Text="Файл повтора" Style="{StaticResource KvKey}"/>
+                        <TextBlock Grid.Row="2" Text="{l:Tr 'Файл повтора', 'Replay file'}" Style="{StaticResource KvKey}"/>
                         <TextBlock x:Name="KvClip" Grid.Row="2" Grid.Column="1" Style="{StaticResource KvVal}"/>
                     </Grid>
                 </StackPanel>

@@ -73,7 +73,7 @@ public sealed partial class ReplayEngine
             if (!Monitor.TryEnter(_lifecycle, TimeSpan.FromSeconds(20)))
             {
                 Log.Warn("Engine", "Сохранение не дождалось пересборки конвейера за 20 секунд");
-                SaveFailed?.Invoke("Захват перезапускается и не отвечает — клип не сохранён. Попробуйте ещё раз.");
+                SaveFailed?.Invoke(Loc.Text("Захват перезапускается и не отвечает — клип не сохранён. Попробуйте ещё раз.", "Capture stopped responding during restart. The clip was not saved. Try again."));
                 return;
             }
             try { SaveReplayLocked(secondsOverride, capturedAt, throughDts); }
@@ -91,7 +91,7 @@ public sealed partial class ReplayEngine
         var saveClock = System.Diagnostics.Stopwatch.StartNew();
         if (_state == EngineState.Stopped)
         {
-            SaveFailed?.Invoke("Повтор выключен — сохранять нечего");
+            SaveFailed?.Invoke(Loc.Text("Повтор выключен — сохранять нечего", "Instant Replay is off. There is nothing to save."));
             return;
         }
 
@@ -100,14 +100,14 @@ public sealed partial class ReplayEngine
         // хоткей молча сохранял «повтор», которого в интерфейсе нет.
         if (_recordingOnly)
         {
-            SaveFailed?.Invoke("Повтор выключен. Идёт запись в файл, она сохранится по кнопке «Стоп»");
+            SaveFailed?.Invoke(Loc.Text("Повтор выключен. Идёт запись в файл, она сохранится по кнопке «Стоп»", "Instant Replay is off. Press Stop to save the current recording."));
             return;
         }
 
         int pending = Volatile.Read(ref _saveCount);
         if (pending >= MaxPendingSaves || pending > 0 && UnderMediaPressure())
         {
-            SaveFailed?.Invoke("Очередь сохранения или лимит памяти исчерпаны. Новый момент не принят.");
+            SaveFailed?.Invoke(Loc.Text("Очередь сохранения или лимит памяти исчерпаны. Новый момент не принят.", "The save queue is full or memory is low. This moment could not be saved."));
             return;
         }
 
@@ -128,9 +128,9 @@ public sealed partial class ReplayEngine
             if (TryQueueRescued(secondsOverride)) return;
             SaveFailed?.Invoke(_state switch
             {
-                EngineState.Recovering => "Запись восстанавливается — в буфере пока нет кадров",
-                EngineState.CaptureBlocked => "Захват не восстановился, и в буфере ещё нет кадров",
-                _ => "Буфер ещё пуст"
+                EngineState.Recovering => Loc.Text("Запись восстанавливается — в буфере пока нет кадров", "Recording is recovering. The buffer is still empty."),
+                EngineState.CaptureBlocked => Loc.Text("Захват не восстановился, и в буфере ещё нет кадров", "Capture failed to recover. The buffer is still empty."),
+                _ => Loc.Text("Буфер ещё пуст", "The replay buffer is still empty")
             });
             return;
         }
@@ -159,7 +159,7 @@ public sealed partial class ReplayEngine
             // Пока хоткей ждал _lifecycle, в новой арене уже могли появиться
             // кадры, но все они ПОСЛЕ нажатия. Ищем старый снимок.
             if (TryQueueRescued(secondsOverride)) return;
-            SaveFailed?.Invoke("Буфер ещё пуст");
+            SaveFailed?.Invoke(Loc.Text("Буфер ещё пуст", "The replay buffer is still empty"));
             return;
         }
 
@@ -174,7 +174,7 @@ public sealed partial class ReplayEngine
         {
             lease.Dispose();
             Log.Error("Engine", ex);
-            SaveFailed?.Invoke($"Не удалось разобрать поток кодека: {ex.Message}");
+            SaveFailed?.Invoke((Loc.English ? $"Could not parse the video stream: {ex.Message}" : $"Не удалось разобрать поток кодека: {ex.Message}"));
             return;
         }
 
@@ -237,7 +237,7 @@ public sealed partial class ReplayEngine
         catch (Exception ex)
         {
             Log.Warn("Saver", $"Проверка {path}: {ex.Message}");
-            Warning?.Invoke($"Проверьте «{Path.GetFileName(path)}»: {ex.Message}. Файл оставлен на диске.");
+            Warning?.Invoke((Loc.English ? $"Check “{Path.GetFileName(path)}”: {ex.Message}. The file is still on disk." : $"Проверьте «{Path.GetFileName(path)}»: {ex.Message}. Файл оставлен на диске."));
         }
     }
 
@@ -256,7 +256,7 @@ public sealed partial class ReplayEngine
             if (only) ReplaySaved?.Invoke(saved.Path, saved.Seconds);
             else RecordingPartSaved?.Invoke(saved.Path);
         }
-        else SaveFailed?.Invoke("Не удалось записать часть повтора до сбоя");
+        else SaveFailed?.Invoke(Loc.Text("Не удалось записать часть повтора до сбоя", "Could not save the replay segment from before the error"));
     }
 
     // Снимки AAC обеих частей готовим ДО ожидания диска. Пишем последовательно;
@@ -360,7 +360,7 @@ public sealed partial class ReplayEngine
     {
         try
         {
-            DiskSpace.Require(file, video.TotalBytes, "клипа");
+            DiskSpace.Require(file, video.TotalBytes, Loc.Text("клипа", "the clip"));
             return ReplaySaver.Save(file, video, videoFormat, audio, audioTracks,
                                     p => SaveProgress = p);
         }
@@ -374,7 +374,7 @@ public sealed partial class ReplayEngine
             Log.Warn("Engine", $"Клип не записался в папку записей ({ex.Message}) — сохраняю в {target}");
             string published = ReplaySaver.Save(target, video, videoFormat, audio, audioTracks,
                                                 p => SaveProgress = p);
-            Warning?.Invoke($"Папка записей недоступна ({ex.Message}). Клип сохранён в запасную папку: {published}");
+            Warning?.Invoke((Loc.English ? $"Recording folder unavailable ({ex.Message}). Saved the clip to a backup folder: {published}" : $"Папка записей недоступна ({ex.Message}). Клип сохранён в запасную папку: {published}"));
             return published;
         }
     }

@@ -15,7 +15,7 @@ public partial class KeysPage : PageBase
 {
     private Button? _capturing;
 
-    public override string Title => "Клавиши";
+    public override string Title => Loc.Text("Клавиши", "Hotkeys");
 
     public override bool FillsWindow => true;
 
@@ -65,8 +65,8 @@ public partial class KeysPage : PageBase
 
         if (duplicates.Count > 0)
         {
-            ConflictText.Text = "Одно сочетание назначено на несколько действий: " +
-                string.Join(", ", duplicates.Values.Distinct()) + ". Сработает только одно из них.";
+            ConflictText.Text = Loc.Text("Одно сочетание назначено на несколько действий: ", "Multiple actions use the same shortcut · ") +
+                string.Join(", ", duplicates.Values.Distinct()) + Loc.Text(". Сработает только одно из них.", ". Only one will run.");
             ConflictBar.Visibility = Visibility.Visible;
         }
         else ConflictBar.Visibility = Visibility.Collapsed;
@@ -121,9 +121,9 @@ public partial class KeysPage : PageBase
             TakenList.Children.Add(combo);
             row++;
         }
-        TakenSummary.Text = checkedCount == 0 ? "Клавиатурных сочетаний не задано."
-            : row == 0 ? "Все сочетания свободны: их не держит ни одна другая программа."
-            : "Эти сочетания уже держит другая программа. Нажатие может уйти ей, а не Aura:";
+        TakenSummary.Text = checkedCount == 0 ? Loc.Text("Клавиатурных сочетаний не задано.", "No keyboard shortcuts assigned.")
+            : row == 0 ? Loc.Text("Все сочетания свободны: их не держит ни одна другая программа.", "No other apps are using these shortcuts.")
+            : Loc.Text("Эти сочетания уже держит другая программа. Нажатие может уйти ей, а не Aura:", "Another app may intercept these shortcuts.");
     }
 
     /// <summary>Запущен ли оверлей NVIDIA (GeForce Experience или NVIDIA App).</summary>
@@ -145,7 +145,7 @@ public partial class KeysPage : PageBase
         _capturing = field;
         field.Content = new TextBlock
         {
-            Text = "Жми клавишу или кнопку мыши, Esc снимает",
+            Text = Loc.Text("Жми клавишу или кнопку мыши, Esc снимает", "Press a key or mouse button. Esc clears the shortcut."),
             FontSize = 12.5,
             Foreground = (System.Windows.Media.Brush)FindResource("AccentTxBrush")
         };
@@ -245,7 +245,7 @@ public partial class KeysPage : PageBase
         ? new KeyCaps { Combo = combo }
         : new TextBlock
         {
-            Text = "не задано",
+            Text = Loc.Text("не задано", "unassigned"),
             FontSize = 12.5,
             Foreground = (System.Windows.Media.Brush)FindResource("Tx3Brush")
         };

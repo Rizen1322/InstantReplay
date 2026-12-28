@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Input;
@@ -60,7 +61,7 @@ public sealed class AssemblyTimeline : FrameworkElement
     public AssemblyTimeline()
     {
         Focusable = true; ClipToBounds = true; Height = 230;
-        System.Windows.Automation.AutomationProperties.SetName(this, "Монтажная шкала. Видео и связанный звук");
+        System.Windows.Automation.AutomationProperties.SetName(this, Loc.Text("Монтажная шкала. Видео и связанный звук", "Editing timeline. Video and linked audio"));
     }
 
     public void SetSegments(IReadOnlyList<VideoSegment> parts)
@@ -160,7 +161,7 @@ public sealed class AssemblyTimeline : FrameworkElement
             gapOffset += parts[i].Duration.TotalSeconds;
             if (gapLeft + gapWidth < VisibleLeft || gapLeft > endX) continue;
             dc.DrawRectangle(null, GapPen, new Rect(gapLeft + 1, VideoTop, Math.Max(1, gapWidth - 2), 84));
-            Text(dc, "Пусто", gapLeft + 8, VideoTop + 34, Math.Max(1, gapWidth - 16), Muted, 10);
+            Text(dc, Loc.Text("Пусто", "Empty"), gapLeft + 8, VideoTop + 34, Math.Max(1, gapWidth - 16), Muted, 10);
         }
         int lastDensePixel = int.MinValue;
         double offset = 0;
@@ -229,9 +230,9 @@ public sealed class AssemblyTimeline : FrameworkElement
                         }
                     }
                     bool silent = audio.Muted || state.Muted || AnySolo && !state.Solo || part.AudioTrack >= 0 && part.AudioTrack != track;
-                    string label = audio.Removed ? "Удалено" : silent ? "Без звука" :
+                    string label = audio.Removed ? Loc.Text("Удалено", "Removed") : silent ? Loc.Text("Без звука", "No audio") :
                         Math.Abs(audio.Volume - 1) >= .01 && Math.Abs(state.Volume - 1) >= .01
-                            ? $"{part.Name}  ·  {FormatDb(audio.Volume)} (итог {FormatDb(gain)})"
+                            ? (Loc.English ? $"{part.Name}  ·  {FormatDb(audio.Volume)} (total {FormatDb(gain)})" : $"{part.Name}  ·  {FormatDb(audio.Volume)} (итог {FormatDb(gain)})")
                             : $"{part.Name}  ·  {FormatDb(gain)}";
                     Text(dc, label, ax + 8, row + 5, aw - 16, size: 10);
                     dc.Pop(); dc.Pop();
@@ -269,8 +270,8 @@ public sealed class AssemblyTimeline : FrameworkElement
                 }
             }
             bool silent = audio.Muted || state.Muted || AnySolo && !state.Solo;
-            string label = audio.Removed ? "Удалено" : silent ? "Без звука" :
-                $"{System.IO.Path.GetFileName(sound.Path)} · отдельно · {FormatDb(gain)}";
+            string label = audio.Removed ? Loc.Text("Удалено", "Removed") : silent ? Loc.Text("Без звука", "No audio") :
+                (Loc.English ? $"{System.IO.Path.GetFileName(sound.Path)} · unlinked · {FormatDb(gain)}" : $"{System.IO.Path.GetFileName(sound.Path)} · отдельно · {FormatDb(gain)}");
             Text(dc, label, ax + 8, row + 5, aw - 16, size: 10);
             dc.Pop(); dc.Pop();
         }
@@ -281,7 +282,7 @@ public sealed class AssemblyTimeline : FrameworkElement
         var marker = new StreamGeometry();
         using (var g = marker.Open()) { g.BeginFigure(new Point(cursor - 6, 22), true, true); g.LineTo(new Point(cursor + 6, 22), true, false); g.LineTo(new Point(cursor, 30), true, false); }
         dc.DrawGeometry(Brushes.White, null, marker);
-        if (parts.Count == 0) Text(dc, "Перетащите сюда видео из медиатеки или Проводника", 24, 75, Math.Max(200, VisibleWidth - 48), Muted, 14);
+        if (parts.Count == 0) Text(dc, Loc.Text("Перетащите сюда видео из медиатеки или Проводника", "Drop videos from the library or File Explorer here"), 24, 75, Math.Max(200, VisibleWidth - 48), Muted, 14);
     }
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)

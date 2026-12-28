@@ -6,6 +6,7 @@ using System.Windows.Media.Imaging;
 using H.NotifyIcon;
 using Vortice.MediaFoundation;
 using Aura.Core.Engine;
+using Aura.PluginSdk;
 using Aura.Core.Hardware;
 using Aura.Core.Hotkeys;
 using Aura.Core.Interop;
@@ -20,6 +21,7 @@ namespace Aura;
 /// <summary>Сервисы приложения одним статическим контейнером.</summary>
 public static class Services
 {
+    internal static Core.Plugins.PluginHost Plugins { get; } = new();
     public static SettingsManager Settings { get; } = new();
     public static StorageManager Storage { get; private set; } = null!;
     public static ReplayEngine Engine { get; private set; } = null!;
@@ -237,6 +239,7 @@ public partial class App : Application
         int pageArg = Array.IndexOf(e.Args, "--page");
         if (pageArg >= 0 && pageArg + 1 < e.Args.Length) _main.StartPage = e.Args[pageArg + 1];
         MainWindow = _main;
+        Services.Plugins.Initialize(e.Args.Contains("--no-plugins") || (dev && headless && !e.Args.Contains("--data-dir")));
 
         // Значки под тему — здесь, а не в ApplyTheme выше: там окна ещё не было,
         // а кнопку на панели задач рисует именно иконка окна.
@@ -519,8 +522,8 @@ public partial class App : Application
         var pending = Core.Library.ClipRecovery.Find(root);
         if (pending.Count > 0)
             Current.Dispatcher.BeginInvoke(() => Services.Notifications.Show(
-                Core.Notifications.NotificationKind.Warning, "Незавершённые записи: " + pending.Count,
-                "Откройте «Клипы» → «Восстановить», чтобы проверить файлы."));
+                Core.Notifications.NotificationKind.Warning, Loc.Text("Незавершённые записи: ", "Unfinished recordings · ") + pending.Count,
+                Loc.Text("Откройте «Клипы» → «Восстановить», чтобы проверить файлы.", "Open Clips → Recover to check the files.")));
     }
 
     /// <summary>
@@ -543,8 +546,8 @@ public partial class App : Application
 
         Log.Warn("App", $"{settings.Codec} нельзя сохранить в MP4 на этой Windows — переключаю на {fallback}");
         Services.Settings.Update(s => s.Codec = fallback, "video");
-        Services.Notifications.Show(NotificationKind.Warning, "AV1 здесь не сохраняется",
-                                    $"Переключил на {(fallback == Core.Settings.VideoCodec.HEVC ? "HEVC" : "H.264")}");
+        Services.Notifications.Show(NotificationKind.Warning, Loc.Text("AV1 здесь не сохраняется", "AV1 recording is unavailable"),
+                                    (Loc.English ? $"Switched to {(fallback == Core.Settings.VideoCodec.HEVC ? "HEVC" : "H.264")}" : $"Переключил на {(fallback == Core.Settings.VideoCodec.HEVC ? "HEVC" : "H.264")}"));
     }
 
     /// <summary>Включено ли аппаратное планирование GPU (HAGS); null — не узнали.</summary>
@@ -624,7 +627,7 @@ public partial class App : Application
     {
         var toast = new Notifications.ToastWindow();
         toast.PrepareForSnapshot(new Notifications.ToastContent(
-            "Повтор сохранён, 3:00", "Counter-Strike 2, 214 МБ",
+            Loc.Text("Повтор сохранён, 3:00", "Replay saved, 3:00"), Loc.Text("Counter-Strike 2, 214 МБ", "Counter-Strike 2, 214 MB"),
             Current.TryFindResource("Ico.Save") as System.Windows.Media.Geometry,
             (System.Windows.Media.Brush)Current.FindResource("AccentBrush"), Hint: "F9"));
         return toast;
@@ -731,6 +734,16 @@ public partial class App : Application
 
         n.PreviewSource = engine.TryUseLiveFrame;
 
+        var plugins = Services.Plugins;
+        engine.StateChanged += state => plugins.Publish(new(EventKind.EngineState, Detail: state.ToString()));
+        engine.RecordingChanged += active => plugins.Publish(new(active ? EventKind.RecordingStarted : EventKind.RecordingStopped));
+        engine.ReplaySaved += (file, seconds) => plugins.Publish(new(EventKind.ReplaySaved, file, seconds));
+        engine.RecordingSaved += (file, seconds) => plugins.Publish(new(EventKind.RecordingSaved, file, seconds));
+        engine.RecordingPartSaved += file => plugins.Publish(new(EventKind.RecordingPartSaved, file));
+        engine.Warning += text => plugins.Publish(new(EventKind.Warning, Detail: text));
+        engine.SaveFailed += text => plugins.Publish(new(EventKind.SaveFailed, Detail: text));
+        Services.Hotkeys.HotkeyPressed += key => plugins.Publish(new(EventKind.Hotkey, Detail: key.ToString()));
+
         engine.StateChanged += _ => Services.Ui.Enqueue(UpdateTray);
         engine.RecordingChanged += _ => Services.Ui.Enqueue(UpdateTray);
         // Уведомляем о самом повторе, а не о конвейере: запись в файл без повтора
@@ -747,32 +760,32 @@ public partial class App : Application
             }
             bool active = engine.ReplayActive && state == EngineState.Running;
             if (active && !wasActive)
-                n.Show(NotificationKind.ReplayOn, "Повтор включён");
+                n.Show(NotificationKind.ReplayOn, Loc.Text("Повтор включён", "Replay on"));
             else if (!engine.ReplayActive && wasActive)
-                n.Show(NotificationKind.Stopped, "Повтор выключен");
+                n.Show(NotificationKind.Stopped, Loc.Text("Повтор выключен", "Replay off"));
             if (active || !engine.ReplayActive) wasActive = active;
         };
 
         // Сохранение показывается в два этапа: снимок буфера — уже гарантия клипа,
         // диск догоняет в фоне, и карточка дорисовывается по факту записи файла.
-        engine.ReplayCaptured += _ => n.ShowSaving("Момент зафиксирован · сохраняю…");
+        engine.ReplayCaptured += _ => n.ShowSaving(Loc.Text("Момент зафиксирован · сохраняю…", "Moment captured · saving…"));
         engine.ReplaySaved += (file, seconds) =>
         {
             int limit = Math.Max(2, Services.Settings.Current.AttachmentSizeMb);
-            n.CompleteSaving("Повтор сохранён", $"{Loc.Duration(seconds)} · {Describe(file)}",
-                             $"В {limit} МБ", () => Views.ClipCommands.CompressPath(file));
+            n.CompleteSaving(Loc.Text("Повтор сохранён", "Replay saved"), $"{Loc.Duration(seconds)} · {Describe(file)}",
+                             (Loc.English ? $"To {limit} MB" : $"В {limit} МБ"), () => Views.ClipCommands.CompressPath(file));
             Views.ClipCommands.NotifyClipAdded(file);
         };
-        engine.SaveFailed += msg => n.Show(NotificationKind.Warning, "Не удалось сохранить", msg);
+        engine.SaveFailed += msg => n.Show(NotificationKind.Warning, Loc.Text("Не удалось сохранить", "Could not save"), msg);
         engine.Warning += msg => n.Show(NotificationKind.Warning, msg);
 
-        engine.RecordingChanged += rec => { if (rec) n.Show(NotificationKind.Recording, "Запись началась"); };
+        engine.RecordingChanged += rec => { if (rec) n.Show(NotificationKind.Recording, Loc.Text("Запись началась", "Recording started")); };
         engine.RecordingPartSaved += file => Services.Ui.Enqueue(() => Views.ClipCommands.NotifyClipAdded(file));
         engine.RecordingSaved += (file, seconds) =>
         {
             int limit = Math.Max(2, Services.Settings.Current.AttachmentSizeMb);
-            n.Show(NotificationKind.Saved, "Запись сохранена", $"{Loc.Duration(seconds)} · {Describe(file)}",
-                   $"В {limit} МБ", () => Views.ClipCommands.CompressPath(file));
+            n.Show(NotificationKind.Saved, Loc.Text("Запись сохранена", "Recording saved"), $"{Loc.Duration(seconds)} · {Describe(file)}",
+                   (Loc.English ? $"To {limit} MB" : $"В {limit} МБ"), () => Views.ClipCommands.CompressPath(file));
             Views.ClipCommands.NotifyClipAdded(file);
         };
 
@@ -797,12 +810,16 @@ public partial class App : Application
         Views.RegionCaptureWindow.Saved += (file, copied) => Services.Ui.Enqueue(() =>
         {
             n.Show(NotificationKind.Screenshot,
-                file is null ? "Скриншот в буфере обмена" : "Скриншот сохранён",
-                file is null ? null : (copied ? "и скопирован" : Describe(file)));
-            if (file is not null) Views.ClipCommands.NotifyClipAdded(file);
+                file is null ? Loc.Text("Скриншот в буфере обмена", "Screenshot copied") : Loc.Text("Скриншот сохранён", "Screenshot saved"),
+                file is null ? null : (copied ? Loc.Text("и скопирован", "and copied") : Describe(file)));
+            if (file is not null)
+            {
+                plugins.Publish(new(EventKind.ScreenshotSaved, file));
+                Views.ClipCommands.NotifyClipAdded(file);
+            }
         });
         Views.RegionCaptureWindow.Failed += ex =>
-            n.Show(NotificationKind.Warning, "Не удалось сделать скриншот", ex.Message);
+            n.Show(NotificationKind.Warning, Loc.Text("Не удалось сделать скриншот", "Screenshot failed"), ex.Message);
 
         bool autostart = Services.Settings.Current.AutoStartWithWindows;
         Services.Settings.Changed += group =>
@@ -814,14 +831,22 @@ public partial class App : Application
                 if (!Environment.GetCommandLineArgs().Contains("--dev"))
                     StartupManager.SetEnabled(wanted);
             }
-            if (group is "" or "ui")
+            if (group is "" or "ui" or "language")
             {
                 Services.Ui.Enqueue(() =>
                 {
+                    var previous = Loc.Lang;
                     Loc.Lang = Services.Settings.Current.Language;
-                    ApplyTheme(Services.Settings.Current.Theme);
+                    if (group != "language") ApplyTheme(Services.Settings.Current.Theme);
+                    if (previous != Loc.Lang)
+                    {
+                        _main?.RefreshLanguage();
+                        UpdateTray();
+                    }
+                    plugins.Publish(new(EventKind.SettingsChanged, Detail: group));
                 });
             }
+            else plugins.Publish(new(EventKind.SettingsChanged, Detail: group));
         };
     }
 
@@ -1049,11 +1074,11 @@ public partial class App : Application
         }
         catch (Core.Storage.InsufficientDiskSpaceException ex)
         {
-            Services.Notifications.Show(NotificationKind.Warning, "Повтор не включён: нет места на диске", ex.Message);
+            Services.Notifications.Show(NotificationKind.Warning, Loc.Text("Повтор не включён: нет места на диске", "Replay off · disk full"), ex.Message);
         }
         catch (Exception ex) when (rethrowIf?.Invoke(ex) != true)
         {
-            ShowEngineCommandFailure("Не удалось включить повтор", ex);
+            ShowEngineCommandFailure(Loc.Text("Не удалось включить повтор", "Could not enable replay"), ex);
         }
     }
 
@@ -1065,7 +1090,7 @@ public partial class App : Application
     private static void ShowEngineCommandFailure(string title, Exception ex)
     {
         if (ex is Core.Capture.CaptureOutputHeldException held)
-            Services.Notifications.Show(NotificationKind.Warning, "Захват не восстановился", held.Message);
+            Services.Notifications.Show(NotificationKind.Warning, Loc.Text("Захват не восстановился", "Capture could not resume"), held.Message);
         else
             Services.Notifications.Show(NotificationKind.Warning, title, ex.Message);
     }
@@ -1083,8 +1108,8 @@ public partial class App : Application
         if (Services.Engine.ActiveCaptureBackend != Core.Capture.CaptureBackend.Wgc) return;
         if (Core.Capture.CaptureAccess.BorderlessGranted) return;
 
-        Services.Notifications.Show(NotificationKind.Warning, "Windows рисует рамку записи",
-            "Разрешите захват без рамки в параметрах конфиденциальности");
+        Services.Notifications.Show(NotificationKind.Warning, Loc.Text("Windows рисует рамку записи", "Windows is showing a capture border"),
+            Loc.Text("Разрешите захват без рамки в параметрах конфиденциальности", "Allow borderless capture in Windows privacy settings"));
 
         if (!allowPrompt || Services.Settings.Current.BorderlessPermissionAsked) return;
         Services.Settings.Update(s => s.BorderlessPermissionAsked = true, "system");
@@ -1109,9 +1134,9 @@ public partial class App : Application
         try { await Task.Run(command); }
         catch (Core.Storage.InsufficientDiskSpaceException ex)
         {
-            Services.Notifications.Show(NotificationKind.Warning, "Нет места на диске", ex.Message);
+            Services.Notifications.Show(NotificationKind.Warning, Loc.Text("Нет места на диске", "Not enough disk space"), ex.Message);
         }
-        catch (Exception ex) { ShowEngineCommandFailure("Не удалось выполнить команду записи", ex); }
+        catch (Exception ex) { ShowEngineCommandFailure(Loc.Text("Не удалось выполнить команду записи", "Recording command failed"), ex); }
         finally { _engineCommandGate.Release(); }
     }
 
@@ -1141,13 +1166,14 @@ public partial class App : Application
 
             await Task.Run(() => Core.Capture.ScreenshotService.CaptureAsync(
                 monitor, file, s.RecordCursor, live));
-            Services.Notifications.Show(NotificationKind.Screenshot, "Скриншот сохранён", Describe(file));
+            Services.Plugins.Publish(new(EventKind.ScreenshotSaved, file));
+            Services.Notifications.Show(NotificationKind.Screenshot, Loc.Text("Скриншот сохранён", "Screenshot saved"), Describe(file));
             Services.Ui.Enqueue(() => Views.ClipCommands.NotifyClipAdded(file));
         }
         catch (Exception ex)
         {
             Log.Error("Screenshot", ex);
-            Services.Notifications.Show(NotificationKind.Warning, "Не удалось сделать скриншот");
+            Services.Notifications.Show(NotificationKind.Warning, Loc.Text("Не удалось сделать скриншот", "Screenshot failed"));
         }
     }
 
@@ -1163,7 +1189,7 @@ public partial class App : Application
         catch (Exception ex)
         {
             Log.Error("Screenshot", ex);
-            Services.Notifications.Show(NotificationKind.Warning, "Не удалось открыть выделение области");
+            Services.Notifications.Show(NotificationKind.Warning, Loc.Text("Не удалось открыть выделение области", "Could not select a region"));
         }
     }
 
@@ -1212,8 +1238,8 @@ public partial class App : Application
         {
             var info = await Services.Updates.CheckAsync();
             if (info is null) return;
-            Services.Notifications.Show(NotificationKind.Warning, $"Есть версия {info.Version}",
-                                        "Обновить можно в разделе «Приложение»");
+            Services.Notifications.Show(NotificationKind.Warning, (Loc.English ? $"Version {info.Version} available" : $"Есть версия {info.Version}"),
+                                        Loc.Text("Обновить можно в разделе «Приложение»", "Update from the App section"));
         }
         catch (Exception ex) { Log.Warn("Update", ex.Message); }
     }
@@ -1227,11 +1253,10 @@ public partial class App : Application
         // Иконка у каждого пункта — как в меню карточки записи: меню в трее
         // открывают на бегу, и по контуру нужный пункт находится быстрее, чем по
         // тексту. Цвет по умолчанию приглушённый, у «Выхода» — красный.
-        MenuItem Add(string header, string icon, Action click, string brush = "Tx2Brush")
+        MenuItem Add(TrExtension header, string icon, Action click, string brush = "Tx2Brush")
         {
             var item = new MenuItem
             {
-                Header = header,
                 Style = (Style)Resources["TrayMenuItem"],
                 Icon = new Controls.Icon
                 {
@@ -1241,18 +1266,19 @@ public partial class App : Application
                 }
             };
             item.Click += (_, _) => click();
+            item.SetBinding(MenuItem.HeaderProperty, header.AsBinding());
             menu.Items.Add(item);
             return item;
         }
 
-        Add("Открыть Aura", "Ico.Aura", ShowMainWindow);
-        _trayToggle = Add("Включить повтор", "Ico.Rec", ToggleEngine);
-        _traySave = Add("Сохранить повтор", "Ico.Save", () => Services.Engine.SaveReplay());
-        Add("Скриншот", "Ico.Camera", () => _ = TakeScreenshotAsync());
-        Add("Скриншот области", "Ico.Camera", () => _ = TakeRegionScreenshotAsync());
-        Add("Папка с записями", "Ico.FolderOpen", OpenRecordingsFolder);
+        Add(new TrExtension("Открыть Aura", "Open Aura"), "Ico.Aura", ShowMainWindow);
+        _trayToggle = Add(new TrExtension("Включить повтор", "Enable replay"), "Ico.Rec", ToggleEngine);
+        _traySave = Add(new TrExtension("Сохранить повтор", "Save replay"), "Ico.Save", () => Services.Engine.SaveReplay());
+        Add(new TrExtension("Скриншот", "Screenshot"), "Ico.Camera", () => _ = TakeScreenshotAsync());
+        Add(new TrExtension("Скриншот области", "Capture region"), "Ico.Camera", () => _ = TakeRegionScreenshotAsync());
+        Add(new TrExtension("Папка с записями", "Recordings folder"), "Ico.FolderOpen", OpenRecordingsFolder);
         menu.Items.Add(new Separator { Style = (Style)Resources["TrayMenuSeparator"] });
-        Add("Выход", "Ico.X", ExitApp, "RecBrush");
+        Add(new TrExtension("Выход", "Exit"), "Ico.X", ExitApp, "RecBrush");
 
         _tray = new TaskbarIcon
         {
@@ -1395,15 +1421,15 @@ public partial class App : Application
         try
         {
             _tray.ToolTipText = engine.State == EngineState.CaptureBlocked
-                              ? "Aura: захват не восстановился — сохраните повтор"
-                              : engine.IsRecordingToFile ? "Aura: идёт запись"
-                              : running ? "Aura: повтор пишется" : "Aura: выключено";
+                              ? Loc.Text("Aura: захват не восстановился — сохраните повтор", "Aura · capture blocked, save your replay")
+                              : engine.IsRecordingToFile ? Loc.Text("Aura: идёт запись", "Aura · recording")
+                              : running ? Loc.Text("Aura: повтор пишется", "Aura · buffering replay") : Loc.Text("Aura: выключено", "Aura · off");
         }
         catch (InvalidOperationException ex)
         {
             Log.Warn("App", $"Не удалось обновить подсказку значка в трее: {ex.Message}");
         }
-        if (_trayToggle is not null) _trayToggle.Header = running ? "Выключить повтор" : "Включить повтор";
+        if (_trayToggle is not null) _trayToggle.Header = running ? Loc.Text("Выключить повтор", "Disable replay") : Loc.Text("Включить повтор", "Enable replay");
         // Сохранить накопленный повтор можно и в терминальной блокировке: именно
         // для этого этап её и вводит. Раньше пункт включался только в Running.
         if (_traySave is not null) _traySave.IsEnabled = engine.ReplayBufferAvailable;
@@ -1502,8 +1528,8 @@ public partial class App : Application
             _lastUiFailureShown = DateTime.UtcNow;
 
             Services.Notifications.Show(NotificationKind.Warning,
-                "Действие не выполнилось",
-                $"{ex.Message} · подробности в логе (Настройки → Открыть логи)");
+                Loc.Text("Действие не выполнилось", "Action failed"),
+                (Loc.English ? $"{ex.Message} · See the log in App → Open logs folder" : $"{ex.Message} · подробности в логе (Настройки → Открыть логи)"));
         }
         catch (Exception inner)
         {
@@ -1523,6 +1549,7 @@ public partial class App : Application
     public void ExitApp()
     {
         Step("автозапуск", () => _autostartCts.Cancel());
+        Step("плагины", Services.Plugins.Dispose);
         Step("настройки", () => Services.Settings.FlushDeferred());
         Step("события системы", () => Services.Activity.Dispose());
         Step("слежение за папкой", () => Services.Storage.Dispose());

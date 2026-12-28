@@ -33,6 +33,8 @@ public static class InstallerPayloadVerification
                 throw new InvalidDataException("Лишний файл в поставке: " + name);
         }
         foreach (string required in new[] { "Aura.exe", "Aura.dll", "Aura.runtimeconfig.json", "Aura.deps.json",
+            "Aura.PluginSdk.dll", "Microsoft.CodeAnalysis.dll", "Microsoft.CodeAnalysis.CSharp.dll",
+            "PluginTemplate/Keyframe.cs", "PluginTemplate/Api.cs", "PluginTemplate/Plugin.cs", "PluginTemplate/ClipLog.csproj",
             "Aura.Media64.dll", "Aura.EncoderHost.exe", "AuraUninstall.exe", "Aura.Identity.msix",
             "Aura.GameCaptureHook64.dll", "Aura.GameCaptureHook64.sha256", "libvlc/win-x64/libvlc.dll",
             "libvlc/win-x64/libvlccore.dll", "libvlc/win-x64/plugins/codec/libavcodec_plugin.dll",

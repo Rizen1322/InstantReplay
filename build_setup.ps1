@@ -30,8 +30,8 @@ dotnet publish (Join-Path $root "src\Aura\Aura.csproj") `
 if ($LASTEXITCODE -ne 0) { throw "publish приложения не удался" }
 
 Write-Host "== 4/9 Чистка поставки =="
-# Языковые папки сторонних пакетов — оставляем только английские.
-$keep = @("en-US", "en", "Assets")
+# Языковые папки сторонних пакетов — оставляем русский и английский.
+$keep = @("en-US", "en", "ru", "ru-RU", "Assets")
 $removed = 0
 Get-ChildItem $publish -Directory | Where-Object { $keep -notcontains $_.Name } | ForEach-Object {
     # удаляем только языковые папки (имя вида xx-XX / xx-Xxxx-XX), не трогая служебные

@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Net.Http;
 using System.Diagnostics;
 using System.Security.AccessControl;
@@ -129,7 +130,7 @@ public sealed class UpdateService
 
     public async Task<UpdateInfo?> CheckAsync(string repo = Repo, bool manual = false)
     {
-        if (repo != Repo) throw new ArgumentException("Источник обновлений должен быть официальным репозиторием.", nameof(repo));
+        if (repo != Repo) throw new ArgumentException(Loc.Text("Источник обновлений должен быть официальным репозиторием.", "Updates must come from the official repository."), nameof(repo));
         try
         {
             long id = Interlocked.Increment(ref _checkId);
@@ -169,7 +170,7 @@ public sealed class UpdateService
     public async Task<VerifiedInstaller> DownloadAsync(UpdateInfo update, IProgress<double>? progress, CancellationToken ct = default)
     {
         if (!UpdateVerification.IsTrustedHost(update.DownloadUrl))
-            throw new InvalidOperationException("Ссылка на обновление ведёт не на GitHub — загрузка отменена.");
+            throw new InvalidOperationException(Loc.Text("Ссылка на обновление ведёт не на GitHub — загрузка отменена.", "Download canceled because the update link does not point to GitHub."));
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromMinutes(10));
@@ -188,7 +189,7 @@ public sealed class UpdateService
                 response.EnsureSuccessStatusCode();
 
                 long total = response.Content.Headers.ContentLength ?? -1;
-                if (total > 0) Aura.Core.Storage.DiskSpace.Require(dir, total, "обновления");
+                if (total > 0) Aura.Core.Storage.DiskSpace.Require(dir, total, Loc.Text("обновления", "the update"));
                 await using var source = await response.Content.ReadAsStreamAsync(ct);
                 await using var target = File.Create(file);
                 var buffer = new byte[128 * 1024];
@@ -296,7 +297,7 @@ public sealed class UpdateService
         catch (Exception ex)
         {
             Log.Warn("Update", $"Не удалось прочитать {url}: {ex.Message}");
-            throw new HttpRequestException($"Не удалось скачать файл проверки обновления: {ex.Message}", ex);
+            throw new HttpRequestException((Loc.English ? $"Could not download the update verification file: {ex.Message}" : $"Не удалось скачать файл проверки обновления: {ex.Message}"), ex);
         }
     }
 
@@ -308,7 +309,7 @@ public sealed class UpdateService
         catch (Exception ex)
         {
             Log.Warn("Update", $"Не удалось прочитать {url}: {ex.Message}");
-            throw new HttpRequestException($"Не удалось скачать подпись обновления: {ex.Message}", ex);
+            throw new HttpRequestException((Loc.English ? $"Could not download the update signature: {ex.Message}" : $"Не удалось скачать подпись обновления: {ex.Message}"), ex);
         }
     }
 
@@ -360,7 +361,7 @@ public sealed class UpdateService
             psi.ArgumentList.Add("/update");
             psi.ArgumentList.Add(installRoot);
             using var process = Process.Start(psi)
-                ?? throw new InvalidOperationException("процесс установщика не создан");
+                ?? throw new InvalidOperationException(Loc.Text("процесс установщика не создан", "Could not start the installer"));
             // Упал сразу — говорим об этом, а не закрываемся молча
             if (process.WaitForExit(2500))
             {

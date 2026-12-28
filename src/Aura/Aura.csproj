@@ -19,13 +19,19 @@
     <AssemblyVersion>3.1.3.0</AssemblyVersion>
     <FileVersion>3.1.3.0</FileVersion>
     <Version>3.1.3</Version>
-    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <SatelliteResourceLanguages>en;ru</SatelliteResourceLanguages>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
     <GameCaptureHookOutput>$(MSBuildProjectDirectory)\..\..\artifacts\native\win-x64\Release</GameCaptureHookOutput>
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Ship the portable compiler assemblies without the SDK's large ReadyToRun images. -->
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.0.0" />
+    <InternalsVisibleTo Include="Plugins.SelfCheck" />
+    <ProjectReference Include="..\Aura.PluginSdk\Aura.PluginSdk.csproj" />
+    <Content Include="..\..\plugins\ClipLog\Plugin.cs;..\..\plugins\ClipLog\ClipLog.csproj;..\Aura.PluginSdk\Api.cs;..\..\plugins\Keyframe.cs"
+             Link="PluginTemplate\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <!-- Direct3D11 / DXGI / Media Foundation -->
     <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
     <PackageReference Include="Vortice.DXGI" Version="3.8.3" />

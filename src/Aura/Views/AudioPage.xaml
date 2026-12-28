@@ -1,6 +1,7 @@
 <views:PageBase x:Class="Aura.Views.AudioPage"
                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                xmlns:l="clr-namespace:Aura.Core.Settings"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                 xmlns:c="clr-namespace:Aura.Controls"
                 xmlns:views="clr-namespace:Aura.Views">
 
@@ -77,36 +78,36 @@
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,14,0">
             <StackPanel Margin="0,0,0,90">
                 <StackPanel Orientation="Horizontal" Margin="2,0,0,10">
-                    <TextBlock Text="Звук" Style="{StaticResource PageTitle}" Margin="0"/>
-                    <TextBlock Text="Что слышно в записи" Style="{StaticResource Lede}" Margin="12,0,0,5" VerticalAlignment="Bottom"/>
+                    <TextBlock Text="{l:Tr 'Звук', 'Audio'}" Style="{StaticResource PageTitle}" Margin="0"/>
+                    <TextBlock Text="{l:Tr 'Что слышно в записи', 'What you hear in recordings'}" Style="{StaticResource Lede}" Margin="12,0,0,5" VerticalAlignment="Bottom"/>
                 </StackPanel>
 
                 <!-- ==================== ИСТОЧНИКИ ==================== -->
-                <TextBlock Text="Источники" Style="{StaticResource GroupLabel}" Margin="4,4,4,7"/>
+                <TextBlock Text="{l:Tr 'Источники', 'Sources'}" Style="{StaticResource GroupLabel}" Margin="4,4,4,7"/>
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
                         <c:AdaptiveRow Margin="16,12,16,12">
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Text="Звук игры" Style="{StaticResource RowLabel}"/>
-                                <TextBlock Text="Всё, что играет в наушниках или колонках" Style="{StaticResource RowSub}"/>
+                                <TextBlock Text="{l:Tr 'Звук игры', 'Game audio'}" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Всё, что играет в наушниках или колонках', 'Everything playing through your headphones or speakers'}" Style="{StaticResource RowSub}"/>
                             </StackPanel>
                             <c:Switch x:Name="GameAudio" Click="Audio_Changed"/>
                         </c:AdaptiveRow>
                         <c:AdaptiveRow x:Name="GameScopeRow" Margin="32,4,16,12" MinTextWidth="200">
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Text="Что писать" Style="{StaticResource RowLabel}"/>
-                                <TextBlock Text="Выбранные: только звук нужных программ, без звуков Windows" Style="{StaticResource RowSub}"/>
+                                <TextBlock Text="{l:Tr 'Что писать', 'Capture'}" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Выбранные: только звук нужных программ, без звуков Windows', 'Selected apps only, excluding Windows sounds'}" Style="{StaticResource RowSub}"/>
                             </StackPanel>
                             <c:Segmented x:Name="GameScope" SelectionChanged="GameScope_Changed">
-                                <ListBoxItem Content="Весь звук" Tag="All"/>
-                                <ListBoxItem Content="Выбранные" Tag="One"/>
+                                <ListBoxItem Content="{l:Tr 'Весь звук', 'All audio'}" Tag="All"/>
+                                <ListBoxItem Content="{l:Tr 'Выбранные', 'Selected apps'}" Tag="One"/>
                             </c:Segmented>
                         </c:AdaptiveRow>
                         <c:AdaptiveRow x:Name="GameProcessRow" Margin="32,4,16,12">
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Text="Какие программы" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Какие программы', 'Apps to record'}" Style="{StaticResource RowLabel}"/>
                                 <TextBlock x:Name="GameProcessSub" Style="{StaticResource RowSub}" TextWrapping="Wrap"
-                                           Text="Пока программа не запущена, её звук не пишется"/>
+                                           Text="{l:Tr 'Пока программа не запущена, её звук не пишется', 'Only running apps can be recorded'}"/>
                             </StackPanel>
                             <StackPanel Orientation="Horizontal">
                                 <Grid>
@@ -129,30 +130,30 @@
                                                          ItemContainerStyle="{StaticResource PickerItem}"
                                                          ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                                          SelectionChanged="GameProcess_SelectionChanged"/>
-                                                <TextBlock Text="Ctrl и клик: выбрать несколько" Margin="14,6,14,0"
+                                                <TextBlock Text="{l:Tr 'Ctrl и клик: выбрать несколько', 'Ctrl-click to select multiple apps'}" Margin="14,6,14,0"
                                                            FontSize="12" Foreground="{DynamicResource Tx3Brush}"/>
                                             </StackPanel>
                                         </Border>
                                     </Popup>
                                 </Grid>
                                 <Button Style="{StaticResource BtnSquare}" Margin="8,0,0,0" Click="RefreshProcesses_Click"
-                                        ToolTip="Обновить список: запусти игру и нажми" c:Deco.Icon="{DynamicResource Ico.Refresh}"/>
+                                        ToolTip="{l:Tr 'Обновить список: запусти игру и нажми', 'Start your game and click to refresh the list'}" c:Deco.Icon="{DynamicResource Ico.Refresh}"/>
                             </StackPanel>
                         </c:AdaptiveRow>
                         <c:AdaptiveRow x:Name="GameDeviceRow" Margin="32,4,16,12">
-                            <TextBlock Text="Откуда брать звук игры" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
+                            <TextBlock Text="{l:Tr 'Откуда брать звук игры', 'Game audio device'}" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
                             <ComboBox x:Name="RenderDevice" MinWidth="260" SelectionChanged="AudioSelection_Changed"/>
                         </c:AdaptiveRow>
 
                         <c:AdaptiveRow Margin="16,12,16,12">
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Text="Микрофон" Style="{StaticResource RowLabel}"/>
-                                <TextBlock Text="Голос в записи" Style="{StaticResource RowSub}"/>
+                                <TextBlock Text="{l:Tr 'Микрофон', 'Microphone'}" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Голос в записи', 'Your voice in recordings'}" Style="{StaticResource RowSub}"/>
                             </StackPanel>
                             <c:Switch x:Name="MicAudio" Click="Audio_Changed"/>
                         </c:AdaptiveRow>
                         <c:AdaptiveRow x:Name="MicDeviceRow" Margin="32,4,16,12">
-                            <TextBlock Text="Какой микрофон писать" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
+                            <TextBlock Text="{l:Tr 'Какой микрофон писать', 'Microphone to record'}" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
                             <ComboBox x:Name="CaptureDevice" MinWidth="260" SelectionChanged="AudioSelection_Changed"/>
                         </c:AdaptiveRow>
                     </StackPanel>
@@ -160,19 +161,19 @@
 
                 <!-- ==================== ДОРОЖКИ ==================== -->
                 <StackPanel x:Name="TracksGroup">
-                    <TextBlock Text="Дорожки в файле" Style="{StaticResource GroupLabel}"/>
+                    <TextBlock Text="{l:Tr 'Дорожки в файле', 'Audio tracks'}" Style="{StaticResource GroupLabel}"/>
                     <Border Style="{StaticResource Card}">
                         <c:AdaptiveRow Margin="16,12,16,12" MinTextWidth="200">
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Text="Как раскладывать звук" Style="{StaticResource RowLabel}"/>
-                                <TextBlock Text="Раздельные удобны для монтажа: голос можно убрать или свести заново"
+                                <TextBlock Text="{l:Tr 'Как раскладывать звук', 'Track layout'}" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Раздельные удобны для монтажа: голос можно убрать или свести заново', 'Separate tracks let you mute or remix your voice later'}"
                                            Style="{StaticResource RowSub}"/>
                             </StackPanel>
                             <c:Segmented x:Name="TrackMode" SelectionChanged="AudioSelection_Changed">
-                                <ListBoxItem Content="Одна дорожка" Tag="Mixed"/>
-                                <ListBoxItem Content="Две отдельные" Tag="Separate"/>
-                                <ListBoxItem Content="Только игра" Tag="GameOnly"/>
-                                <ListBoxItem Content="Только микрофон" Tag="MicOnly"/>
+                                <ListBoxItem Content="{l:Tr 'Одна дорожка', 'Single track'}" Tag="Mixed"/>
+                                <ListBoxItem Content="{l:Tr 'Две отдельные', 'Separate tracks'}" Tag="Separate"/>
+                                <ListBoxItem Content="{l:Tr 'Только игра', 'Game only'}" Tag="GameOnly"/>
+                                <ListBoxItem Content="{l:Tr 'Только микрофон', 'Mic only'}" Tag="MicOnly"/>
                             </c:Segmented>
                         </c:AdaptiveRow>
                     </Border>
@@ -180,13 +181,13 @@
 
                 <!-- ==================== ГРОМКОСТЬ ==================== -->
                 <StackPanel x:Name="VolumeGroup">
-                    <TextBlock Text="Громкость в записи" Style="{StaticResource GroupLabel}"/>
+                    <TextBlock Text="{l:Tr 'Громкость в записи', 'Recording volume'}" Style="{StaticResource GroupLabel}"/>
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
                             <c:AdaptiveRow x:Name="GameVolumeRow" Margin="16,12,16,12">
                                 <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                    <TextBlock Text="Игра" Style="{StaticResource RowLabel}"/>
-                                    <TextBlock Text="Громкие пики не хрипят: их сглаживает лимитер" Style="{StaticResource RowSub}"/>
+                                    <TextBlock Text="{l:Tr 'Игра', 'Game'}" Style="{StaticResource RowLabel}"/>
+                                    <TextBlock Text="{l:Tr 'Громкие пики не хрипят: их сглаживает лимитер', 'A limiter smooths out loud peaks to prevent distortion'}" Style="{StaticResource RowSub}"/>
                                 </StackPanel>
                                 <StackPanel Orientation="Horizontal">
                                     <Slider x:Name="GameVolume" Minimum="0" Maximum="200" TickFrequency="5" IsSnapToTickEnabled="True" Width="200"/>
@@ -196,8 +197,8 @@
                             </c:AdaptiveRow>
                             <c:AdaptiveRow x:Name="MicVolumeRow" Margin="16,12,16,12">
                                 <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                    <TextBlock Text="Микрофон" Style="{StaticResource RowLabel}"/>
-                                    <TextBlock Text="Если голос тонет в игре или, наоборот, заглушает её" Style="{StaticResource RowSub}"/>
+                                    <TextBlock Text="{l:Tr 'Микрофон', 'Microphone'}" Style="{StaticResource RowLabel}"/>
+                                    <TextBlock Text="{l:Tr 'Если голос тонет в игре или, наоборот, заглушает её', 'Balance your voice against the game'}" Style="{StaticResource RowSub}"/>
                                 </StackPanel>
                                 <StackPanel Orientation="Horizontal">
                                     <Slider x:Name="MicVolume" Minimum="0" Maximum="200" TickFrequency="5" IsSnapToTickEnabled="True" Width="200"/>
@@ -211,27 +212,27 @@
 
                 <!-- ==================== ЧИСТЫЙ ГОЛОС ==================== -->
                 <StackPanel x:Name="VoiceGroup">
-                    <TextBlock Text="Чистый голос" Style="{StaticResource GroupLabel}"/>
+                    <TextBlock Text="{l:Tr 'Чистый голос', 'Voice cleanup'}" Style="{StaticResource GroupLabel}"/>
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
                             <c:AdaptiveRow Margin="16,12,16,12">
                                 <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                    <TextBlock Text="Шумоподавление нейросетью" Style="{StaticResource RowLabel}"/>
-                                    <TextBlock Text="Убирает гул, вентиляторы и клавиатуру прямо из голоса (RNNoise)" Style="{StaticResource RowSub}"/>
+                                    <TextBlock Text="{l:Tr 'Шумоподавление нейросетью', 'AI noise suppression'}" Style="{StaticResource RowLabel}"/>
+                                    <TextBlock Text="{l:Tr 'Убирает гул, вентиляторы и клавиатуру прямо из голоса (RNNoise)', 'Remove fan noise, hum and keyboard clicks with RNNoise'}" Style="{StaticResource RowSub}"/>
                                 </StackPanel>
                                 <c:Switch x:Name="NeuralDenoise" Click="NeuralDenoise_Changed"/>
                             </c:AdaptiveRow>
                             <c:AdaptiveRow Margin="16,12,16,12">
                                 <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                    <TextBlock Text="Шумовой гейт" Style="{StaticResource RowLabel}"/>
-                                    <TextBlock Text="Полная тишина в паузах между фразами" Style="{StaticResource RowSub}"/>
+                                    <TextBlock Text="{l:Tr 'Шумовой гейт', 'Noise gate'}" Style="{StaticResource RowLabel}"/>
+                                    <TextBlock Text="{l:Tr 'Полная тишина в паузах между фразами', 'Silence the microphone between phrases'}" Style="{StaticResource RowSub}"/>
                                 </StackPanel>
                                 <c:Switch x:Name="NoiseGate" Click="NoiseGate_Changed"/>
                             </c:AdaptiveRow>
                             <c:AdaptiveRow x:Name="GateRow" Margin="32,4,16,12">
                                 <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                    <TextBlock Text="Порог" Style="{StaticResource RowLabel}"/>
-                                    <TextBlock Text="Тише этого уровня микрофон молчит" Style="{StaticResource RowSub}"/>
+                                    <TextBlock Text="{l:Tr 'Порог', 'Threshold'}" Style="{StaticResource RowLabel}"/>
+                                    <TextBlock Text="{l:Tr 'Тише этого уровня микрофон молчит', 'Mute the microphone below this level'}" Style="{StaticResource RowSub}"/>
                                 </StackPanel>
                                 <StackPanel Orientation="Horizontal">
                                     <Slider x:Name="Gate" Minimum="-70" Maximum="-20" TickFrequency="1" IsSnapToTickEnabled="True" Width="200"/>
@@ -249,12 +250,12 @@
         <StackPanel x:Name="Aside" Grid.Column="1" Margin="2,0,0,0">
             <Border Style="{StaticResource AsidePanel}">
                 <StackPanel>
-                    <TextBlock Text="Слышно прямо сейчас" Style="{StaticResource AsideTitle}"/>
+                    <TextBlock Text="{l:Tr 'Слышно прямо сейчас', 'Live levels'}" Style="{StaticResource AsideTitle}"/>
                     <Grid x:Name="GameMeterRow" Margin="0,0,0,10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="74"/><ColumnDefinition Width="*"/><ColumnDefinition Width="54"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="Игра" Style="{StaticResource KvKey}" Margin="0"/>
+                        <TextBlock Text="{l:Tr 'Игра', 'Game'}" Style="{StaticResource KvKey}" Margin="0"/>
                         <c:LevelMeter x:Name="GameMeter" Grid.Column="1" VerticalAlignment="Center"/>
                         <TextBlock x:Name="GameDb" Grid.Column="2" Style="{StaticResource KvVal}" Margin="0"
                                    FontWeight="Normal" Foreground="{DynamicResource Tx3Brush}"/>
@@ -263,28 +264,28 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="74"/><ColumnDefinition Width="*"/><ColumnDefinition Width="54"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="Микрофон" Style="{StaticResource KvKey}" Margin="0"/>
+                        <TextBlock Text="{l:Tr 'Микрофон', 'Microphone'}" Style="{StaticResource KvKey}" Margin="0"/>
                         <c:LevelMeter x:Name="MicMeter" Grid.Column="1" VerticalAlignment="Center"/>
                         <TextBlock x:Name="MicDb" Grid.Column="2" Style="{StaticResource KvVal}" Margin="0"
                                    FontWeight="Normal" Foreground="{DynamicResource Tx3Brush}"/>
                     </Grid>
                     <TextBlock x:Name="MeterIdle" Style="{StaticResource AsideNote}" Margin="0,10,0,0"
-                               Text="Уровни видны, пока включён мгновенный повтор."/>
+                               Text="{l:Tr 'Уровни видны, пока включён мгновенный повтор.', 'Levels are shown when instant replay is on.'}"/>
                     <TextBlock x:Name="GateNote" Style="{StaticResource AsideNote}" Margin="0,10,0,0"
-                               Text="Белая метка показывает порог гейта. Всё левее неё в запись не попадёт."/>
+                               Text="{l:Tr 'Белая метка показывает порог гейта. Всё левее неё в запись не попадёт.', 'The white mark is the gate threshold. Anything to its left is muted.'}"/>
                 </StackPanel>
             </Border>
             <Border Style="{StaticResource AsidePanel}">
                 <StackPanel>
-                    <TextBlock Text="Устройства" Style="{StaticResource AsideTitle}"/>
+                    <TextBlock Text="{l:Tr 'Устройства', 'Devices'}" Style="{StaticResource AsideTitle}"/>
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
                         <Grid.RowDefinitions><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
-                        <TextBlock Text="Вывод" Style="{StaticResource KvKey}"/>
+                        <TextBlock Text="{l:Tr 'Вывод', 'Output'}" Style="{StaticResource KvKey}"/>
                         <TextBlock x:Name="GameDeviceName" Grid.Column="1" Style="{StaticResource KvVal}"/>
-                        <TextBlock x:Name="MicKey" Grid.Row="1" Text="Микрофон" Style="{StaticResource KvKey}"/>
+                        <TextBlock x:Name="MicKey" Grid.Row="1" Text="{l:Tr 'Микрофон', 'Microphone'}" Style="{StaticResource KvKey}"/>
                         <TextBlock x:Name="MicDeviceName" Grid.Row="1" Grid.Column="1" Style="{StaticResource KvVal}"/>
                     </Grid>
                 </StackPanel>

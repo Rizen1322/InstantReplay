@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
@@ -39,7 +40,7 @@ public static partial class VideoAssembly
     {
         string full = Path.GetFullPath(path);
         var fi = new FileInfo(full);
-        if (!fi.Exists) throw new FileNotFoundException("Видеофайл не найден.", path);
+        if (!fi.Exists) throw new FileNotFoundException(Loc.Text("Видеофайл не найден.", "Video file not found."), path);
         if (InfoCache.Get(full, fi.Length, fi.LastWriteTimeUtc) is { } cached) return cached;
         using var media = new Media(InfoEngine.Value, new Uri(full));
         using var cancel = ct.Register(media.ParseStop);
@@ -49,7 +50,7 @@ public static partial class VideoAssembly
         await Task.Yield();
         ct.ThrowIfCancellationRequested();
         var videos = media.Tracks.Where(t => t.TrackType == TrackType.Video).ToArray();
-        if (videos.Length == 0 || media.Duration <= 0) throw new InvalidDataException("В файле нет доступного видео или не определена длительность.");
+        if (videos.Length == 0 || media.Duration <= 0) throw new InvalidDataException(Loc.Text("В файле нет доступного видео или не определена длительность.", "No playable video or duration unavailable."));
         var video = videos[0].Data.Video;
         double fps = video.FrameRateDen > 0 ? (double)video.FrameRateNum / video.FrameRateDen : 30;
         bool anamorphic = video.SarDen > 0 && video.SarNum > 0 && video.SarNum != video.SarDen;
@@ -81,12 +82,12 @@ public static partial class VideoAssembly
         string? ffmpeg = null, int? targetMegabytes = null, IProgress<double>? progress = null,
         CancellationToken ct = default, bool forceRender = false, bool copyOnly = false)
     {
-        if (segments.Count == 0) throw new ArgumentException("Добавьте хотя бы один фрагмент.");
+        if (segments.Count == 0) throw new ArgumentException(Loc.Text("Добавьте хотя бы один фрагмент.", "Add at least one segment."));
         foreach (var segment in segments) segment.Validate();
         output = System.IO.Path.GetFullPath(output);
         if (segments.Any(s => string.Equals(System.IO.Path.GetFullPath(s.Path), output, StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidOperationException("Выберите новое имя: исходные видео нельзя перезаписывать.");
-        if (File.Exists(output)) throw new IOException("Файл уже существует. Выберите новое имя.");
+            throw new InvalidOperationException(Loc.Text("Выберите новое имя: исходные видео нельзя перезаписывать.", "Choose a new name to avoid overwriting the original videos."));
+        if (File.Exists(output)) throw new IOException(Loc.Text("Файл уже существует. Выберите новое имя.", "File already exists. Choose a new name."));
         if (targetMegabytes is < 1 or > 4096) throw new ArgumentOutOfRangeException(nameof(targetMegabytes));
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(output)!);
         string temp = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(output)!, $".aura-assembly-{Guid.NewGuid():N}.part.mp4");
@@ -116,7 +117,7 @@ public static partial class VideoAssembly
                 }
             }
             if (!copied && copyOnly)
-                throw new NotSupportedException("Эти отрезки нельзя скопировать без потерь. Выберите «Авто» или «Точный».");
+                throw new NotSupportedException(Loc.Text("Эти отрезки нельзя скопировать без потерь. Выберите «Авто» или «Точный».", "These segments cannot be copied losslessly. Choose Auto or Precise."));
             if (!copied && ffmpeg is not null && await UndecodableCodecAsync(segments, ffmpeg, ct) is string codec)
             {
                 // Минимальный ffmpeg не умеет, например, AV1 (запись Aura на RTX 40):
@@ -166,7 +167,7 @@ public static partial class VideoAssembly
             if (!copied) await TranscodeAsync(0.90);
             ct.ThrowIfCancellationRequested();
             long size = new FileInfo(temp).Length;
-            if (size == 0) throw new InvalidDataException("Не удалось записать видео.");
+            if (size == 0) throw new InvalidDataException(Loc.Text("Не удалось записать видео.", "Could not write video."));
             if (targetMegabytes is int limit && size > limit * 1024L * 1024L)
             {
                 double retryScale = Math.Clamp(0.90 * (limit * 1024.0 * 1024.0) / size * 0.96, 0.20, 0.88);
@@ -175,9 +176,9 @@ public static partial class VideoAssembly
                 await TranscodeAsync(retryScale);
                 ct.ThrowIfCancellationRequested();
                 size = new FileInfo(temp).Length;
-                if (size == 0) throw new InvalidDataException("Не удалось записать видео.");
+                if (size == 0) throw new InvalidDataException(Loc.Text("Не удалось записать видео.", "Could not write video."));
                 if (size > limit * 1024L * 1024L)
-                    throw new InvalidOperationException("Видео получилось больше выбранного лимита. Уменьшите длительность или увеличьте лимит.");
+                    throw new InvalidOperationException(Loc.Text("Видео получилось больше выбранного лимита. Уменьшите длительность или увеличьте лимит.", "Video exceeds the selected size limit. Shorten it or increase the limit."));
             }
             File.Move(temp, output);
             progress?.Report(1);
@@ -228,7 +229,7 @@ public static partial class VideoAssembly
         if (info.Transformed || part.End > info.Duration + TimeSpan.FromMilliseconds(20)) return false;
         if (part.AudioTrack >= info.AudioTracks && part.AudioTrack >= 0 ||
             part.AudioEvents.Any(e => (e.SourcePath is null || e.SourcePath == part.Path) && e.Track >= info.AudioTracks))
-            throw new InvalidDataException("Выбранная звуковая дорожка отсутствует.");
+            throw new InvalidDataException(Loc.Text("Выбранная звуковая дорожка отсутствует.", "Selected audio track missing."));
 
         var sounds = AssemblyAudio.Sounds([part], _ => info.AudioTracks).Where(s => !s.Removed).ToArray();
         if (sounds.Any(s => s.Finish > part.Duration + TimeSpan.FromMilliseconds(10))) return false;
@@ -281,7 +282,7 @@ public static partial class VideoAssembly
                 return false;
             if (part.AudioTrack >= info.AudioTracks && part.AudioTrack >= 0 ||
                 part.AudioEvents.Any(e => (e.SourcePath is null || e.SourcePath == part.Path) && e.Track >= info.AudioTracks))
-                throw new InvalidDataException("Выбранная звуковая дорожка отсутствует.");
+                throw new InvalidDataException(Loc.Text("Выбранная звуковая дорожка отсутствует.", "Selected audio track missing."));
             var sounds = AssemblyAudio.Sounds([part], _ => info.AudioTracks).Where(s => !s.Removed).ToArray();
             if (sounds.Any(s => s.Finish > part.Duration + TimeSpan.FromMilliseconds(10))) return false;
             var audible = sounds.Where(s => s.Gain > 0).ToArray();
@@ -372,7 +373,7 @@ public static partial class VideoAssembly
                 ? vTiming.EmptySeconds : 0;
             if (segment.Start >= clip.OriginalDuration + TimeSpan.FromSeconds(videoEmpty) ||
                 segment.End > clip.OriginalDuration + TimeSpan.FromSeconds(videoEmpty) + TimeSpan.FromMilliseconds(100))
-                throw new InvalidDataException("Границы фрагмента выходят за конец видео.");
+                throw new InvalidDataException(Loc.Text("Границы фрагмента выходят за конец видео.", "Segment extends beyond the end of the video."));
             if (videoEmpty > 0)
             {
                 var mapped = VideoSyncTiming.MapVideoWindow(segment.Start, segment.End, clip.OriginalDuration, videoEmpty);
@@ -412,7 +413,7 @@ public static partial class VideoAssembly
         foreach (var part in audioSegments)
             if (part.AudioTrack >= TrackCount(part.Path) && part.AudioTrack >= 0 ||
                 part.AudioEvents.Any(e => e.Track >= TrackCount(e.SourcePath ?? part.Path)))
-                throw new InvalidDataException("Выбранная звуковая дорожка отсутствует.");
+                throw new InvalidDataException(Loc.Text("Выбранная звуковая дорожка отсутствует.", "Selected audio track missing."));
         var sounds = AssemblyAudio.Sounds(audioSegments, TrackCount);
         var audioClipsCache = new Dictionary<string, IReadOnlyList<Mp4Trim.AacClip>>(StringComparer.OrdinalIgnoreCase);
         var wavCache = new Dictionary<(string Path, int Track), string>();
@@ -449,7 +450,7 @@ public static partial class VideoAssembly
             }
             if (audio is null)
             {
-                if (source is null) throw new InvalidDataException("Не удалось открыть звуковую дорожку.");
+                if (source is null) throw new InvalidDataException(Loc.Text("Не удалось открыть звуковую дорожку.", "Could not open audio track."));
                 int nativeTrack = (int)VideoEditor.WindowsAudioTrackIndex(path, source.EmbeddedAudioTracks.Count, sound.Track);
                 audio = BackgroundAudioTrack.CreateFromEmbeddedAudioTrack(source.EmbeddedAudioTracks[nativeTrack]);
                 if (aTiming is not null &&
@@ -504,7 +505,7 @@ public static partial class VideoAssembly
         var result = await render;
         ct.ThrowIfCancellationRequested();
         if (result != TranscodeFailureReason.None)
-            throw new WindowsTranscodeException($"Windows не смогла обработать формат видео ({result}). Выберите ffmpeg в окне сборки.");
+            throw new WindowsTranscodeException((Loc.English ? $"Windows could not process the video format ({result}). Choose FFmpeg in the assembly window." : $"Windows не смогла обработать формат видео ({result}). Выберите ffmpeg в окне сборки."));
         }
         finally
         {
@@ -516,7 +517,7 @@ public static partial class VideoAssembly
     private static uint TargetBitrate(int megabytes, double seconds, double scale = 0.90)
     {
         double bitrate = megabytes * 1024.0 * 1024 * 8 * scale / seconds - 140000;
-        if (bitrate < 100000) throw new InvalidOperationException("Лимит слишком мал для такой длительности. Увеличьте лимит или сократите ролик.");
+        if (bitrate < 100000) throw new InvalidOperationException(Loc.Text("Лимит слишком мал для такой длительности. Увеличьте лимит или сократите ролик.", "Size limit too low for this duration. Raise the limit or shorten the video."));
         return (uint)Math.Min(bitrate, 100_000_000);
     }
 
@@ -560,7 +561,7 @@ public static partial class VideoAssembly
         foreach (var segment in segments)
         {
             if (segment.Start >= infos[segment.Path].Duration || segment.End > infos[segment.Path].Duration + TimeSpan.FromMilliseconds(100))
-                throw new InvalidDataException("Границы фрагмента выходят за конец видео.");
+                throw new InvalidDataException(Loc.Text("Границы фрагмента выходят за конец видео.", "Segment extends beyond the end of the video."));
             // CUDA-декодер на нескольких входах/MKV иногда встаёт намертво; MP4-входы
             // проверены на длинных фрагментах, а MKV и короткие надёжнее отдать CPU/d3d11va.
             bool isMp4 = string.Equals(System.IO.Path.GetExtension(segment.Path), ".mp4", StringComparison.OrdinalIgnoreCase);
@@ -579,7 +580,7 @@ public static partial class VideoAssembly
         {
             var sound = audible[i];
             if (sound.Track >= infos[sound.Path].AudioTracks || sound.Start >= infos[sound.Path].Duration || sound.End > infos[sound.Path].Duration + TimeSpan.FromMilliseconds(100))
-                throw new InvalidDataException("Звуковой фрагмент выходит за границы исходника.");
+                throw new InvalidDataException(Loc.Text("Звуковой фрагмент выходит за границы исходника.", "Audio segment extends beyond the source file."));
             var owner = segments[sound.Owner];
             if (!sound.Detached && string.Equals(Path.GetFullPath(sound.Path), Path.GetFullPath(owner.Path), StringComparison.OrdinalIgnoreCase) &&
                 sound.Start >= owner.Start && sound.End <= owner.End)
@@ -620,8 +621,8 @@ public static partial class VideoAssembly
             var segment = segments[i];
             var source = infos[segment.Path];
             int tracks = source.AudioTracks;
-            if (segment.AudioEvents.Any(e => e.Track >= infos[e.SourcePath ?? segment.Path].AudioTracks)) throw new InvalidDataException("Звуковой фрагмент ссылается на отсутствующую дорожку.");
-            if (segment.AudioTrack >= tracks && segment.AudioTrack >= 0) throw new InvalidDataException("Выбранная звуковая дорожка отсутствует.");
+            if (segment.AudioEvents.Any(e => e.Track >= infos[e.SourcePath ?? segment.Path].AudioTracks)) throw new InvalidDataException(Loc.Text("Звуковой фрагмент ссылается на отсутствующую дорожку.", "Audio segment references a missing track."));
+            if (segment.AudioTrack >= tracks && segment.AudioTrack >= 0) throw new InvalidDataException(Loc.Text("Выбранная звуковая дорожка отсутствует.", "Selected audio track missing."));
             if (segment.Gap > TimeSpan.Zero)
             {
                 finish += segment.Gap.TotalSeconds;
@@ -680,7 +681,7 @@ public static partial class VideoAssembly
                 else Args("-crf", "18");
             }
             Args("-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-f", "mp4", temp);
-            using var process = Process.Start(psi) ?? throw new InvalidOperationException("Не удалось запустить ffmpeg.");
+            using var process = Process.Start(psi) ?? throw new InvalidOperationException(Loc.Text("Не удалось запустить ffmpeg.", "Could not start FFmpeg."));
             var errors = new Queue<string>();
             var errorReader = Task.Run(async () =>
             {

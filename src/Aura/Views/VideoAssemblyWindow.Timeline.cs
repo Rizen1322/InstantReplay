@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Collections.ObjectModel;
 using System.Windows;
 using System.Windows.Controls;
@@ -127,7 +128,7 @@ public partial class VideoAssemblyWindow
         Timeline.VisibleWidth = width;
         Timeline.PixelsPerSecond = length > 0 ? (width - 40) / length : 40;
         TimelineScroll.ScrollToHorizontalOffset(0);
-        ZoomText.Text = "Весь";
+        ZoomText.Text = Loc.Text("Весь", "All");
     }
     private void FitTimeline_Click(object sender, RoutedEventArgs e) => FitTimeline();
     private void ZoomIn_Click(object sender, RoutedEventArgs e) => ZoomTimeline(1.25, Timeline.Position * Timeline.PixelsPerSecond);
@@ -300,7 +301,7 @@ public partial class VideoAssemblyWindow
             double target = modifiers == ModifierKeys.Shift ? Timeline.Position + direction : FrameStepTarget(direction);
             _wantAssemblyPlaying = false;
             _assemblyPlayer?.SetPause(true);
-            PlayAssembly.Content = "▶ Смотреть ролик";
+            PlayAssembly.Content = Loc.Text("▶ Смотреть ролик", "▶ Play video");
             SeekAssembly(Math.Clamp(target, 0, AssemblyPosition.Maximum));
         }
         else return;

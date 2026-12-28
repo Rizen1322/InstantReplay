@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -30,7 +31,7 @@ public partial class ClipEditorWindow
     {
         var window = new ClipEditorWindow(new ClipItem(segment.Path, Path.GetDirectoryName(segment.Path)!))
         { Owner = owner, _initialSegment = segment, _selectForAssembly = true, _externalVideo = true, _audioSelection = segment.AudioTrack };
-        window.ExportButton.Content = "Готово — вернуть в сборку";
+        window.ExportButton.Content = Loc.Text("Готово — вернуть в сборку", "Done · return to timeline");
         window.AssemblyButton.Visibility = Visibility.Collapsed;
         window.ShowDialog();
         return window._pickedSegments;
@@ -69,7 +70,7 @@ public partial class ClipEditorWindow
             UpdateTimelineVisuals();
             ExportHint.Text = DefaultHint();
         }
-        catch (InvalidOperationException ex) { Dialogs.Say("Оставьте часть видео", ex.Message); }
+        catch (InvalidOperationException ex) { Dialogs.Say(Loc.Text("Оставьте часть видео", "Keep part of the video"), ex.Message); }
     }
 
     private void UndoCut_Click(object sender, RoutedEventArgs e)
@@ -110,8 +111,8 @@ public partial class ClipEditorWindow
         Shade(at, _durationSeconds);
         UpdateCutButtons();
         var selected = SelectedSegments();
-        CutSummary.Text = !HasCuts ? "I / O — границы участка. Delete — убрать его." :
-            $"Останется частей: {selected.Count} · {TimeSpan.FromTicks(selected.Sum(s => s.Duration.Ticks)):mm\\:ss\\.fff}";
+        CutSummary.Text = !HasCuts ? Loc.Text("I / O — границы участка. Delete — убрать его.", "I / O to mark a range, Delete to remove it.") :
+            (Loc.English ? $"Segments left: {selected.Count} · {TimeSpan.FromTicks(selected.Sum(s => s.Duration.Ticks)):mm\\:ss\\.fff}" : $"Останется частей: {selected.Count} · {TimeSpan.FromTicks(selected.Sum(s => s.Duration.Ticks)):mm\\:ss\\.fff}");
         void Shade(double start, double end)
         {
             if (end <= start) return;
@@ -154,11 +155,11 @@ public partial class ClipEditorWindow
     private async Task ExportAssemblyAsync()
     {
         var segments = SelectedSegments();
-        if (segments.Count == 0) { Dialogs.Say("Нет фрагментов", "Выделите оставшуюся часть видео."); return; }
+        if (segments.Count == 0) { Dialogs.Say(Loc.Text("Нет фрагментов", "No segments"), Loc.Text("Выделите оставшуюся часть видео.", "Select a remaining part of the video.")); return; }
         var picker = new SaveFileDialog
         {
-            Title = "Сохранить результат монтажа", Filter = "Видео MP4|*.mp4", DefaultExt = ".mp4", OverwritePrompt = false,
-            FileName = Path.GetFileNameWithoutExtension(_item.FullPath) + " (монтаж).mp4", InitialDirectory = Path.GetDirectoryName(_item.FullPath)
+            Title = Loc.Text("Сохранить результат монтажа", "Save edited video"), Filter = Loc.Text("Видео MP4|*.mp4", "MP4 video|*.mp4"), DefaultExt = ".mp4", OverwritePrompt = false,
+            FileName = Path.GetFileNameWithoutExtension(_item.FullPath) + Loc.Text(" (монтаж).mp4", " (edited).mp4"), InitialDirectory = Path.GetDirectoryName(_item.FullPath)
         };
         if (picker.ShowDialog(this) != true) return;
         await ExportAsync((_, _, progress, ct) => VideoAssembly.RenderAsync(segments, picker.FileName, _ffmpeg,

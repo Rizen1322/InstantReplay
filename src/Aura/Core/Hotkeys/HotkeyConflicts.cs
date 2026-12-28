@@ -21,17 +21,17 @@ public static class HotkeyConflicts
     /// <summary>Все назначения в порядке, в котором они показаны на вкладке «Клавиши».</summary>
     public static List<HotkeyBinding> Bindings(AppSettings s) =>
     [
-        new(HotkeyAction.SaveReplay, "Сохранить повтор", s.HotkeySaveReplay),
-        new(HotkeyAction.SaveLast30, "Сохранить последние 30 сек", s.HotkeySaveLast30),
+        new(HotkeyAction.SaveReplay, Loc.Text("Сохранить повтор", "Save replay"), s.HotkeySaveReplay),
+        new(HotkeyAction.SaveLast30, Loc.Text("Сохранить последние 30 сек", "Save last 30 seconds"), s.HotkeySaveLast30),
         // «Включить повтор», а не «Мгновенный повтор»: в списке клавиш все строки —
         // действия, и существительное среди глаголов читалось как заголовок раздела.
-        new(HotkeyAction.ToggleInstantReplay, "Включить повтор", s.HotkeyToggleInstantReplay),
-        new(HotkeyAction.StartRecording, "Начать запись", s.HotkeyStartRecording),
-        new(HotkeyAction.StopRecording, "Остановить запись", s.HotkeyStopRecording),
-        new(HotkeyAction.Screenshot, "Скриншот экрана", s.HotkeyScreenshot),
-        new(HotkeyAction.ScreenshotRegion, "Скриншот области", s.HotkeyScreenshotRegion),
-        new(HotkeyAction.OpenFolder, "Открыть папку записей", s.HotkeyOpenFolder),
-        new(HotkeyAction.PushToTalk, "Микрофон, пока держишь", s.HotkeyPushToTalk),
+        new(HotkeyAction.ToggleInstantReplay, Loc.Text("Включить повтор", "Enable replay"), s.HotkeyToggleInstantReplay),
+        new(HotkeyAction.StartRecording, Loc.Text("Начать запись", "Start recording"), s.HotkeyStartRecording),
+        new(HotkeyAction.StopRecording, Loc.Text("Остановить запись", "Stop recording"), s.HotkeyStopRecording),
+        new(HotkeyAction.Screenshot, Loc.Text("Скриншот экрана", "Capture screen"), s.HotkeyScreenshot),
+        new(HotkeyAction.ScreenshotRegion, Loc.Text("Скриншот области", "Capture region"), s.HotkeyScreenshotRegion),
+        new(HotkeyAction.OpenFolder, Loc.Text("Открыть папку записей", "Open recordings folder"), s.HotkeyOpenFolder),
+        new(HotkeyAction.PushToTalk, Loc.Text("Микрофон, пока держишь", "Push to talk"), s.HotkeyPushToTalk),
     ];
 
     /// <summary>
@@ -102,22 +102,22 @@ public static class HotkeyConflicts
         // Без модификатора хук съедает клавишу во всех программах — печатать её нельзя
         if (!anyModifier && key.vk is >= 'A' and <= 'Z' or >= '0' and <= '9'
                              or 0x20 or 0x0D or 0x09 or 0x08 or 0x1B)
-            return $"«{name}» без модификатора перестанет работать во всех программах — " +
-                   "добавь Ctrl, Alt или Shift";
+            return (Loc.English ? $"Using {name} alone will block that key in all apps. " : $"«{name}» без модификатора перестанет работать во всех программах — ") +
+                   Loc.Text("добавь Ctrl, Alt или Shift", "Add Ctrl, Alt or Shift.");
 
         // Alt+F4 закрывает активное окно, и перехват ломает привычное поведение
         if (key.alt && !key.ctrl && !key.shift && key.vk == 0x73)
-            return "Alt+F4 закрывает окна — игры и программы больше не закроются этим сочетанием";
+            return Loc.Text("Alt+F4 закрывает окна — игры и программы больше не закроются этим сочетанием", "Alt+F4 will no longer close games and apps.");
 
         if (key.vk == 0x09 && (key.alt || key.win))
-            return "Переключение окон системы этим сочетанием перестанет работать";
+            return Loc.Text("Переключение окон системы этим сочетанием перестанет работать", "This shortcut will no longer switch between windows.");
 
         if (key.win)
-            return "Сочетания с Win в основном заняты системой — они могут не доходить до приложения";
+            return Loc.Text("Сочетания с Win в основном заняты системой — они могут не доходить до приложения", "Windows may intercept shortcuts that include the Win key.");
 
         // Ctrl+C/V/X/Z/A/S — базовые команды всех программ
         if (key.ctrl && !key.alt && !key.shift && key.vk is 'C' or 'V' or 'X' or 'Z' or 'A' or 'S')
-            return $"Ctrl+{name} — стандартная команда программ, перехват сломает её везде";
+            return (Loc.English ? $"Ctrl+{name} is a standard shortcut. This will override it in other apps." : $"Ctrl+{name} — стандартная команда программ, перехват сломает её везде");
 
         return null;
     }

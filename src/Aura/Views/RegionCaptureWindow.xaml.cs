@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -36,15 +37,15 @@ public partial class RegionCaptureWindow : Window
     private enum Grip { None, NW, N, NE, E, SE, S, SW, W, Inside }
 
     /// <summary>Красный первым — им пользуются чаще всего, он же цвет по умолчанию.</summary>
-    private static readonly (string Name, Color Color)[] Palette =
+    private readonly (string Name, Color Color)[] Palette =
     [
-        ("Красный", Color.FromRgb(0xE0, 0x3B, 0x3B)),
-        ("Оранжевый", Color.FromRgb(0xF5, 0xA5, 0x24)),
-        ("Жёлтый", Color.FromRgb(0xF2, 0xE0, 0x4B)),
-        ("Зелёный", Color.FromRgb(0x3B, 0xC4, 0x6A)),
-        ("Синий", Color.FromRgb(0x3B, 0x82, 0xF6)),
-        ("Белый", Colors.White),
-        ("Чёрный", Color.FromRgb(0x10, 0x10, 0x14)),
+        (Loc.Text("Красный", "Red"), Color.FromRgb(0xE0, 0x3B, 0x3B)),
+        (Loc.Text("Оранжевый", "Orange"), Color.FromRgb(0xF5, 0xA5, 0x24)),
+        (Loc.Text("Жёлтый", "Yellow"), Color.FromRgb(0xF2, 0xE0, 0x4B)),
+        (Loc.Text("Зелёный", "Green"), Color.FromRgb(0x3B, 0xC4, 0x6A)),
+        (Loc.Text("Синий", "Blue"), Color.FromRgb(0x3B, 0x82, 0xF6)),
+        (Loc.Text("Белый", "White"), Colors.White),
+        (Loc.Text("Чёрный", "Black"), Color.FromRgb(0x10, 0x10, 0x14)),
     ];
 
     private static RegionCaptureWindow? _open;
@@ -71,7 +72,7 @@ public partial class RegionCaptureWindow : Window
     private readonly IntPtr _returnFocus;
 
     private InkTool _tool = InkTool.None;
-    private Color _color = Palette[0].Color;
+    private Color _color;
 
     /// <summary>Толщина линии: тонко / средне / толсто. От неё же считается кегль подписи.</summary>
     private static readonly double[] Thicknesses = [2.5, 5, 9];
@@ -131,6 +132,7 @@ public partial class RegionCaptureWindow : Window
     private RegionCaptureWindow(
         BitmapSource shot, int x, int y, int width, int height, string folder, IntPtr returnFocus)
     {
+        _color = Palette[0].Color;
         InitializeComponent();
         _shot = shot;
         _monitorX = x; _monitorY = y; _pixelWidth = width; _pixelHeight = height;
@@ -148,7 +150,7 @@ public partial class RegionCaptureWindow : Window
         Shot.Source = shot;
         BuildSwatches();
         ThicknessDot.Width = ThicknessDot.Height = 5 + Thicknesses[_thickness];
-        ThicknessBtn.ToolTip = $"Толщина линии: {Thicknesses[_thickness]:0.#} px";
+        ThicknessBtn.ToolTip = (Loc.English ? $"Line width: {Thicknesses[_thickness]:0.#} px" : $"Толщина линии: {Thicknesses[_thickness]:0.#} px");
 
         PencilBtn.Click += (_, _) => SetTool(InkTool.Pencil);
         ArrowBtn.Click += (_, _) => SetTool(InkTool.Arrow);
@@ -603,8 +605,8 @@ public partial class RegionCaptureWindow : Window
         if (_hasSelection) return;
 
         Hint.Text = SnapArmed
-            ? "Наведи на окно и щёлкни. Ctrl+A выделяет весь экран, Esc отменяет"
-            : "Протяни область мышью. Ctrl выделяет окно целиком, Esc отменяет";
+            ? Loc.Text("Наведи на окно и щёлкни. Ctrl+A выделяет весь экран, Esc отменяет", "Point to a window and click. Ctrl+A selects the entire screen, Esc cancels.")
+            : Loc.Text("Протяни область мышью. Ctrl выделяет окно целиком, Esc отменяет", "Drag to select a region. Ctrl selects a whole window, Esc cancels.");
     }
 
     /// <summary>Самое верхнее окно под точкой; null — там ничего нет.</summary>
@@ -941,7 +943,7 @@ public partial class RegionCaptureWindow : Window
             var picked = ColorSampling.At(_shot, at, Root.ActualWidth, Root.ActualHeight);
             _color = picked;
             HighlightSwatch();
-            EyedropperBtn.ToolTip = $"Пипетка: взят цвет #{picked.R:X2}{picked.G:X2}{picked.B:X2}";
+            EyedropperBtn.ToolTip = (Loc.English ? $"Picked color #{picked.R:X2}{picked.G:X2}{picked.B:X2}" : $"Пипетка: взят цвет #{picked.R:X2}{picked.G:X2}{picked.B:X2}");
             SetTool(InkTool.Pencil);
         }
         catch (Exception ex) { Log.Warn("Screenshot", $"Пипетка: {ex.Message}"); }
@@ -952,7 +954,7 @@ public partial class RegionCaptureWindow : Window
         _thickness = (_thickness + 1) % Thicknesses.Length;
         double value = Thicknesses[_thickness];
         ThicknessDot.Width = ThicknessDot.Height = 5 + value;
-        ThicknessBtn.ToolTip = $"Толщина линии: {value:0.#} px";
+        ThicknessBtn.ToolTip = (Loc.English ? $"Line width: {value:0.#} px" : $"Толщина линии: {value:0.#} px");
     }
 
     /// <summary>
@@ -1190,7 +1192,7 @@ public partial class RegionCaptureWindow : Window
             // интерфейса — в буфер обмена, Close() и события окна.
             if (copy && !await ImageClipboard.CopyAsync(image))
             {
-                Failed?.Invoke(new InvalidOperationException("буфер обмена занят другой программой"));
+                Failed?.Invoke(new InvalidOperationException(Loc.Text("буфер обмена занят другой программой", "Another app is using the clipboard")));
                 Close();
                 return;
             }

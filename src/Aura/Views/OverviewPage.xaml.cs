@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -32,7 +33,7 @@ public partial class OverviewPage : PageBase
     private double _pickStart = 1;
     private bool _picking;
 
-    public override string Title => "Повтор";
+    public override string Title => Loc.Text("Повтор", "Replay");
 
     public override bool FillsWindow => true;
 
@@ -70,6 +71,8 @@ public partial class OverviewPage : PageBase
         Recent.AddHandler(ButtonBase.ClickEvent, new RoutedEventHandler(Card_Click));
         Recent.AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler(Card_ContextMenuOpening));
     }
+
+    public override void OnLanguageChanged() => _loadedClips = false;
 
     public override void OnShown()
     {
@@ -114,8 +117,8 @@ public partial class OverviewPage : PageBase
         BlockedBanner.Visibility = blocked ? Visibility.Visible : Visibility.Collapsed;
         BlockedText.Text = blocked
             ? (engine.CaptureBlockedReason is { Length: > 0 } reason
-                ? $"Накопленный повтор можно сохранить. Для продолжения перезапустите Aura. Причина: {reason}"
-                : "Накопленный повтор можно сохранить. Для продолжения перезапустите Aura.")
+                ? (Loc.English ? $"You can still save the replay. Restart Aura to continue. Reason — {reason}" : $"Накопленный повтор можно сохранить. Для продолжения перезапустите Aura. Причина: {reason}")
+                : Loc.Text("Накопленный повтор можно сохранить. Для продолжения перезапустите Aura.", "You can still save the replay. Restart Aura to continue."))
             : "";
         var buffered = engine.BufferedDuration;
         // Запись в файл без повтора: крупное время — сколько идёт запись, без
@@ -125,22 +128,22 @@ public partial class OverviewPage : PageBase
         {
             var since = engine.RecordingStartedUtc ?? DateTime.UtcNow;
             BufferTime.Text = Format(DateTime.UtcNow - since);
-            BufferOf.Text = "запись в файл";
+            BufferOf.Text = Loc.Text("запись в файл", "recording to file");
             BufferTime.Foreground = (Brush)FindResource("TxBrush");
         }
         else
         {
             BufferTime.Text = Format(buffered);
-            BufferOf.Text = $"из {Format(TimeSpan.FromSeconds(s.ReplayLengthSeconds))}";
+            BufferOf.Text = (Loc.English ? $"of {Format(TimeSpan.FromSeconds(s.ReplayLengthSeconds))}" : $"из {Format(TimeSpan.FromSeconds(s.ReplayLengthSeconds))}");
             BufferTime.Foreground = (Brush)FindResource(on ? "TxBrush" : "Tx3Brush");
         }
         // Лента и выделение — про буфер повтора; при записи без повтора их нет
         Strip.Visibility = recordingOnly ? Visibility.Collapsed : Visibility.Visible;
 
         LengthText.Text = LengthWords(s.ReplayLengthSeconds);
-        QualityText.Text = $"{Resolution(s.VerticalResolution)}{s.Fps}, {s.BitrateMbps} Мбит/с";
+        QualityText.Text = (Loc.English ? $"{Resolution(s.VerticalResolution)}{s.Fps}, {s.BitrateMbps} Mbps" : $"{Resolution(s.VerticalResolution)}{s.Fps}, {s.BitrateMbps} Мбит/с");
         SoundText.Text = Sound(s);
-        SourceText.Text = $"Экран {s.MonitorIndex + 1}";
+        SourceText.Text = (Loc.English ? $"Display {s.MonitorIndex + 1}" : $"Экран {s.MonitorIndex + 1}");
 
         SaveKey.Text = s.HotkeySaveReplay;
         SaveKeyBox.Visibility = string.IsNullOrEmpty(s.HotkeySaveReplay) ? Visibility.Collapsed : Visibility.Visible;
@@ -151,7 +154,7 @@ public partial class OverviewPage : PageBase
         Save30.IsEnabled = canSave && !busy;
 
         bool recording = engine.IsRecordingToFile;
-        RecordLabel.Text = busy ? "Подождите…" : recording ? "Стоп" : "Запись";
+        RecordLabel.Text = busy ? Loc.Text("Подождите…", "Please wait…") : recording ? Loc.Text("Стоп", "Stop") : Loc.Text("Запись", "Record");
         RecordDot.Fill = (Brush)FindResource(recording ? "TxBrush" : "RecBrush");
         // Запись в файл не требует включённого повтора: конвейер поднимется сам
         RecordButton.IsEnabled = !busy;
@@ -162,11 +165,11 @@ public partial class OverviewPage : PageBase
         // оставляем ощущение, что картинка вот-вот появится.
         bool capturing = engine.State is not (EngineState.Stopped or EngineState.CaptureBlocked);
         FrameIdle.Visibility = capturing && FrameImage.Background is ImageBrush ? Visibility.Collapsed : Visibility.Visible;
-        IdleTitle.Text = blocked ? "Захват не восстановился"
-                       : capturing ? "Жду кадр" : "Повтор выключен";
-        IdleSub.Text = blocked ? "Повтор до сбоя можно сохранить кнопкой ниже"
-                     : capturing ? "Картинка появится через пару секунд"
-                     : "Включи, чтобы не упустить момент";
+        IdleTitle.Text = blocked ? Loc.Text("Захват не восстановился", "Capture could not resume")
+                       : capturing ? Loc.Text("Жду кадр", "Waiting for a frame") : Loc.Text("Повтор выключен", "Replay off");
+        IdleSub.Text = blocked ? Loc.Text("Повтор до сбоя можно сохранить кнопкой ниже", "You can still save the replay using the button below")
+                     : capturing ? Loc.Text("Картинка появится через пару секунд", "The preview will appear in a few seconds")
+                     : Loc.Text("Включи, чтобы не упустить момент", "Turn it on to catch your next moment");
         if (!capturing) FrameImage.Background = null;
 
         // Шкала ленты: слева самое старое, что лежит в буфере
@@ -178,7 +181,7 @@ public partial class OverviewPage : PageBase
         Scale2.Text = "−" + Format(TimeSpan.FromSeconds(total / 3));
         UpdatePick();
         if (recordingOnly)
-            PickInfo.Text = "Идёт запись в файл. «Стоп» сохранит её";
+            PickInfo.Text = Loc.Text("Идёт запись в файл. «Стоп» сохранит её", "Recording to file. Click Stop to save.");
 
         ShowLevels(capturing, s);
     }
@@ -199,7 +202,7 @@ public partial class OverviewPage : PageBase
     private static double Smooth(double shown, double now) => now > shown ? now : Math.Max(now, shown - 2);
 
     private static string DbText(double db) =>
-        db <= LevelMeter.FloorDb + 0.5 ? "тихо" : $"−{Math.Abs(Math.Round(db)):0} дБ";
+        db <= LevelMeter.FloorDb + 0.5 ? Loc.Text("тихо", "silent") : (Loc.English ? $"−{Math.Abs(Math.Round(db)):0} dB" : $"−{Math.Abs(Math.Round(db)):0} дБ");
 
     // ---------------- Живой кадр и лента ----------------
 
@@ -274,10 +277,10 @@ public partial class OverviewPage : PageBase
         bool has = seconds >= 2 && _pickStart < 0.995;
         Pick.Width = has ? Strip.ActualWidth * (1 - _pickStart) : 0;
         SavePick.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
-        SavePick.Content = $"Сохранить {Format(TimeSpan.FromSeconds(seconds))}";
+        SavePick.Content = (Loc.English ? $"Save {Format(TimeSpan.FromSeconds(seconds))}" : $"Сохранить {Format(TimeSpan.FromSeconds(seconds))}");
         PickInfo.Text = has
-            ? $"Выделено {Format(TimeSpan.FromSeconds(seconds))} до текущего момента"
-            : "Потяни по ленте, чтобы сохранить только последние секунды";
+            ? (Loc.English ? $"Selected the last {Format(TimeSpan.FromSeconds(seconds))}" : $"Выделено {Format(TimeSpan.FromSeconds(seconds))} до текущего момента")
+            : Loc.Text("Потяни по ленте, чтобы сохранить только последние секунды", "Drag on the timeline to save only the last few seconds");
     }
 
     private void SavePick_Click(object sender, RoutedEventArgs e)
@@ -310,7 +313,7 @@ public partial class OverviewPage : PageBase
             }, DispatcherPriority.Loaded);
         RecentEmpty.Visibility = items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         int today = all.Count(i => i.Created.Date == DateTime.Today);
-        RecentCount.Text = today > 0 ? $"сегодня {today}" : "";
+        RecentCount.Text = today > 0 ? (Loc.English ? $"{today} today" : $"сегодня {today}") : "";
 
         foreach (var item in items) _ = ClipThumbnails.LoadAsync(item);
     }
@@ -365,6 +368,7 @@ public partial class OverviewPage : PageBase
         if (menu is null) return;
 
         var clip = (source.DataContext ?? card?.DataContext) as ClipItem;
+        ClipCommands.AddPluginCommands(menu, clip);
         foreach (var element in menu.Items)
         {
             if (element is not FrameworkElement named) continue;
@@ -412,12 +416,12 @@ public partial class OverviewPage : PageBase
     private static string Resolution(int height) => height >= 2160 ? "4K" : $"{height}p";
 
     private static string Sound(Core.Settings.AppSettings s) =>
-        s.CaptureGameAudio && s.CaptureMicrophone ? "Игра и микрофон"
-        : s.CaptureGameAudio ? "Только игра"
-        : s.CaptureMicrophone ? "Только микрофон" : "Без звука";
+        s.CaptureGameAudio && s.CaptureMicrophone ? Loc.Text("Игра и микрофон", "Game and mic")
+        : s.CaptureGameAudio ? Loc.Text("Только игра", "Game only")
+        : s.CaptureMicrophone ? Loc.Text("Только микрофон", "Mic only") : Loc.Text("Без звука", "Muted");
 
     private static string LengthWords(int seconds) =>
-        seconds < 60 ? $"{seconds} с" : seconds % 60 == 0 ? $"{seconds / 60} мин" : $"{seconds / 60} мин {seconds % 60} с";
+        seconds < 60 ? (Loc.English ? $"{seconds} sec" : $"{seconds} с") : seconds % 60 == 0 ? (Loc.English ? $"{seconds / 60} min" : $"{seconds / 60} мин") : (Loc.English ? $"{seconds / 60} min {seconds % 60} sec" : $"{seconds / 60} мин {seconds % 60} с");
 
     private static string Format(TimeSpan span) =>
         span.TotalHours >= 1 ? span.ToString(@"h\:mm\:ss") : $"{(int)span.TotalMinutes}:{span.Seconds:00}";

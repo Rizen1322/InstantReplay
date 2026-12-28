@@ -59,6 +59,8 @@ public abstract class PageBase : UserControl
     /// <summary>Отбросить правки: вернуть страницу к сохранённым настройкам.</summary>
     public virtual void RevertPending() { }
 
+    public virtual void OnLanguageChanged() { }
+
     public virtual void OnShown() { }
     public virtual void OnHidden() { }
 }

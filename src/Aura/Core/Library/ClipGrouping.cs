@@ -1,3 +1,5 @@
+using Aura.Core.Settings;
+
 namespace Aura.Core.Library;
 
 /// <summary>
@@ -12,10 +14,11 @@ public static class ClipGrouping
         var day = when.Date;
         today = today.Date;
 
-        if (day == today) return "Сегодня";
-        if (day == today.AddDays(-1)) return "Вчера";
-        return day.Year == today.Year
-            ? day.ToString("d MMMM")
-            : day.ToString("d MMMM yyyy");
+        if (day == today) return Loc.Text("Сегодня", "Today");
+        if (day == today.AddDays(-1)) return Loc.Text("Вчера", "Yesterday");
+        bool sameYear = day.Year == today.Year;
+        return Loc.English
+            ? day.ToString(sameYear ? "MMMM d" : "MMMM d, yyyy", Loc.Culture)
+            : day.ToString(sameYear ? "d MMMM" : "d MMMM yyyy", Loc.Culture);
     }
 }

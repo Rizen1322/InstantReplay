@@ -977,7 +977,7 @@ public sealed partial class ReplayEngine
                         _ = Task.Run(() =>
                         {
                             try { Stop(); } catch (Exception ex) { Log.Error("Engine", ex); }
-                            Warning?.Invoke("Запись остановлена: видеокарта перестала отвечать. Перезапустите Aura.");
+                            Warning?.Invoke(Loc.Text("Запись остановлена: видеокарта перестала отвечать. Перезапустите Aura.", "Recording stopped because the GPU stopped responding. Restart Aura."));
                         });
                         return;
                     }

@@ -258,6 +258,7 @@ public partial class MainWindow : Window
                     "capture" => new CapturePage(),
                     "audio" => new AudioPage(),
                     "keys" => new KeysPage(),
+                    "plugins" => new PluginsPage(),
                     "files" => new FilesPage(),
                     "app" => new AppSettingsPage(),
                     "system" => new SystemPage(),
@@ -298,6 +299,15 @@ public partial class MainWindow : Window
         UpdateToolbarTitle();
     }
 
+    internal void RefreshLanguage()
+    {
+        foreach (var page in _pages.Values) page.OnLanguageChanged();
+        if (_current != null) ToolTitle.Text = _current.Title;
+        SyncMaster();
+        ShowDisk(Services.Storage.GetStats());
+        UpdateApplyBar();
+    }
+
     private void SyncNavChecks(string key)
     {
         foreach (var button in NavButtons())
@@ -325,6 +335,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        active.BringIntoView();
         double y = active.TranslatePoint(new Point(0, 0), NavArea).Y;
         if (Indicator.Opacity < 0.5)
         {
@@ -373,9 +384,9 @@ public partial class MainWindow : Window
 
         var names = _pendingPages.Select(p => $"«{p.Title}»").ToList();
         bool here = _pendingPages.Count == 1 && ReferenceEquals(_pendingPages[0], _current);
-        ApplyText.Text = here ? "Изменения ещё не применены"
-            : names.Count == 1 ? $"Не применены изменения в {names[0]}"
-            : $"Не применены изменения в {string.Join(" и ", names)}";
+        ApplyText.Text = here ? Loc.Text("Изменения ещё не применены", "You have unapplied changes")
+            : names.Count == 1 ? (Loc.English ? $"Unapplied changes in {names[0]}" : $"Не применены изменения в {names[0]}")
+            : (Loc.English ? $"Unapplied changes in {string.Join(" and ", names)}" : $"Не применены изменения в {string.Join(" и ", names)}");
         ShowApplyBar();
     }
 
@@ -457,7 +468,7 @@ public partial class MainWindow : Window
     {
         var engine = Services.Engine;
         bool on = engine.ReplayActive;
-        StatusText.Text = on ? "Повтор" : "Повтор выключен";
+        StatusText.Text = on ? Loc.Text("Повтор", "Replay") : Loc.Text("Повтор выключен", "Replay off");
         StatusTime.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         StatusTime.Text = FormatSpan(engine.BufferedDuration);
         StatusDot.Fill = (Brush)FindResource(on ? "RecBrush" : "Tx3Brush");
@@ -478,12 +489,13 @@ public partial class MainWindow : Window
     private void ShowDisk(Core.Storage.StorageStats stats)
     {
         string drive = System.IO.Path.GetPathRoot(stats.RootPath)?.TrimEnd('\\') ?? "";
-        DiskFree.Text = $"Диск {(drive.Length > 0 ? drive + " " : "")}свободно {Core.Storage.ByteSize.Format(stats.FreeDiskBytes)}";
+        DiskFree.Text = (Loc.English ? $"{drive} {Core.Storage.ByteSize.Format(stats.FreeDiskBytes)} free" : $"Диск {(drive.Length > 0 ? drive + " " : "")}свободно {Core.Storage.ByteSize.Format(stats.FreeDiskBytes)}");
         DiskUsed.Text = $"{stats.ClipCount} {Plural(stats.ClipCount)}, {Core.Storage.ByteSize.Format(stats.FolderBytes)}";
     }
 
     private static string Plural(int n)
     {
+        if (Loc.English) return n == 1 ? "recording" : "recordings";
         int m10 = n % 10, m100 = n % 100;
         return m10 == 1 && m100 != 11 ? "запись"
             : m10 is >= 2 and <= 4 && m100 is < 12 or > 14 ? "записи"
@@ -499,7 +511,7 @@ public partial class MainWindow : Window
         {
             var info = await Services.Updates.CheckAsync();
             if (info is null) return;
-            UpdateTitle.Text = $"Версия {info.Version}";
+            UpdateTitle.Text = (Loc.English ? $"Version {info.Version}" : $"Версия {info.Version}");
             UpdateCard.Visibility = Visibility.Visible;
         }
         catch { }

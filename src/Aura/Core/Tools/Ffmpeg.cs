@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Diagnostics;
 using Aura.Core.Logging;
 using Aura.Core.Storage;
@@ -91,7 +92,7 @@ public static class Ffmpeg
             };
             psi.ArgumentList.Add("-hide_banner");
             psi.ArgumentList.Add(option);
-            using var process = Process.Start(psi) ?? throw new InvalidOperationException("не удалось запустить ffmpeg");
+            using var process = Process.Start(psi) ?? throw new InvalidOperationException(Loc.Text("не удалось запустить ffmpeg", "Could not start FFmpeg"));
             // Читаем оба потока сразу и параллельно. Синхронный ReadToEnd до
             // WaitForExit встаёт намертво, если ffmpeg заполнил буфер трубы и
             // ждёт, пока мы его вычитаем, — классическая взаимная блокировка.
@@ -106,7 +107,7 @@ public static class Ffmpeg
                 try { Task.WaitAll(new[] { stdout, stderr }, 2000); } catch { }
                 // Половина списка энкодеров хуже, чем никакого: пусть сработает
                 // общий catch с логом, а не выбор энкодера по обрывку ответа.
-                throw new TimeoutException("ffmpeg не ответил за 5 секунд");
+                throw new TimeoutException(Loc.Text("ffmpeg не ответил за 5 секунд", "FFmpeg did not respond within 5 seconds"));
             }
             // WaitForExit(int) не ждёт асинхронных чтений — строки берём из задач.
             string output = stdout.GetAwaiter().GetResult() + stderr.GetAwaiter().GetResult();
@@ -141,9 +142,9 @@ public static class Ffmpeg
     public static async Task<string> ExportGifAsync(
         string ffmpeg, string input, TimeSpan duration, int maxSeconds = 15, int maxWidth = 640, int fps = 15, CancellationToken ct = default)
     {
-        if (duration <= TimeSpan.Zero) throw new InvalidOperationException("не удалось определить длительность клипа");
+        if (duration <= TimeSpan.Zero) throw new InvalidOperationException(Loc.Text("не удалось определить длительность клипа", "Could not determine clip duration"));
         if (!SupportsGif(ffmpeg))
-            throw new InvalidOperationException("В этом ffmpeg нет поддержки GIF (palettegen/paletteuse). Выберите полную сборку ffmpeg.exe в Program Files.");
+            throw new InvalidOperationException(Loc.Text("В этом ffmpeg нет поддержки GIF (palettegen/paletteuse). Выберите полную сборку ffmpeg.exe в Program Files.", "This version of FFmpeg lacks GIF support (palettegen/paletteuse). Choose a full build of ffmpeg.exe in Program Files."));
 
         double length = Math.Min(duration.TotalSeconds, Math.Max(1, maxSeconds));
         string desiredOutput = Path.Combine(
@@ -175,7 +176,7 @@ public static class Ffmpeg
         Log.Info("Ffmpeg", $"Экспорт GIF {Path.GetFileName(input)}: {length:F1} с, до {maxWidth}px, {fps} fps");
         try
         {
-            using var process = Process.Start(psi) ?? throw new InvalidOperationException("не удалось запустить ffmpeg");
+            using var process = Process.Start(psi) ?? throw new InvalidOperationException(Loc.Text("не удалось запустить ffmpeg", "Could not start FFmpeg"));
             string errors;
             try
             {
@@ -192,10 +193,10 @@ public static class Ffmpeg
             if (process.ExitCode != 0)
             {
                 string tail = string.Join(" ", errors.Split('\n').TakeLast(4)).Trim();
-                throw new InvalidOperationException($"ffmpeg вернул ошибку: {tail}");
+                throw new InvalidOperationException((Loc.English ? $"FFmpeg error: {tail}" : $"ffmpeg вернул ошибку: {tail}"));
             }
             if (!File.Exists(partPath) || new FileInfo(partPath).Length == 0)
-                throw new InvalidOperationException("ffmpeg создал пустой GIF");
+                throw new InvalidOperationException(Loc.Text("ffmpeg создал пустой GIF", "FFmpeg created an empty GIF"));
 
             if (File.Exists(output)) output = FileNaming.NextAvailablePath(desiredOutput, File.Exists);
             ct.ThrowIfCancellationRequested();
@@ -262,11 +263,11 @@ public static class Ffmpeg
     public static async Task<string> CompressAsync(
         string ffmpeg, string input, TimeSpan duration, int targetMegabytes, CancellationToken ct = default)
     {
-        if (duration <= TimeSpan.Zero) throw new InvalidOperationException("не удалось определить длительность клипа");
+        if (duration <= TimeSpan.Zero) throw new InvalidOperationException(Loc.Text("не удалось определить длительность клипа", "Could not determine clip duration"));
 
         string desiredOutput = Path.Combine(
             Path.GetDirectoryName(input)!,
-            Path.GetFileNameWithoutExtension(input) + $" ({targetMegabytes} МБ).mp4");
+            Path.GetFileNameWithoutExtension(input) + (Loc.English ? $" ({targetMegabytes} MB).mp4" : $" ({targetMegabytes} МБ).mp4"));
         string output = FileNaming.NextAvailablePath(desiredOutput, File.Exists);
 
         var info = await VideoAssembly.ReadInfoAsync(input, ct);
@@ -354,7 +355,7 @@ public static class Ffmpeg
                            $"(с ключевого кадра {from}), audio={audioTrackIndex}");
         try
         {
-            using var process = Process.Start(psi) ?? throw new InvalidOperationException("не удалось запустить ffmpeg");
+            using var process = Process.Start(psi) ?? throw new InvalidOperationException(Loc.Text("не удалось запустить ffmpeg", "Could not start FFmpeg"));
             string errors;
             try
             {
@@ -371,10 +372,10 @@ public static class Ffmpeg
             if (process.ExitCode != 0)
             {
                 string tail = string.Join(" ", errors.Split('\n').TakeLast(4)).Trim();
-                throw new InvalidOperationException($"ffmpeg вернул ошибку: {tail}");
+                throw new InvalidOperationException((Loc.English ? $"FFmpeg error: {tail}" : $"ffmpeg вернул ошибку: {tail}"));
             }
             if (!File.Exists(partPath) || new FileInfo(partPath).Length == 0)
-                throw new InvalidOperationException("ffmpeg создал пустой файл");
+                throw new InvalidOperationException(Loc.Text("ffmpeg создал пустой файл", "FFmpeg created an empty file"));
 
             if (File.Exists(output)) output = VideoEditor.CreateOutputPath(input);
             ct.ThrowIfCancellationRequested();
@@ -392,7 +393,7 @@ public static class Ffmpeg
     public static async Task MixAudioAsync(string ffmpeg, string input, string output, int tracks, CancellationToken ct)
     {
         if (tracks < 2) throw new ArgumentOutOfRangeException(nameof(tracks));
-        if (File.Exists(output)) throw new IOException("Звуковой файл уже существует.");
+        if (File.Exists(output)) throw new IOException(Loc.Text("Звуковой файл уже существует.", "Audio file already exists."));
         string part = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(output))!, $".aura-audio-{Guid.NewGuid():N}.m4a");
         ffmpeg = ExecutableTrust.RequireProtected(ffmpeg);
         var psi = new ProcessStartInfo(ffmpeg)
@@ -407,7 +408,7 @@ public static class Ffmpeg
         foreach (string arg in new[] { "-nostdin", "-hide_banner", "-n", "-i", input, "-filter_complex", MixFilter(labels, tracks),
                      "-map", "[aout]", "-vn", "-ac", "2", "-ar", "48000", "-c:a", "aac", "-b:a", "192k", "-f", "mp4", part })
             psi.ArgumentList.Add(arg);
-        using var process = Process.Start(psi) ?? throw new InvalidOperationException("Не удалось запустить ffmpeg.");
+        using var process = Process.Start(psi) ?? throw new InvalidOperationException(Loc.Text("Не удалось запустить ffmpeg.", "Could not start FFmpeg."));
         Task<string> errors = process.StandardError.ReadToEndAsync();
         try
         {

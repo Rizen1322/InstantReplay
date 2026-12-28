@@ -1,7 +1,8 @@
 <Window x:Class="Aura.Views.VideoAssemblyWindow"
- xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:l="clr-namespace:Aura.Core.Settings"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
  xmlns:vlc="clr-namespace:LibVLCSharp.WPF;assembly=LibVLCSharp.WPF" xmlns:c="clr-namespace:Aura.Controls"
- Title="Монтаж — Aura" Width="1360" Height="940" MinWidth="960" MinHeight="740"
+ Title="{l:Tr 'Монтаж — Aura', 'Editor — Aura'}" Width="1360" Height="940" MinWidth="960" MinHeight="740"
  WindowStartupLocation="CenterOwner" Background="{DynamicResource CanvasBrush}" UseLayoutRounding="True" PreviewKeyDown="Montage_KeyDown">
  <Window.Resources>
   <Style x:Key="MontageMediaItem" TargetType="ListBoxItem">
@@ -40,24 +41,24 @@
  <Grid Margin="12" Background="{DynamicResource CanvasBrush}">
   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*" MinHeight="210"/><RowDefinition Height="8"/><RowDefinition Height="1.1*" MinHeight="290"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
   <DockPanel Margin="0,0,0,10">
-   <Button x:Name="AddVideos" DockPanel.Dock="Left" Content="＋ Добавить видео" Click="Add_Click" Margin="0,0,16,0" ToolTip="Добавить файлы в проект · Ctrl+O"/>
-   <Button DockPanel.Dock="Right" Content="Клавиши" Click="Shortcuts_Click" Margin="16,0,0,0" ToolTip="Горячие клавиши монтажа"/>
-   <TextBlock Text="Монтаж" FontWeight="SemiBold" FontSize="20" VerticalAlignment="Center"/>
+   <Button x:Name="AddVideos" DockPanel.Dock="Left" Content="{l:Tr '＋ Добавить видео', '＋ Add video'}" Click="Add_Click" Margin="0,0,16,0" ToolTip="{l:Tr 'Добавить файлы в проект · Ctrl+O', 'Add files to the project · Ctrl+O'}"/>
+   <Button DockPanel.Dock="Right" Content="{l:Tr 'Клавиши', 'Hotkeys'}" Click="Shortcuts_Click" Margin="16,0,0,0" ToolTip="{l:Tr 'Горячие клавиши монтажа', 'Editing shortcuts'}"/>
+   <TextBlock Text="{l:Tr 'Монтаж', 'Video editor'}" FontWeight="SemiBold" FontSize="20" VerticalAlignment="Center"/>
    <TextBlock x:Name="Summary" HorizontalAlignment="Right" VerticalAlignment="Center"/>
   </DockPanel>
   <Grid Grid.Row="1">
    <Grid.ColumnDefinitions><ColumnDefinition Width="240" MinWidth="180"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*" MinWidth="420"/></Grid.ColumnDefinitions>
    <Border Background="{DynamicResource CardBrush}" CornerRadius="6" Padding="10">
     <DockPanel>
-     <TextBlock DockPanel.Dock="Top" Text="Файлы проекта" FontWeight="SemiBold" Margin="2,0,0,6"/>
+     <TextBlock DockPanel.Dock="Top" Text="{l:Tr 'Файлы проекта', 'Project files'}" FontWeight="SemiBold" Margin="2,0,0,6"/>
      <Border x:Name="TrimPanel" DockPanel.Dock="Bottom" BorderBrush="{DynamicResource SepBrush}" BorderThickness="0,1,0,0" Padding="0,8,0,0" Margin="0,8,0,0" IsEnabled="False">
       <StackPanel>
-       <TextBlock x:Name="SelectedClipName" Text="Выберите клип на шкале" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Margin="0,0,0,6"/>
+       <TextBlock x:Name="SelectedClipName" Text="{l:Tr 'Выберите клип на шкале', 'Select a clip on the timeline'}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Margin="0,0,0,6"/>
        <Grid Margin="0,0,0,7"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
-        <StackPanel><TextBlock Text="НАЧАЛО" Foreground="{DynamicResource Tx3Brush}" FontSize="10"/><TextBlock x:Name="TrimStartTime" FontFamily="Consolas"/></StackPanel>
-        <StackPanel Grid.Column="1"><TextBlock Text="КОНЕЦ" Foreground="{DynamicResource Tx3Brush}" FontSize="10"/><TextBlock x:Name="TrimEndTime" FontFamily="Consolas"/></StackPanel>
+        <StackPanel><TextBlock Text="{l:Tr 'НАЧАЛО', 'START'}" Foreground="{DynamicResource Tx3Brush}" FontSize="10"/><TextBlock x:Name="TrimStartTime" FontFamily="Consolas"/></StackPanel>
+        <StackPanel Grid.Column="1"><TextBlock Text="{l:Tr 'КОНЕЦ', 'END'}" Foreground="{DynamicResource Tx3Brush}" FontSize="10"/><TextBlock x:Name="TrimEndTime" FontFamily="Consolas"/></StackPanel>
        </Grid>
-       <TextBlock x:Name="SelectionInfo" Text="Видео и звук связаны · U — разделить" Foreground="{DynamicResource Tx3Brush}" TextWrapping="Wrap" Margin="0,0,0,5"/>
+       <TextBlock x:Name="SelectionInfo" Text="{l:Tr 'Видео и звук связаны · U — разделить', 'Audio and video linked · U to unlink'}" Foreground="{DynamicResource Tx3Brush}" TextWrapping="Wrap" Margin="0,0,0,5"/>
        <ComboBox x:Name="ClipAudio" Visibility="Collapsed" SelectionChanged="ClipAudio_Changed"/>
       </StackPanel>
      </Border>
@@ -76,13 +77,13 @@
    <Grid Grid.Column="2">
     <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
      <Border Background="#090B10" CornerRadius="8" BorderBrush="{DynamicResource SepBrush}" BorderThickness="1" PreviewMouseDown="Preview_MouseDown">
-     <Grid><TextBlock x:Name="EmptyPreview" Text="Перетащите видео на шкалу" Foreground="#8993A5" HorizontalAlignment="Center" VerticalAlignment="Center"/><vlc:VideoView x:Name="AssemblyPreview"/></Grid>
+     <Grid><TextBlock x:Name="EmptyPreview" Text="{l:Tr 'Перетащите видео на шкалу', 'Drag a video to the timeline'}" Foreground="#8993A5" HorizontalAlignment="Center" VerticalAlignment="Center"/><vlc:VideoView x:Name="AssemblyPreview"/></Grid>
     </Border>
     <DockPanel Grid.Row="1" Margin="0,8,0,0">
      <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
-      <Button Content="|◀" Click="ToStart_Click" ToolTip="В начало · Home" Margin="0,0,6,0"/>
-      <Button x:Name="PlayAssembly" Content="▶ Смотреть" Click="PlayAssembly_Click" ToolTip="Space / Enter — воспроизведение · K — пауза" Margin="0,0,10,0"/>
-      <CheckBox x:Name="MutePreview" Style="{StaticResource MontageCheck}" Content="Без звука" VerticalAlignment="Center" Checked="Mute_Changed" Unchecked="Mute_Changed"/>
+      <Button Content="|◀" Click="ToStart_Click" ToolTip="{l:Tr 'В начало · Home', 'Go to start · Home'}" Margin="0,0,6,0"/>
+      <Button x:Name="PlayAssembly" Content="{l:Tr '▶ Смотреть', '▶ Play'}" Click="PlayAssembly_Click" ToolTip="{l:Tr 'Space / Enter — воспроизведение · K — пауза', 'Space / Enter to play · K to pause'}" Margin="0,0,10,0"/>
+      <CheckBox x:Name="MutePreview" Style="{StaticResource MontageCheck}" Content="{l:Tr 'Без звука', 'Silent'}" VerticalAlignment="Center" Checked="Mute_Changed" Unchecked="Mute_Changed"/>
      </StackPanel>
      <TextBlock x:Name="PreviewTime" Text="00:00:00.000 / 00:00:00.000" HorizontalAlignment="Right" VerticalAlignment="Center" FontFamily="Consolas" FontSize="16" MinWidth="250" TextAlignment="Right"/>
     </DockPanel>
@@ -93,23 +94,23 @@
    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
    <DockPanel Margin="0,0,0,6">
     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-     <Button Content="−" Click="ZoomOut_Click" ToolTip="Отдалить · − / Ctrl+колесо" Margin="0,0,4,0"/><TextBlock x:Name="ZoomText" Text="100%" Width="52" TextAlignment="Center" VerticalAlignment="Center"/>
-     <Button Content="+" Click="ZoomIn_Click" ToolTip="Приблизить · Ctrl+колесо" Margin="4,0,4,0"/><Button Content="Вписать" Click="FitTimeline_Click"/>
+     <Button Content="−" Click="ZoomOut_Click" ToolTip="{l:Tr 'Отдалить · − / Ctrl+колесо', 'Zoom out · − / Ctrl+wheel'}" Margin="0,0,4,0"/><TextBlock x:Name="ZoomText" Text="100%" Width="52" TextAlignment="Center" VerticalAlignment="Center"/>
+     <Button Content="+" Click="ZoomIn_Click" ToolTip="{l:Tr 'Приблизить · Ctrl+колесо', 'Zoom in · Ctrl+wheel'}" Margin="4,0,4,0"/><Button Content="{l:Tr 'Вписать', 'Fit'}" Click="FitTimeline_Click"/>
     </StackPanel>
     <StackPanel x:Name="EditingButtons" Orientation="Horizontal">
-     <Button x:Name="UndoAssembly" Content="↶" Click="UndoAssembly_Click" ToolTip="Отменить · Ctrl+Z" IsEnabled="False" Margin="0,0,6,0"/>
-     <Button x:Name="RedoAssembly" Content="↷" Click="RedoAssembly_Click" ToolTip="Повторить · Ctrl+Y / Ctrl+Shift+Z" IsEnabled="False" Margin="0,0,10,0"/>
-     <Button Content="✂" Click="SplitAssembly_Click" ToolTip="Разрезать выбранное в позиции курсора · S" Margin="0,0,6,0"/>
-     <Button x:Name="LinkAudio" Content="Связаны" Click="LinkAudio_Click" ToolTip="U — отделить звук от видео · G — связать" Margin="0,0,10,0"/>
-     <CheckBox x:Name="SnapEdits" Style="{StaticResource MontageCheck}" Content="По кадрам" IsChecked="True" VerticalAlignment="Center" ToolTip="Привязывать обрезку, разрез и сдвиг к границам кадров видео · F8"/>
+     <Button x:Name="UndoAssembly" Content="↶" Click="UndoAssembly_Click" ToolTip="{l:Tr 'Отменить · Ctrl+Z', 'Undo · Ctrl+Z'}" IsEnabled="False" Margin="0,0,6,0"/>
+     <Button x:Name="RedoAssembly" Content="↷" Click="RedoAssembly_Click" ToolTip="{l:Tr 'Повторить · Ctrl+Y / Ctrl+Shift+Z', 'Redo · Ctrl+Y / Ctrl+Shift+Z'}" IsEnabled="False" Margin="0,0,10,0"/>
+     <Button Content="✂" Click="SplitAssembly_Click" ToolTip="{l:Tr 'Разрезать выбранное в позиции курсора · S', 'Split selection at playhead · S'}" Margin="0,0,6,0"/>
+     <Button x:Name="LinkAudio" Content="{l:Tr 'Связаны', 'Linked'}" Click="LinkAudio_Click" ToolTip="{l:Tr 'U — отделить звук от видео · G — связать', 'U to unlink audio · G to relink'}" Margin="0,0,10,0"/>
+     <CheckBox x:Name="SnapEdits" Style="{StaticResource MontageCheck}" Content="{l:Tr 'По кадрам', 'Snap to frames'}" IsChecked="True" VerticalAlignment="Center" ToolTip="{l:Tr 'Привязывать обрезку, разрез и сдвиг к границам кадров видео · F8', 'Snap trims, cuts and moves to video frames · F8'}"/>
     </StackPanel>
    </DockPanel>
    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" CanContentScroll="False">
    <Grid Background="#12151C">
     <Grid.ColumnDefinitions><ColumnDefinition Width="184"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
     <StackPanel Background="#191E28">
-     <Border Height="36" BorderBrush="#303744" BorderThickness="0,0,1,1" Padding="12,0"><TextBlock Text="ДОРОЖКИ" FontSize="10" Foreground="{DynamicResource Tx3Brush}" VerticalAlignment="Center"/></Border>
-     <Border Height="94" BorderBrush="#303744" BorderThickness="0,0,1,1" Padding="12,10"><StackPanel><TextBlock Text="V1   Видео" FontWeight="SemiBold"/><TextBlock Text="Тяните клип или края" FontSize="10" Foreground="{DynamicResource Tx3Brush}" Margin="0,8,0,0"/></StackPanel></Border>
+     <Border Height="36" BorderBrush="#303744" BorderThickness="0,0,1,1" Padding="12,0"><TextBlock Text="{l:Tr 'ДОРОЖКИ', 'TRACKS'}" FontSize="10" Foreground="{DynamicResource Tx3Brush}" VerticalAlignment="Center"/></Border>
+     <Border Height="94" BorderBrush="#303744" BorderThickness="0,0,1,1" Padding="12,10"><StackPanel><TextBlock Text="{l:Tr 'V1   Видео', 'V1   Video'}" FontWeight="SemiBold"/><TextBlock Text="{l:Tr 'Тяните клип или края', 'Drag clip or edges'}" FontSize="10" Foreground="{DynamicResource Tx3Brush}" Margin="0,8,0,0"/></StackPanel></Border>
      <StackPanel x:Name="AudioTrackHeaders"/>
     </StackPanel>
     <ScrollViewer x:Name="TimelineScroll" Grid.Column="1" HorizontalScrollBarVisibility="Visible" VerticalScrollBarVisibility="Disabled" CanContentScroll="False" ScrollChanged="TimelineScroll_Changed" PreviewMouseWheel="TimelineScroll_Wheel">
@@ -119,30 +120,30 @@
          <Style TargetType="MenuItem" BasedOn="{StaticResource TrayMenuItem}"/>
          <Style TargetType="Separator" BasedOn="{StaticResource TrayMenuSeparator}"/>
         </ContextMenu.Resources>
-       <MenuItem Header="Обрезать выбранный фрагмент…" Click="Edit_Click"/>
-       <MenuItem Header="Разрезать в позиции просмотра" InputGestureText="S" Click="SplitAssembly_Click"/>
-       <MenuItem x:Name="MoveLeftMenuItem" Header="Переместить клип влево" Click="Up_Click"/>
-       <MenuItem x:Name="MoveRightMenuItem" Header="Переместить клип вправо" Click="Down_Click"/>
-       <MenuItem Header="Удалить выбранное" InputGestureText="Delete" Click="Remove_Click"/>
+       <MenuItem Header="{l:Tr 'Обрезать выбранный фрагмент…', 'Trim selected clip…'}" Click="Edit_Click"/>
+       <MenuItem Header="{l:Tr 'Разрезать в позиции просмотра', 'Split at playhead'}" InputGestureText="S" Click="SplitAssembly_Click"/>
+       <MenuItem x:Name="MoveLeftMenuItem" Header="{l:Tr 'Переместить клип влево', 'Move clip left'}" Click="Up_Click"/>
+       <MenuItem x:Name="MoveRightMenuItem" Header="{l:Tr 'Переместить клип вправо', 'Move clip right'}" Click="Down_Click"/>
+       <MenuItem Header="{l:Tr 'Удалить выбранное', 'Delete selection'}" InputGestureText="Delete" Click="Remove_Click"/>
        <Separator/>
-       <MenuItem Header="Заглушить / включить звуковой фрагмент" Click="MuteAudioEvent_Click"/>
-       <MenuItem Header="Отделить звук от видео" InputGestureText="U" Click="UnlinkAudio_Click"/>
-       <MenuItem Header="Связать видео и звук" InputGestureText="G" Click="RelinkAudio_Click"/>
-       <Separator/><MenuItem Header="Отменить" InputGestureText="Ctrl+Z" Click="UndoAssembly_Click"/>
+       <MenuItem Header="{l:Tr 'Заглушить / включить звуковой фрагмент', 'Mute / unmute audio clip'}" Click="MuteAudioEvent_Click"/>
+       <MenuItem Header="{l:Tr 'Отделить звук от видео', 'Unlink audio from video'}" InputGestureText="U" Click="UnlinkAudio_Click"/>
+       <MenuItem Header="{l:Tr 'Связать видео и звук', 'Link video and audio'}" InputGestureText="G" Click="RelinkAudio_Click"/>
+       <Separator/><MenuItem Header="{l:Tr 'Отменить', 'Discard'}" InputGestureText="Ctrl+Z" Click="UndoAssembly_Click"/>
       </ContextMenu></c:AssemblyTimeline.ContextMenu>
      </c:AssemblyTimeline>
     </ScrollViewer>
    </Grid>
    </ScrollViewer>
-   <TextBlock x:Name="TimelineHint" Grid.Row="2" Text="Тяните видео и звук по шкале (Shift — без магнита) · U — отделить звук · Z / X — mute / solo · колесо над звуком — громкость" Foreground="{DynamicResource Tx3Brush}" FontSize="12" Height="22" VerticalAlignment="Center" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
+   <TextBlock x:Name="TimelineHint" Grid.Row="2" Text="{l:Tr 'Тяните видео и звук по шкале (Shift — без магнита) · U — отделить звук · Z / X — mute / solo · колесо над звуком — громкость', 'Drag video and audio (Shift to disable snapping) · U to unlink · Z / X to mute / solo · scroll over audio for volume'}" Foreground="{DynamicResource Tx3Brush}" FontSize="12" Height="22" VerticalAlignment="Center" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
   </Grid>
   <Grid Grid.Row="4" Margin="0,10,0,0">
    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
    <StackPanel VerticalAlignment="Center">
-    <TextBlock x:Name="Status" Text="Исходные файлы сохраняются." TextWrapping="Wrap" FontSize="12" MinHeight="22" Foreground="{DynamicResource Tx3Brush}" Margin="0,0,12,0"/>
+    <TextBlock x:Name="Status" Text="{l:Tr 'Исходные файлы сохраняются.', 'Original files are preserved.'}" TextWrapping="Wrap" FontSize="12" MinHeight="22" Foreground="{DynamicResource Tx3Brush}" Margin="0,0,12,0"/>
     <ProgressBar x:Name="Progress" Height="5" Minimum="0" Maximum="1" Margin="0,6,12,0" Visibility="Collapsed"/>
    </StackPanel>
-   <StackPanel Grid.Column="1" VerticalAlignment="Center"><Button x:Name="Save" Content="Сохранить ролик…" Style="{StaticResource BtnPri}" Click="Save_Click" ToolTip="Целый MP4 по возможности сохраняется в исходном формате без потери качества."/><Button x:Name="CancelExport" Content="Отменить сохранение" Click="Cancel_Click" Visibility="Collapsed" Margin="0,6,0,0"/></StackPanel>
+   <StackPanel Grid.Column="1" VerticalAlignment="Center"><Button x:Name="Save" Content="{l:Tr 'Сохранить ролик…', 'Save video…'}" Style="{StaticResource BtnPri}" Click="Save_Click" ToolTip="{l:Tr 'Целый MP4 по возможности сохраняется в исходном формате без потери качества.', 'A complete MP4 is saved in its original format without quality loss whenever possible.'}"/><Button x:Name="CancelExport" Content="{l:Tr 'Отменить сохранение', 'Cancel export'}" Click="Cancel_Click" Visibility="Collapsed" Margin="0,6,0,0"/></StackPanel>
   </Grid>
   <ListBox x:Name="Segments" Visibility="Collapsed" SelectionChanged="Segments_SelectionChanged"/>
   <Slider x:Name="AssemblyPosition" Visibility="Collapsed" Minimum="0" Maximum="1" ValueChanged="AssemblyPosition_Changed"/>

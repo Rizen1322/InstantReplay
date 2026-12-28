@@ -23,6 +23,32 @@ public sealed class CaptureFrameBrokerTests
     }
 
     [Fact]
+    public void StaticDesktopCanBeLeasedAgainForOverlayChangesWithoutReplayingOlderFrames()
+    {
+        using var broker = CreateBroker();
+        broker.Reset(3);
+        broker.Publish(3, 10, s => s.Value = 1);
+        broker.Publish(3, 20, s => s.Value = 2);
+        Assert.True(broker.TryLeaseLatest(3, out var first, newestOnly: true));
+        using (first)
+        {
+            Assert.Equal(2, first!.Slot.Value);
+            Assert.False(broker.TryLeaseLatest(3, out _, newestOnly: true));
+        }
+        Assert.True(broker.TryLeaseLatest(3, out var repeated, newestOnly: true));
+        using (repeated)
+        {
+            Assert.Equal(20, repeated!.Timestamp);
+            Assert.Equal(2, repeated.Slot.Value);
+            broker.Publish(3, 30, s => s.Value = 3);
+            Assert.Equal(2, repeated.Slot.Value);
+        }
+        Assert.True(broker.TryLeaseLatest(3, out var next, newestOnly: true));
+        using (next) Assert.Equal(3, next!.Slot.Value);
+        Assert.Equal(3, broker.FramesPublished);
+    }
+
+    [Fact]
     public void FourthFrameReplacesOldestUnleasedFrame()
     {
         using var broker = CreateBroker();

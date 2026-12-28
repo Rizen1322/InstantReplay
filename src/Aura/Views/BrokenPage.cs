@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -14,17 +15,17 @@ public sealed class BrokenPage : PageBase
 
     public BrokenPage(string key, Exception error)
     {
-        Title = "Раздел не открылся";
+        Title = Loc.Text("Раздел не открылся", "Section unavailable");
 
         var panel = new StackPanel { Margin = new Thickness(28, 40, 28, 40), MaxWidth = 720 };
         panel.Children.Add(new TextBlock
         {
-            Text = "Не удалось открыть раздел",
+            Text = Loc.Text("Не удалось открыть раздел", "Could not open this section"),
             Style = (Style)Application.Current.FindResource("PageTitle")
         });
         panel.Children.Add(new TextBlock
         {
-            Text = $"Раздел «{key}» не собрался. Подробности записаны в лог, вкладка «Приложение», «Открыть папку с логами».",
+            Text = (Loc.English ? $"The {key} section failed to load. For details, go to App → Open logs folder." : $"Раздел «{key}» не собрался. Подробности записаны в лог, вкладка «Приложение», «Открыть папку с логами»."),
             Style = (Style)Application.Current.FindResource("Lede")
         });
 

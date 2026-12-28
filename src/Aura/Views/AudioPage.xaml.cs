@@ -25,7 +25,7 @@ public partial class AudioPage : PageBase
     private bool _dirty;
     private double _gameDb = LevelMeter.FloorDb, _micDb = LevelMeter.FloorDb;
 
-    public override string Title => "Звук";
+    public override string Title => Loc.Text("Звук", "Audio");
 
     public override bool FillsWindow => true;
 
@@ -54,6 +54,16 @@ public partial class AudioPage : PageBase
     {
         if (!_dirty) LoadFromSettings();
         _levels.Start();
+    }
+
+    public override void OnLanguageChanged()
+    {
+        if (!_dirty) return;
+        foreach (var devices in new[] { RenderDevice, CaptureDevice })
+            if (devices.Items.Count > 0 && devices.Items[0] is ComboBoxItem item)
+                item.Content = Loc.Text("Устройство по умолчанию", "Default device");
+        FillProcesses(SelectedProcesses);
+        UpdateDependents();
     }
 
     public override void ApplyPending() => Apply_Click();
@@ -94,8 +104,8 @@ public partial class AudioPage : PageBase
     {
         RenderDevice.Items.Clear();
         CaptureDevice.Items.Clear();
-        RenderDevice.Items.Add(new ComboBoxItem { Content = "Устройство по умолчанию", Tag = null });
-        CaptureDevice.Items.Add(new ComboBoxItem { Content = "Устройство по умолчанию", Tag = null });
+        RenderDevice.Items.Add(new ComboBoxItem { Content = Loc.Text("Устройство по умолчанию", "Default device"), Tag = null });
+        CaptureDevice.Items.Add(new ComboBoxItem { Content = Loc.Text("Устройство по умолчанию", "Default device"), Tag = null });
 
         try
         {
@@ -120,9 +130,9 @@ public partial class AudioPage : PageBase
         // и в запись шёл Discord. Теперь без игры не применяем.
         if (GameAudio.IsChecked == true && OneGame && SelectedProcesses.Length == 0)
         {
-            Dialogs.Say("Выбери программы",
-                "Запусти игру, нажми «Обновить список» рядом с полем «Какие программы» и выбери её. " +
-                "С Ctrl можно выбрать несколько. Или переключи «Что писать» на «Весь звук».");
+            Dialogs.Say(Loc.Text("Выбери программы", "Select apps"),
+                Loc.Text("Запусти игру, нажми «Обновить список» рядом с полем «Какие программы» и выбери её. ", "Start your game, refresh the app list, then select the game. ") +
+                Loc.Text("С Ctrl можно выбрать несколько. Или переключи «Что писать» на «Весь звук».", "Ctrl-click to select multiple apps, or switch to All audio."));
             return;
         }
         Services.Settings.Update(s =>
@@ -172,7 +182,7 @@ public partial class AudioPage : PageBase
             .Select(item => (string)item.Tag).ToArray();
         GameProcessText.Text = titles.Length switch
         {
-            0 => "Ничего не выбрано",
+            0 => Loc.Text("Ничего не выбрано", "Nothing selected"),
             1 => GameProcess.Items.Cast<ListBoxItem>().First(item => item.IsSelected).Content?.ToString() ?? titles[0],
             _ => string.Join(", ", titles)
         };
@@ -222,7 +232,7 @@ public partial class AudioPage : PageBase
         if (final)
             foreach (string name in selected)
                 if (!names.ContainsKey(name))
-                    names[name] = database.TryGetGame(name, out var t) ? $"{t} ({name}), не запущена" : $"{name}, не запущена";
+                    names[name] = database.TryGetGame(name, out var t) ? (Loc.English ? $"{t} ({name}), not running" : $"{t} ({name}), не запущена") : (Loc.English ? $"{name}, not running" : $"{name}, не запущена");
 
         GameProcess.Items.Clear();
         foreach (var (exe, title) in names)
@@ -232,8 +242,8 @@ public partial class AudioPage : PageBase
         ShowProcessSummary();
         if (final)
             GameProcessSub.Text = names.Count == 0
-                ? "Запусти игру и нажми обновить: она появится в списке"
-                : "Пока программа не запущена, её звук не пишется";
+                ? Loc.Text("Запусти игру и нажми обновить: она появится в списке", "Start your game and refresh the list")
+                : Loc.Text("Пока программа не запущена, её звук не пишется", "Only running apps are recorded");
         _loading = wasLoading;
     }
 
@@ -371,14 +381,14 @@ public partial class AudioPage : PageBase
 
     private void ShowGate()
     {
-        GateValue.Text = $"−{Math.Abs((int)Gate.Value)} дБ";
+        GateValue.Text = (Loc.English ? $"−{Math.Abs((int)Gate.Value)} dB" : $"−{Math.Abs((int)Gate.Value)} дБ");
         MicMeter.MarkDb = NoiseGate.IsChecked == true && MicAudio.IsChecked == true ? Gate.Value : double.NaN;
     }
 
     private void ShowDeviceNames()
     {
         GameDeviceName.Text = OneGame
-            ? SelectedProcesses is { Length: > 0 } exes ? $"только {string.Join(", ", exes)}" : "ничего не выбрано"
+            ? SelectedProcesses is { Length: > 0 } exes ? (Loc.English ? $"only {string.Join(", ", exes)}" : $"только {string.Join(", ", exes)}") : Loc.Text("ничего не выбрано", "nothing selected")
             : (RenderDevice.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "";
         MicDeviceName.Text = (CaptureDevice.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "";
     }
@@ -403,7 +413,7 @@ public partial class AudioPage : PageBase
     private static double Smooth(double shown, double now) => now > shown ? now : Math.Max(now, shown - 1.5);
 
     private static string DbText(double db) =>
-        db <= LevelMeter.FloorDb + 0.5 ? "тихо" : $"−{Math.Abs(Math.Round(db)):0} дБ";
+        db <= LevelMeter.FloorDb + 0.5 ? Loc.Text("тихо", "silent") : (Loc.English ? $"−{Math.Abs(Math.Round(db)):0} dB" : $"−{Math.Abs(Math.Round(db)):0} дБ");
 
     // ---------------- Вспомогательное ----------------
 

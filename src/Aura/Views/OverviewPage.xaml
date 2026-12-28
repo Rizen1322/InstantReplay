@@ -1,6 +1,7 @@
 <views:PageBase x:Class="Aura.Views.OverviewPage"
                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                xmlns:l="clr-namespace:Aura.Core.Settings"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                 xmlns:c="clr-namespace:Aura.Controls"
                 xmlns:views="clr-namespace:Aura.Views">
 
@@ -33,9 +34,9 @@
                             <Border x:Name="FrameImage" CornerRadius="8"/>
                             <Border x:Name="FrameIdle" CornerRadius="8" Background="{DynamicResource WellBrush}">
                                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-                                    <TextBlock x:Name="IdleTitle" Text="Повтор выключен" FontFamily="{DynamicResource DispFont}"
+                                    <TextBlock x:Name="IdleTitle" Text="{l:Tr 'Повтор выключен', 'Replay off'}" FontFamily="{DynamicResource DispFont}"
                                                FontSize="16" FontWeight="SemiBold" HorizontalAlignment="Center"/>
-                                    <TextBlock x:Name="IdleSub" Text="Включи, чтобы не упустить момент" Margin="0,5,0,0"
+                                    <TextBlock x:Name="IdleSub" Text="{l:Tr 'Включи, чтобы не упустить момент', 'Turn it on to catch your next moment'}" Margin="0,5,0,0"
                                                Foreground="{DynamicResource Tx2Brush}" HorizontalAlignment="Center"/>
                                 </StackPanel>
                             </Border>
@@ -51,7 +52,7 @@
                         <Border CornerRadius="8" ClipToBounds="True">
                             <UniformGrid x:Name="StripFrames" Rows="1" Margin="0"/>
                         </Border>
-                        <TextBlock x:Name="StripEmpty" Text="Лента наполнится за минуту" FontSize="12"
+                        <TextBlock x:Name="StripEmpty" Text="{l:Tr 'Лента наполнится за минуту', 'The timeline fills in one minute'}" FontSize="12"
                                    Foreground="{DynamicResource Tx3Brush}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         <Border x:Name="Pick" HorizontalAlignment="Right" Width="0" CornerRadius="8"
                                 BorderBrush="{DynamicResource AccentBrush}" BorderThickness="2" IsHitTestVisible="False">
@@ -71,12 +72,12 @@
                         <TextBlock x:Name="Scale0" FontSize="11" Foreground="{DynamicResource Tx3Brush}" FontFamily="{DynamicResource DispFont}"/>
                         <TextBlock x:Name="Scale1" Grid.Column="1" FontSize="11" Foreground="{DynamicResource Tx3Brush}" FontFamily="{DynamicResource DispFont}"/>
                         <TextBlock x:Name="Scale2" Grid.Column="2" FontSize="11" Foreground="{DynamicResource Tx3Brush}" FontFamily="{DynamicResource DispFont}"/>
-                        <TextBlock Grid.Column="3" Text="сейчас" FontSize="11" Foreground="{DynamicResource Tx3Brush}" HorizontalAlignment="Right"/>
+                        <TextBlock Grid.Column="3" Text="{l:Tr 'сейчас', 'now'}" FontSize="11" Foreground="{DynamicResource Tx3Brush}" HorizontalAlignment="Right"/>
                     </Grid>
 
                     <Grid Grid.Row="3" Margin="2,8,0,0">
                         <TextBlock x:Name="PickInfo" FontSize="12" Foreground="{DynamicResource Tx2Brush}" VerticalAlignment="Center"
-                                   Text="Потяни по ленте, чтобы сохранить только последние секунды"/>
+                                   Text="{l:Tr 'Потяни по ленте, чтобы сохранить только последние секунды', 'Drag on the timeline to save only the last few seconds'}"/>
                         <Button x:Name="SavePick" HorizontalAlignment="Right" Height="28" Padding="11,0,11,0" FontSize="12"
                                 Visibility="Collapsed" Click="SavePick_Click"/>
                     </Grid>
@@ -102,13 +103,13 @@
                                 Padding="10,8" Margin="0,0,0,10"
                                 Background="{DynamicResource WarnSoftBrush}">
                             <StackPanel>
-                                <TextBlock Text="Захват не восстановился" FontWeight="SemiBold" FontSize="13"/>
+                                <TextBlock Text="{l:Tr 'Захват не восстановился', 'Capture could not resume'}" FontWeight="SemiBold" FontSize="13"/>
                                 <TextBlock x:Name="BlockedText" TextWrapping="Wrap" FontSize="12" Margin="0,4,0,0"
                                            Foreground="{DynamicResource Tx2Brush}"/>
                             </StackPanel>
                         </Border>
                         <Grid>
-                            <TextBlock Text="Мгновенный повтор" Foreground="{DynamicResource Tx2Brush}" FontSize="13" VerticalAlignment="Center"/>
+                            <TextBlock Text="{l:Tr 'Мгновенный повтор', 'Instant replay'}" Foreground="{DynamicResource Tx2Brush}" FontSize="13" VerticalAlignment="Center"/>
                             <c:Switch x:Name="Master" HorizontalAlignment="Right" Click="Master_Click"/>
                         </Grid>
                         <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
@@ -123,25 +124,25 @@
                     <StackPanel Grid.Row="1" Margin="0,0,0,4">
                         <Button Style="{StaticResource RowButton}" Tag="capture" Click="Go_Click">
                             <Grid Margin="16,8,16,8">
-                                <TextBlock Text="Длина повтора" Foreground="{DynamicResource Tx2Brush}" FontSize="13"/>
+                                <TextBlock Text="{l:Tr 'Длина повтора', 'Replay length'}" Foreground="{DynamicResource Tx2Brush}" FontSize="13"/>
                                 <TextBlock x:Name="LengthText" HorizontalAlignment="Right" FontSize="13" FontWeight="SemiBold"/>
                             </Grid>
                         </Button>
                         <Button Style="{StaticResource RowButton}" Tag="capture" Click="Go_Click">
                             <Grid Margin="16,8,16,8">
-                                <TextBlock Text="Качество" Foreground="{DynamicResource Tx2Brush}" FontSize="13"/>
+                                <TextBlock Text="{l:Tr 'Качество', 'Quality'}" Foreground="{DynamicResource Tx2Brush}" FontSize="13"/>
                                 <TextBlock x:Name="QualityText" HorizontalAlignment="Right" FontSize="13" FontWeight="SemiBold"/>
                             </Grid>
                         </Button>
                         <Button Style="{StaticResource RowButton}" Tag="audio" Click="Go_Click">
                             <Grid Margin="16,8,16,8">
-                                <TextBlock Text="Звук" Foreground="{DynamicResource Tx2Brush}" FontSize="13"/>
+                                <TextBlock Text="{l:Tr 'Звук', 'Audio'}" Foreground="{DynamicResource Tx2Brush}" FontSize="13"/>
                                 <TextBlock x:Name="SoundText" HorizontalAlignment="Right" FontSize="13" FontWeight="SemiBold"/>
                             </Grid>
                         </Button>
                         <Button Style="{StaticResource RowButton}" Tag="capture" Click="Go_Click">
                             <Grid Margin="16,8,16,8">
-                                <TextBlock Text="Источник" Foreground="{DynamicResource Tx2Brush}" FontSize="13"/>
+                                <TextBlock Text="{l:Tr 'Источник', 'Source'}" Foreground="{DynamicResource Tx2Brush}" FontSize="13"/>
                                 <TextBlock x:Name="SourceText" HorizontalAlignment="Right" FontSize="13" FontWeight="SemiBold"/>
                             </Grid>
                         </Button>
@@ -153,7 +154,7 @@
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="74"/><ColumnDefinition Width="*"/><ColumnDefinition Width="50"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock Text="Игра" FontSize="12" Foreground="{DynamicResource Tx2Brush}"/>
+                            <TextBlock Text="{l:Tr 'Игра', 'Game'}" FontSize="12" Foreground="{DynamicResource Tx2Brush}"/>
                             <c:LevelMeter x:Name="GameMeter" Grid.Column="1" VerticalAlignment="Center"/>
                             <TextBlock x:Name="GameDb" Grid.Column="2" FontSize="11" Foreground="{DynamicResource Tx3Brush}"
                                        HorizontalAlignment="Right" FontFamily="{DynamicResource DispFont}"/>
@@ -162,7 +163,7 @@
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="74"/><ColumnDefinition Width="*"/><ColumnDefinition Width="50"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock Text="Микрофон" FontSize="12" Foreground="{DynamicResource Tx2Brush}"/>
+                            <TextBlock Text="{l:Tr 'Микрофон', 'Microphone'}" FontSize="12" Foreground="{DynamicResource Tx2Brush}"/>
                             <c:LevelMeter x:Name="MicMeter" Grid.Column="1" VerticalAlignment="Center"/>
                             <TextBlock x:Name="MicDb" Grid.Column="2" FontSize="11" Foreground="{DynamicResource Tx3Brush}"
                                        HorizontalAlignment="Right" FontFamily="{DynamicResource DispFont}"/>
@@ -175,7 +176,7 @@
                             <StackPanel Orientation="Horizontal">
                                 <c:Icon Data="{DynamicResource Ico.Down}" Size="15" Foreground="{DynamicResource AccentInkBrush}"
                                         VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                <TextBlock Text="Сохранить повтор" Foreground="{DynamicResource AccentInkBrush}" FontWeight="SemiBold"
+                                <TextBlock Text="{l:Tr 'Сохранить повтор', 'Save replay'}" Foreground="{DynamicResource AccentInkBrush}" FontWeight="SemiBold"
                                            VerticalAlignment="Center"/>
                                 <Border x:Name="SaveKeyBox" Background="#29062A0E" CornerRadius="4" Padding="6,1,6,2" Margin="9,0,0,0"
                                         VerticalAlignment="Center">
@@ -188,19 +189,21 @@
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition/><ColumnDefinition Width="8"/><ColumnDefinition/>
                             </Grid.ColumnDefinitions>
-                            <Button x:Name="Save30" Height="38" HorizontalAlignment="Stretch" Click="Save30_Click"
-                                    ToolTip="Сохранить только последние 30 секунд">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="30 секунд" VerticalAlignment="Center"/>
-                                    <TextBlock x:Name="Save30Key" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center"
-                                               Foreground="{DynamicResource Tx3Brush}" FontFamily="{DynamicResource DispFont}"/>
-                                </StackPanel>
+                            <Button x:Name="Save30" Height="38" Padding="4,0" HorizontalAlignment="Stretch" Click="Save30_Click"
+                                    ToolTip="{l:Tr 'Сохранить только последние 30 секунд', 'Save only the last 30 seconds'}">
+                                <Viewbox StretchDirection="DownOnly">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="{l:Tr '30 с', '30 s'}" VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="Save30Key" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center"
+                                                   Foreground="{DynamicResource Tx3Brush}" FontFamily="{DynamicResource DispFont}"/>
+                                    </StackPanel>
+                                </Viewbox>
                             </Button>
                             <Button x:Name="RecordButton" Grid.Column="2" Height="38" HorizontalAlignment="Stretch" Click="Record_Click"
-                                    ToolTip="Запись в файл без ограничения длины">
+                                    ToolTip="{l:Tr 'Запись в файл без ограничения длины', 'Record to a file without a time limit'}">
                                 <StackPanel Orientation="Horizontal">
                                     <Ellipse x:Name="RecordDot" Width="8" Height="8" Fill="{DynamicResource RecBrush}" VerticalAlignment="Center"/>
-                                    <TextBlock x:Name="RecordLabel" Text="Запись" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="RecordLabel" Text="{l:Tr 'Запись', 'Recording'}" Margin="8,0,0,0" VerticalAlignment="Center"/>
                                 </StackPanel>
                             </Button>
                         </Grid>
@@ -215,11 +218,11 @@
                 <!-- Одна строка из двух кусков: так подпись стоит на одной базовой
                      линии с заголовком при любом шрифте и масштабе. -->
                 <TextBlock VerticalAlignment="Center">
-                    <Run Text="Последние клипы" FontFamily="{DynamicResource DispFont}" FontSize="15" FontWeight="SemiBold"/>
+                    <Run Text="{l:Tr 'Последние клипы', 'Recent clips'}" FontFamily="{DynamicResource DispFont}" FontSize="15" FontWeight="SemiBold"/>
                     <Run Text="  " FontSize="12"/>
                     <Run x:Name="RecentCount" FontSize="12" Foreground="{DynamicResource Tx3Brush}"/>
                 </TextBlock>
-                <Button Content="Все клипы ›" Style="{StaticResource BtnPlain}" Height="26" Padding="8,0,8,0" FontSize="12"
+                <Button Content="{l:Tr 'Все клипы ›', 'All clips ›'}" Style="{StaticResource BtnPlain}" Height="26" Padding="8,0,8,0" FontSize="12"
                         HorizontalAlignment="Right" Click="AllClips_Click"/>
             </Grid>
 
@@ -232,7 +235,7 @@
             </ItemsControl>
 
             <TextBlock x:Name="RecentEmpty" Style="{StaticResource RowSub}" Visibility="Collapsed" Margin="2,0,0,8"
-                       Text="Записей пока нет. Включи мгновенный повтор и сохрани момент горячей клавишей."/>
+                       Text="{l:Tr 'Записей пока нет. Включи мгновенный повтор и сохрани момент горячей клавишей.', 'No recordings yet. Enable instant replay and use the hotkey to save a moment.'}"/>
         </StackPanel>
     </Grid>
 </views:PageBase>

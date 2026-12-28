@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using Aura.Core.Logging;
 using Aura.Core.Storage;
 using Windows.Media.Editing;
@@ -41,7 +42,7 @@ public static class VideoEditor
     {
         string desired = Path.Combine(
             Path.GetDirectoryName(input)!,
-            Path.GetFileNameWithoutExtension(input) + " (фрагмент).mp4");
+            Path.GetFileNameWithoutExtension(input) + Loc.Text(" (фрагмент).mp4", " (clip).mp4"));
         return FileNaming.NextAvailablePath(desired, File.Exists);
     }
 
@@ -117,6 +118,6 @@ public static class VideoEditor
     internal static void ValidateRange(TimeSpan start, TimeSpan end)
     {
         if (start < TimeSpan.Zero || end <= start || end - start < TimeSpan.FromMilliseconds(50))
-            throw new ArgumentOutOfRangeException(nameof(end), "фрагмент должен быть длиннее 0,05 секунды");
+            throw new ArgumentOutOfRangeException(nameof(end), Loc.Text("фрагмент должен быть длиннее 0,05 секунды", "Segment must exceed 0.05 seconds"));
     }
 }

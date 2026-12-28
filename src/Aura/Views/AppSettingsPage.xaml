@@ -1,6 +1,7 @@
 <views:PageBase x:Class="Aura.Views.AppSettingsPage"
                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                xmlns:l="clr-namespace:Aura.Core.Settings"
                 xmlns:c="clr-namespace:Aura.Controls"
                 xmlns:views="clr-namespace:Aura.Views">
 
@@ -13,26 +14,37 @@
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,14,0">
             <StackPanel Margin="0,0,0,40">
                 <StackPanel Orientation="Horizontal" Margin="2,0,0,10">
-                    <TextBlock Text="Приложение" Style="{StaticResource PageTitle}" Margin="0"/>
-                    <TextBlock Text="Запуск, уведомления, оформление" Style="{StaticResource Lede}" Margin="12,0,0,5" VerticalAlignment="Bottom"/>
+                    <TextBlock Text="{l:Tr 'Приложение', 'App'}" Style="{StaticResource PageTitle}" Margin="0"/>
+                    <TextBlock Text="{l:Tr 'Запуск, уведомления, оформление', 'Startup, notifications and appearance'}" Style="{StaticResource Lede}" Margin="12,0,0,5" VerticalAlignment="Bottom"/>
                 </StackPanel>
 
+                <Border Style="{StaticResource Card}" Margin="0,6,0,10">
+                    <c:AdaptiveRow Margin="16,12">
+                        <TextBlock Text="{l:Tr 'Язык интерфейса', 'Language'}" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
+                        <ComboBox x:Name="LanguageChoice" MinWidth="190" SelectionChanged="Language_Changed">
+                            <ComboBoxItem Tag="System" Content="{l:Tr 'Как в системе', 'Use system language'}"/>
+                            <ComboBoxItem Tag="Ru" Content="Русский"/>
+                            <ComboBoxItem Tag="En" Content="English"/>
+                        </ComboBox>
+                    </c:AdaptiveRow>
+                </Border>
+
                 <!-- ============ ЗАПУСК ============ -->
-                <TextBlock Text="Запуск" Style="{StaticResource GroupLabel}" Margin="4,4,4,7"/>
+                <TextBlock Text="{l:Tr 'Запуск', 'Startup'}" Style="{StaticResource GroupLabel}" Margin="4,4,4,7"/>
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
                         <c:AdaptiveRow Margin="16,12,16,12">
-                            <TextBlock Text="Запускать вместе с Windows" Style="{StaticResource RowLabel}" VerticalAlignment="Center" Margin="0,0,16,0"/>
+                            <TextBlock Text="{l:Tr 'Запускать вместе с Windows', 'Start with Windows'}" Style="{StaticResource RowLabel}" VerticalAlignment="Center" Margin="0,0,16,0"/>
                             <c:Switch x:Name="AutoStart" Click="System_Changed"/>
                         </c:AdaptiveRow>
                         <c:AdaptiveRow Margin="16,12,16,12">
-                            <TextBlock Text="Стартовать свёрнутым в трей" Style="{StaticResource RowLabel}" VerticalAlignment="Center" Margin="0,0,16,0"/>
+                            <TextBlock Text="{l:Tr 'Стартовать свёрнутым в трей', 'Start minimized to tray'}" Style="{StaticResource RowLabel}" VerticalAlignment="Center" Margin="0,0,16,0"/>
                             <c:Switch x:Name="StartInTray" Click="System_Changed"/>
                         </c:AdaptiveRow>
                         <c:AdaptiveRow Margin="16,12,16,12">
                             <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
-                                <TextBlock Text="Включать мгновенный повтор при старте" Style="{StaticResource RowLabel}"/>
-                                <TextBlock Text="Запись начинается сразу после запуска" Style="{StaticResource RowSub}"/>
+                                <TextBlock Text="{l:Tr 'Включать мгновенный повтор при старте', 'Enable instant replay on startup'}" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Запись начинается сразу после запуска', 'Start buffering as soon as Aura launches'}" Style="{StaticResource RowSub}"/>
                             </StackPanel>
                             <c:Switch x:Name="AutoBuffer" Click="System_Changed"/>
                         </c:AdaptiveRow>
@@ -43,20 +55,20 @@
                      Первая строка — общий выключатель. Пока он выключен, остальные
                      настройки прячутся: настраивать угол и звук уведомлений, которых
                      не будет, нечего. -->
-                <TextBlock Text="Уведомления" Style="{StaticResource GroupLabel}"/>
+                <TextBlock Text="{l:Tr 'Уведомления', 'Notifications'}" Style="{StaticResource GroupLabel}"/>
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
                         <c:AdaptiveRow Margin="16,12,16,12">
                             <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
-                                <TextBlock Text="Показывать уведомления" Style="{StaticResource RowLabel}"/>
-                                <TextBlock Text="Всплывают поверх игры, не отбирая фокус" Style="{StaticResource RowSub}"/>
+                                <TextBlock Text="{l:Tr 'Показывать уведомления', 'Show notifications'}" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Всплывают поверх игры, не отбирая фокус', 'Appear over the game without taking focus'}" Style="{StaticResource RowSub}"/>
                             </StackPanel>
                             <c:Switch x:Name="ShowNotifications" Click="Notifications_Changed"/>
                         </c:AdaptiveRow>
 
                         <StackPanel x:Name="NotificationOptions">
                             <c:AdaptiveRow Margin="16,12,16,12">
-                                <TextBlock Text="Сколько держать на экране" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
+                                <TextBlock Text="{l:Tr 'Сколько держать на экране', 'Time on screen'}" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
                                 <StackPanel Orientation="Horizontal">
                                     <Slider x:Name="Duration" Minimum="1" Maximum="10" TickFrequency="0.5" IsSnapToTickEnabled="True" Width="180"/>
                                     <TextBlock x:Name="DurationValue" Style="{StaticResource RowValue}" Width="56" TextAlignment="Right"
@@ -66,19 +78,19 @@
                             <StackPanel Margin="16,12,16,10">
                                 <Grid>
                                     <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                        <TextBlock Text="Звук при сохранении" Style="{StaticResource RowLabel}"/>
-                                        <TextBlock Text="Сигнал, что запись легла на диск. Нажми, чтобы прослушать" Style="{StaticResource RowSub}"/>
+                                        <TextBlock Text="{l:Tr 'Звук при сохранении', 'Save sound'}" Style="{StaticResource RowLabel}"/>
+                                        <TextBlock Text="{l:Tr 'Сигнал, что запись легла на диск. Нажми, чтобы прослушать', 'Played when a recording is saved. Click to preview.'}" Style="{StaticResource RowSub}"/>
                                     </StackPanel>
                                     <Button Style="{StaticResource BtnSquare}" HorizontalAlignment="Right" VerticalAlignment="Center"
-                                            Click="PlaySound_Click" ToolTip="Прослушать ещё раз"
+                                            Click="PlaySound_Click" ToolTip="{l:Tr 'Прослушать ещё раз', 'Play again'}"
                                             c:Deco.Icon="{DynamicResource Ico.Play}" c:Deco.Filled="True"/>
                                 </Grid>
                                 <WrapPanel x:Name="Sounds" Margin="0,10,0,0">
-                                    <Button Style="{StaticResource ChipBtn}" Content="Мягкий" Uid="Soft" Click="Sound_Click"/>
-                                    <Button Style="{StaticResource ChipBtn}" Content="Колокольчик" Uid="Classic" Click="Sound_Click"/>
-                                    <Button Style="{StaticResource ChipBtn}" Content="Стекло" Uid="Glass" Click="Sound_Click"/>
-                                    <Button Style="{StaticResource ChipBtn}" Content="Свой файл…" Uid="Custom" Click="Sound_Click"/>
-                                    <Button Style="{StaticResource ChipBtn}" Content="Без звука" Uid="None" Click="Sound_Click"/>
+                                    <Button Style="{StaticResource ChipBtn}" Content="{l:Tr 'Мягкий', 'Soft'}" Uid="Soft" Click="Sound_Click"/>
+                                    <Button Style="{StaticResource ChipBtn}" Content="{l:Tr 'Колокольчик', 'Bell'}" Uid="Classic" Click="Sound_Click"/>
+                                    <Button Style="{StaticResource ChipBtn}" Content="{l:Tr 'Стекло', 'Glass'}" Uid="Glass" Click="Sound_Click"/>
+                                    <Button Style="{StaticResource ChipBtn}" Content="{l:Tr 'Свой файл…', 'Custom file…'}" Uid="Custom" Click="Sound_Click"/>
+                                    <Button Style="{StaticResource ChipBtn}" Content="{l:Tr 'Без звука', 'Silent'}" Uid="None" Click="Sound_Click"/>
                                 </WrapPanel>
                             </StackPanel>
                         </StackPanel>
@@ -86,7 +98,7 @@
                 </Border>
 
                 <!-- ============ ОФОРМЛЕНИЕ ============ -->
-                <TextBlock Text="Оформление" Style="{StaticResource GroupLabel}"/>
+                <TextBlock Text="{l:Tr 'Оформление', 'Appearance'}" Style="{StaticResource GroupLabel}"/>
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
                         <UniformGrid x:Name="Themes" Rows="1" Columns="3" Margin="12,12,4,4">
@@ -95,7 +107,7 @@
                                     <Border Height="40" CornerRadius="6" Background="#FF0C0D0F" BorderBrush="#22FFFFFF" BorderThickness="1">
                                         <Border Width="26" Height="6" CornerRadius="3" Background="#FF32D74B" HorizontalAlignment="Left" Margin="8,0,0,0"/>
                                     </Border>
-                                    <TextBlock Text="Тёмная" FontSize="12.5" FontWeight="SemiBold" Margin="0,8,0,0"/>
+                                    <TextBlock Text="{l:Tr 'Тёмная', 'Dark'}" FontSize="12.5" FontWeight="SemiBold" Margin="0,8,0,0"/>
                                 </StackPanel>
                             </Button>
                             <Button Style="{StaticResource TileBtn}" Uid="Light" Click="Theme_Click">
@@ -103,7 +115,7 @@
                                     <Border Height="40" CornerRadius="6" Background="#FFF2F3F5" BorderBrush="#22000000" BorderThickness="1">
                                         <Border Width="26" Height="6" CornerRadius="3" Background="#FF28B83F" HorizontalAlignment="Left" Margin="8,0,0,0"/>
                                     </Border>
-                                    <TextBlock Text="Светлая" FontSize="12.5" FontWeight="SemiBold" Margin="0,8,0,0"/>
+                                    <TextBlock Text="{l:Tr 'Светлая', 'Light'}" FontSize="12.5" FontWeight="SemiBold" Margin="0,8,0,0"/>
                                 </StackPanel>
                             </Button>
                             <Button Style="{StaticResource TileBtn}" Uid="System" Click="Theme_Click">
@@ -118,42 +130,42 @@
                                             </LinearGradientBrush>
                                         </Border.Background>
                                     </Border>
-                                    <TextBlock Text="Как в системе" FontSize="12.5" FontWeight="SemiBold" Margin="0,8,0,0"/>
+                                    <TextBlock Text="{l:Tr 'Как в системе', 'Use system setting'}" FontSize="12.5" FontWeight="SemiBold" Margin="0,8,0,0"/>
                                 </StackPanel>
                             </Button>
                         </UniformGrid>
                         <c:AdaptiveRow Margin="16,12,16,12" MinTextWidth="170">
                             <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
-                                <TextBlock Text="Размер интерфейса" Style="{StaticResource RowLabel}"/>
-                                <TextBlock Text="Крупнее на 2K и 4K, компактнее на Full HD" Style="{StaticResource RowSub}"/>
+                                <TextBlock Text="{l:Tr 'Размер интерфейса', 'Interface size'}" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Крупнее на 2K и 4K, компактнее на Full HD', 'Larger for 2K and 4K displays, smaller for Full HD'}" Style="{StaticResource RowSub}"/>
                             </StackPanel>
                             <c:Segmented x:Name="Scale" SelectionChanged="Scale_Changed">
-                                <ListBoxItem Content="Авто" Tag="0"/>
-                                <ListBoxItem Content="Компактный" Tag="0.9"/>
-                                <ListBoxItem Content="Обычный" Tag="1"/>
-                                <ListBoxItem Content="Крупный" Tag="1.15"/>
-                                <ListBoxItem Content="Очень крупный" Tag="1.35"/>
+                                <ListBoxItem Content="{l:Tr 'Авто', 'Auto'}" Tag="0"/>
+                                <ListBoxItem Content="{l:Tr 'Компактный', 'Compact'}" Tag="0.9"/>
+                                <ListBoxItem Content="{l:Tr 'Обычный', 'Normal'}" Tag="1"/>
+                                <ListBoxItem Content="{l:Tr 'Крупный', 'Large'}" Tag="1.15"/>
+                                <ListBoxItem Content="{l:Tr 'Очень крупный', 'Extra large'}" Tag="1.35"/>
                             </c:Segmented>
                         </c:AdaptiveRow>
                     </StackPanel>
                 </Border>
 
                 <!-- ============ ОБНОВЛЕНИЯ ============ -->
-                <TextBlock Text="Обновления" Style="{StaticResource GroupLabel}"/>
+                <TextBlock Text="{l:Tr 'Обновления', 'Updates'}" Style="{StaticResource GroupLabel}"/>
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
                         <c:AdaptiveRow Margin="16,12,16,12">
                             <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
                                 <!-- Щелчок по версии открывает список изменений всех версий -->
                                 <TextBlock x:Name="VersionText" Style="{StaticResource RowLabel}" Cursor="Hand"
-                                           ToolTip="Что нового во всех версиях"
+                                           ToolTip="{l:Tr 'Что нового во всех версиях', 'All release notes'}"
                                            MouseLeftButtonUp="Version_Click"/>
                                 <TextBlock x:Name="UpdateStatus" Style="{StaticResource RowSub}"/>
                             </StackPanel>
                             <StackPanel Orientation="Horizontal">
-                                <Button x:Name="CheckButton" Content="Проверить" Click="Check_Click"
+                                <Button x:Name="CheckButton" Content="{l:Tr 'Проверить', 'Check'}" Click="Check_Click"
                                         c:Deco.Icon="{DynamicResource Ico.Refresh}"/>
-                                <Button x:Name="InstallButton" Content="Обновить" Style="{StaticResource BtnPri}"
+                                <Button x:Name="InstallButton" Content="{l:Tr 'Обновить', 'Update'}" Style="{StaticResource BtnPri}"
                                         c:Deco.Icon="{DynamicResource Ico.Down}"
                                         Margin="8,0,0,0" Visibility="Collapsed" Click="Install_Click"/>
                             </StackPanel>
@@ -162,14 +174,14 @@
                         <ProgressBar x:Name="UpdateProgress" Margin="16,0,16,12" Visibility="Collapsed" Maximum="1"/>
 
                         <c:AdaptiveRow Margin="16,12,16,12">
-                            <TextBlock Text="Проверять обновления при запуске" Style="{StaticResource RowLabel}"
+                            <TextBlock Text="{l:Tr 'Проверять обновления при запуске', 'Check for updates on startup'}" Style="{StaticResource RowLabel}"
                                        VerticalAlignment="Center" Margin="0,0,16,0"/>
                             <c:Switch x:Name="CheckUpdates" Click="System_Changed"/>
                         </c:AdaptiveRow>
                         <c:AdaptiveRow Margin="16,12,16,12">
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Text="Следить за драйвером видеокарты" Style="{StaticResource RowLabel}"/>
-                                <TextBlock Text="Проверка раз в неделю в фоне" Style="{StaticResource RowSub}"/>
+                                <TextBlock Text="{l:Tr 'Следить за драйвером видеокарты', 'Check for GPU driver updates'}" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Проверка раз в неделю в фоне', 'Check in the background once a week'}" Style="{StaticResource RowSub}"/>
                             </StackPanel>
                             <c:Switch x:Name="DriverWatch" Click="System_Changed"/>
                         </c:AdaptiveRow>
@@ -177,18 +189,18 @@
                 </Border>
 
                 <!-- ============ ОБСЛУЖИВАНИЕ ============ -->
-                <TextBlock Text="Обслуживание" Style="{StaticResource GroupLabel}"/>
+                <TextBlock Text="{l:Tr 'Обслуживание', 'Maintenance'}" Style="{StaticResource GroupLabel}"/>
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
                         <Button Style="{StaticResource RowButton}" Click="OpenLogs_Click">
                             <Grid Margin="16,13,16,13">
-                                <TextBlock Text="Открыть папку с логами" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Открыть папку с логами', 'Open logs folder'}" Style="{StaticResource RowLabel}"/>
                                 <c:Icon Data="{DynamicResource Ico.Chev}" Size="14" HorizontalAlignment="Right" Foreground="{DynamicResource Tx3Brush}"/>
                             </Grid>
                         </Button>
                         <Button Style="{StaticResource RowButton}" Click="OpenSettings_Click">
                             <Grid Margin="16,13,16,13">
-                                <TextBlock Text="Открыть settings.json" Style="{StaticResource RowLabel}"/>
+                                <TextBlock Text="{l:Tr 'Открыть settings.json', 'Open settings.json'}" Style="{StaticResource RowLabel}"/>
                                 <c:Icon Data="{DynamicResource Ico.Chev}" Size="14" HorizontalAlignment="Right" Foreground="{DynamicResource Tx3Brush}"/>
                             </Grid>
                         </Button>
@@ -196,7 +208,7 @@
                         <Button Style="{StaticResource RowButton}" Click="ClearThumbs_Click">
                             <Grid Margin="16,11,16,11">
                                 <StackPanel>
-                                    <TextBlock Text="Очистить кэш превью" Style="{StaticResource RowLabel}"/>
+                                    <TextBlock Text="{l:Tr 'Очистить кэш превью', 'Clear thumbnail cache'}" Style="{StaticResource RowLabel}"/>
                                     <TextBlock x:Name="ThumbCacheSize" Style="{StaticResource RowSub}"/>
                                 </StackPanel>
                                 <c:Icon Data="{DynamicResource Ico.Chev}" Size="14" HorizontalAlignment="Right" VerticalAlignment="Center"
@@ -205,7 +217,7 @@
                         </Button>
                         <Button Style="{StaticResource RowButton}" Click="Reset_Click">
                             <Grid Margin="16,13,16,13">
-                                <TextBlock Text="Сбросить все настройки" Style="{StaticResource RowLabel}" Foreground="{DynamicResource RecBrush}"/>
+                                <TextBlock Text="{l:Tr 'Сбросить все настройки', 'Reset all settings'}" Style="{StaticResource RowLabel}" Foreground="{DynamicResource RecBrush}"/>
                                 <c:Icon Data="{DynamicResource Ico.Chev}" Size="14" HorizontalAlignment="Right" Foreground="{DynamicResource Tx3Brush}"/>
                             </Grid>
                         </Button>
@@ -218,7 +230,7 @@
         <StackPanel x:Name="Aside" Grid.Column="1" Margin="2,0,0,0">
             <Border x:Name="PositionPanel" Style="{StaticResource AsidePanel}">
                 <StackPanel>
-                    <TextBlock Text="Где показывать уведомления" Style="{StaticResource AsideTitle}"/>
+                    <TextBlock Text="{l:Tr 'Где показывать уведомления', 'Notification position'}" Style="{StaticResource AsideTitle}"/>
                     <c:Aspect>
                         <Border x:Name="PositionScreen" CornerRadius="8" BorderBrush="{DynamicResource SepBrush}" BorderThickness="1" Padding="8">
                             <Border.Background>
@@ -235,14 +247,14 @@
             </Border>
             <Border x:Name="PreviewPanel" Style="{StaticResource AsidePanel}">
                 <StackPanel>
-                    <TextBlock Text="Как выглядит уведомление" Style="{StaticResource AsideTitle}"/>
+                    <TextBlock Text="{l:Tr 'Как выглядит уведомление', 'Preview notification'}" Style="{StaticResource AsideTitle}"/>
                     <UniformGrid Rows="1" Columns="3">
-                        <Button Content="Повтор" Click="DemoReplay_Click" Margin="0,0,4,0" Padding="4,0"/>
-                        <Button Content="Скриншот" Click="DemoShot_Click" Margin="2,0" Padding="4,0"/>
-                        <Button Content="Ошибка" Click="DemoError_Click" Margin="4,0,0,0" Padding="4,0"/>
+                        <Button Content="{l:Tr 'Повтор', 'Replay'}" Click="DemoReplay_Click" Margin="0,0,4,0" Padding="4,0"/>
+                        <Button Content="{l:Tr 'Скриншот', 'Screenshot'}" Click="DemoShot_Click" Margin="2,0" Padding="4,0"/>
+                        <Button Content="{l:Tr 'Ошибка', 'Error'}" Click="DemoError_Click" Margin="4,0,0,0" Padding="4,0"/>
                     </UniformGrid>
                     <TextBlock Style="{StaticResource AsideNote}" Margin="0,8,0,0"
-                               Text="Покажется там же и так же, как в игре."/>
+                               Text="{l:Tr 'Покажется там же и так же, как в игре.', 'Preview where and how alerts will appear in the game.'}"/>
                 </StackPanel>
             </Border>
         </StackPanel>

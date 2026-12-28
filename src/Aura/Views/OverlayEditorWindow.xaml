@@ -1,0 +1,76 @@
+<Window x:Class="Aura.Views.OverlayEditorWindow" x:ClassModifier="internal"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:l="clr-namespace:Aura.Core.Settings"
+        xmlns:c="clr-namespace:Aura.Controls"
+        WindowStyle="None" ResizeMode="NoResize" ShowInTaskbar="False" Topmost="True"
+        WindowStartupLocation="Manual" AllowsTransparency="True" Background="#66030911"
+        Title="{l:Tr 'Размещение оверлея', 'Overlay placement'}" PreviewKeyDown="KeyPressed" PreviewMouseWheel="Wheel">
+    <Window.Resources>
+        <Style x:Key="Handle" TargetType="Border">
+            <Setter Property="Width" Value="16"/>
+            <Setter Property="Height" Value="16"/>
+            <Setter Property="Margin" Value="-7"/>
+            <Setter Property="CornerRadius" Value="5"/>
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="BorderBrush" Value="#FF19BD58"/>
+            <Setter Property="BorderThickness" Value="2"/>
+        </Style>
+    </Window.Resources>
+    <Grid x:Name="Surface" ClipToBounds="True">
+        <Grid.Background>
+            <DrawingBrush TileMode="Tile" ViewportUnits="Absolute" Viewport="0,0,32,32">
+                <DrawingBrush.Drawing>
+                    <DrawingGroup>
+                        <GeometryDrawing Brush="#00000000"><GeometryDrawing.Geometry>
+                            <RectangleGeometry Rect="0,0,32,32"/>
+                        </GeometryDrawing.Geometry></GeometryDrawing>
+                        <GeometryDrawing Brush="#40FFFFFF"><GeometryDrawing.Geometry>
+                            <EllipseGeometry Center="16,16" RadiusX="0.9" RadiusY="0.9"/>
+                        </GeometryDrawing.Geometry></GeometryDrawing>
+                    </DrawingGroup>
+                </DrawingBrush.Drawing>
+            </DrawingBrush>
+        </Grid.Background>
+        <Border x:Name="VerticalGuide" HorizontalAlignment="Center" Width="1" Background="#9046EE94" Visibility="Hidden"/>
+        <Border x:Name="HorizontalGuide" VerticalAlignment="Center" Height="1" Background="#9046EE94" Visibility="Hidden"/>
+        <Canvas x:Name="Stage">
+            <Grid x:Name="Box" Background="Transparent" Cursor="SizeAll"
+                  MouseLeftButtonDown="BeginDrag" MouseMove="Drag" MouseLeftButtonUp="EndDrag">
+                <Image Source="{Binding Preview}" Stretch="Fill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                <Border BorderBrush="#FF44EB87" BorderThickness="1.5" CornerRadius="3"/>
+                <Border Style="{StaticResource Handle}" Tag="LT" HorizontalAlignment="Left" VerticalAlignment="Top" Cursor="SizeNWSE"/>
+                <Border Style="{StaticResource Handle}" Tag="RT" HorizontalAlignment="Right" VerticalAlignment="Top" Cursor="SizeNESW"/>
+                <Border Style="{StaticResource Handle}" Tag="LB" HorizontalAlignment="Left" VerticalAlignment="Bottom" Cursor="SizeNESW"/>
+                <Border Style="{StaticResource Handle}" Tag="RB" HorizontalAlignment="Right" VerticalAlignment="Bottom" Cursor="SizeNWSE"/>
+            </Grid>
+        </Canvas>
+        <Viewbox x:Name="Tools" StretchDirection="DownOnly" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="12,22">
+            <Border Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource HairBrush}"
+                    BorderThickness="1" CornerRadius="16" Padding="16,12">
+                <StackPanel>
+                    <DockPanel Margin="2,0,2,12">
+                        <TextBlock x:Name="PluginName" Style="{StaticResource RowLabel}" DockPanel.Dock="Left"
+                                   TextTrimming="CharacterEllipsis" MaxWidth="258" TextWrapping="NoWrap"/>
+                        <TextBlock x:Name="Info" Style="{StaticResource RowSub}" HorizontalAlignment="Right" Margin="24,0,0,0"/>
+                    </DockPanel>
+                    <StackPanel Orientation="Horizontal">
+                        <Button Content="−" Width="36" Padding="0" FontSize="18" Style="{StaticResource Btn}"
+                                Click="Smaller" ToolTip="{l:Tr 'Уменьшить', 'Zoom out'}"/>
+                        <Slider x:Name="Zoom" Width="142" Minimum="0.1" Maximum="8" SmallChange="0.05"
+                                Margin="12,0" VerticalAlignment="Center" ValueChanged="ZoomChanged"/>
+                        <Button x:Name="Grow" Content="+" Width="36" Padding="0" FontSize="18" Style="{StaticResource Btn}"
+                                Click="Larger" ToolTip="{l:Tr 'Увеличить', 'Zoom in'}"/>
+                        <Button Content="{l:Tr 'Сбросить', 'Reset'}" Style="{StaticResource BtnPlain}" c:Deco.Icon="{DynamicResource Ico.Undo}"
+                                Margin="8,0,22,0" Click="Reset"/>
+                        <Button Content="{l:Tr 'Отмена', 'Cancel'}" Style="{StaticResource Btn}" IsCancel="True" Margin="0,0,8,0"/>
+                        <Button Content="{l:Tr 'Готово', 'Done'}" Style="{StaticResource BtnPri}" c:Deco.Icon="{DynamicResource Ico.Check}"
+                                Click="Save" IsDefault="True"/>
+                    </StackPanel>
+                    <TextBlock Style="{StaticResource RowSub}" HorizontalAlignment="Center" Margin="0,10,0,0"
+                               Text="{l:Tr 'Перетащите оверлей мышью  ·  Размер — за угол или колёсиком  ·  Стрелки — точная настройка', 'Drag to move  ·  Resize with corners or wheel  ·  Arrow keys for fine adjustments'}"/>
+                </StackPanel>
+            </Border>
+        </Viewbox>
+    </Grid>
+</Window>

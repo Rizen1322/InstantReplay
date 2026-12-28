@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Collections.ObjectModel;
 using System.Windows;
 using System.Windows.Controls;
@@ -48,7 +49,7 @@ public partial class VideoAssemblyWindow : Window
         if (_export is not null || _adding || _lifetime.IsCancellationRequested) return;
         if (paths.Length == 0) return;
         if (paths.Any(p => !File.Exists(p) || !VideoFiles.IsVideo(p)))
-        { Dialogs.Say("Выберите видео", "Добавляйте видеофайлы, а не папки или изображения."); return; }
+        { Dialogs.Say(Loc.Text("Выберите видео", "Select videos"), Loc.Text("Добавляйте видеофайлы, а не папки или изображения.", "Add video files only. Folders and images are unsupported.")); return; }
         _adding = true;
         Save.IsEnabled = false;
         try
@@ -56,7 +57,7 @@ public partial class VideoAssemblyWindow : Window
             var added = new List<VideoSegment>();
             foreach (string path in paths)
             {
-                Status.Text = "Открываю " + Path.GetFileName(path) + "…";
+                Status.Text = Loc.Text("Открываю ", "Opening ") + Path.GetFileName(path) + "…";
                 var info = await VideoAssembly.ReadInfoAsync(path, _lifetime.Token);
                 _sourceInfo[Path.GetFullPath(path)] = info;
                 added.Add(new VideoSegment(Path.GetFullPath(path), TimeSpan.Zero, info.Duration));
@@ -64,7 +65,7 @@ public partial class VideoAssemblyWindow : Window
             if (added.Count > 0) RememberAssembly();
             foreach (var segment in added) _segments.Add(segment);
             if (Segments.SelectedIndex < 0) Segments.SelectedIndex = 0;
-            Status.Text = "Исходные файлы сохраняются.";
+            Status.Text = Loc.Text("Исходные файлы сохраняются.", "Original files stay intact.");
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) { Status.Text = ex.Message; Log.Error("Editor", ex); }
@@ -73,7 +74,7 @@ public partial class VideoAssemblyWindow : Window
 
     private void UpdateSummary()
     {
-        Summary.Text = $"Фрагментов: {_segments.Count} · Длительность: {TimeSpan.FromSeconds(ProjectDuration):hh\\:mm\\:ss\\.fff}";
+        Summary.Text = (Loc.English ? $"Segments: {_segments.Count} · Duration: {TimeSpan.FromSeconds(ProjectDuration):hh\\:mm\\:ss\\.fff}" : $"Фрагментов: {_segments.Count} · Длительность: {TimeSpan.FromSeconds(ProjectDuration):hh\\:mm\\:ss\\.fff}");
         Save.IsEnabled = _segments.Count > 0 && !_adding && _export is null;
         AddVideos.IsEnabled = !_adding && _export is null;
         EmptyPreview.Visibility = _segments.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -89,7 +90,7 @@ public partial class VideoAssemblyWindow : Window
 
     private async void Add_Click(object sender, RoutedEventArgs e)
     {
-        var picker = new OpenFileDialog { Filter = VideoFiles.Filter, Multiselect = true, Title = "Добавить видео в ролик" };
+        var picker = new OpenFileDialog { Filter = VideoFiles.Filter, Multiselect = true, Title = Loc.Text("Добавить видео в ролик", "Add video to timeline") };
         if (picker.ShowDialog(this) == true) await AddFilesAsync(picker.FileNames);
     }
 
@@ -170,7 +171,7 @@ public partial class VideoAssemblyWindow : Window
         var removed = _segments[Segments.SelectedIndex];
         var keepAudio = removed.AudioEvents.Where(a => !a.Removed && a.Position is not null && (!removed.AudioLinked || a.SourcePath is not null && a.SourcePath != removed.Path)).ToArray();
         if (_segments.Count == 1 && keepAudio.Length > 0)
-        { Status.Text = "Оставьте хотя бы один видеофрагмент. Отдельный звук можно удалить на его дорожке."; return; }
+        { Status.Text = Loc.Text("Оставьте хотя бы один видеофрагмент. Отдельный звук можно удалить на его дорожке.", "Keep at least one video segment. You can remove individual audio segments on their tracks."); return; }
         RememberAssembly();
         int index = Segments.SelectedIndex;
         _segments.RemoveAt(index);
@@ -189,12 +190,12 @@ public partial class VideoAssemblyWindow : Window
         if (_export is not null || _adding || _segments.Count == 0) return;
         var picker = new SaveFileDialog
         {
-            Title = "Сохранить собранный ролик", Filter = "Видео MP4|*.mp4", DefaultExt = ".mp4",
-            FileName = _segments.Count == 1 ? Path.GetFileNameWithoutExtension(_segments[0].Path) + " (монтаж).mp4" : "Сборка.mp4",
+            Title = Loc.Text("Сохранить собранный ролик", "Save assembled video"), Filter = Loc.Text("Видео MP4|*.mp4", "MP4 video|*.mp4"), DefaultExt = ".mp4",
+            FileName = _segments.Count == 1 ? Path.GetFileNameWithoutExtension(_segments[0].Path) + Loc.Text(" (монтаж).mp4", " (edited).mp4") : Loc.Text("Сборка.mp4", "Assembly.mp4"),
             InitialDirectory = Path.GetDirectoryName(_segments[0].Path), OverwritePrompt = false
         };
         if (picker.ShowDialog(this) != true) return;
-        if (File.Exists(picker.FileName)) { Status.Text = "Выберите новое имя: существующие файлы не перезаписываются."; return; }
+        if (File.Exists(picker.FileName)) { Status.Text = Loc.Text("Выберите новое имя: существующие файлы не перезаписываются.", "Choose a new name. Existing files will be kept."); return; }
         var parts = _segments.Select(p => AssemblyAudio.ApplyTracks(p, SourceAudioTracks(p.Path), _audioTracks.Take(Timeline.AudioTracks).ToArray())).ToArray();
         _wantAssemblyPlaying = false;
         _assemblyPlayer?.SetPause(true);
@@ -207,15 +208,17 @@ public partial class VideoAssemblyWindow : Window
         EditingButtons.IsEnabled = Segments.IsEnabled = TrimPanel.IsEnabled = Save.IsEnabled = false;
         CancelExport.Visibility = Progress.Visibility = Visibility.Visible;
         Progress.Value = 0;
-        Status.Text = "Собираю ролик…";
+        Status.Text = Loc.Text("Собираю ролик…", "Assembling video…");
         try
         {
             string output = await VideoAssembly.RenderAsync(parts, picker.FileName, _ffmpeg,
-                progress: new Progress<double>(p => { if (_export is not null) { Progress.Value = p; Status.Text = $"Сохраняю ролик… {p:P0}"; } }), ct: cancellation.Token);
+                progress: new Progress<double>(p => { if (_export is not null) { Progress.Value = p; Status.Text = (Loc.English ? $"Saving video… {p:P0}" : $"Сохраняю ролик… {p:P0}"); } }), ct: cancellation.Token);
             ClipCommands.RegisterSavedVideo(output);
-            Status.Text = "Сохранено: " + output;
+            Services.Plugins.Publish(new(PluginSdk.EventKind.VideoExported, output));
+            Services.Notifications.ShowExport(output);
+            Status.Text = Loc.Text("Сохранено: ", "Saved: ") + output;
         }
-        catch (OperationCanceledException) { Status.Text = "Сохранение отменено."; }
+        catch (OperationCanceledException) { Status.Text = Loc.Text("Сохранение отменено.", "Save canceled."); }
         catch (Exception ex) { Status.Text = ex.Message; Log.Error("Editor", ex); }
         finally
         {

@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -134,7 +135,7 @@ internal sealed class UpdateReleaseResolver(HttpClient noRedirectHttp, HttpClien
                 .ConfigureAwait(false);
 
             if (assetResponse.StatusCode == HttpStatusCode.NotFound)
-                throw new InvalidDataException($"В релизе нет установщика {InstallerName}.");
+                throw new InvalidDataException((Loc.English ? $"This release does not include {InstallerName}." : $"В релизе нет установщика {InstallerName}."));
 
             if (IsRedirectStatus(assetResponse.StatusCode))
             {
@@ -214,7 +215,7 @@ internal sealed class UpdateReleaseResolver(HttpClient noRedirectHttp, HttpClien
             if (IsRateLimitResponse(response))
             {
                 throw new HttpRequestException(
-                    "GitHub временно ограничил запросы с этого IP — попробуй позже или скачай обновление вручную.",
+                    Loc.Text("GitHub временно ограничил запросы с этого IP — попробуй позже или скачай обновление вручную.", "GitHub temporarily limited requests from this IP. Try later or download the update manually."),
                     inner: null,
                     response.StatusCode);
             }
@@ -230,15 +231,15 @@ internal sealed class UpdateReleaseResolver(HttpClient noRedirectHttp, HttpClien
         }
 
         if (release?.TagName is null)
-            throw new InvalidDataException("GitHub не вернул версию релиза.");
+            throw new InvalidDataException(Loc.Text("GitHub не вернул версию релиза.", "GitHub returned no release version."));
 
         Version remote = ParseVersion(release.TagName)
-            ?? throw new InvalidDataException("Не удалось разобрать версию релиза.");
+            ?? throw new InvalidDataException(Loc.Text("Не удалось разобрать версию релиза.", "Could not parse release version."));
         Log.Info("Update", $"API: {release.TagName}, установлена {currentVersion}");
         if (remote <= currentVersion) return null;
 
         string? asset = AssetUrl(release, n => n.Equals(InstallerName, StringComparison.OrdinalIgnoreCase))
-            ?? throw new InvalidDataException($"В релизе нет установщика {InstallerName}.");
+            ?? throw new InvalidDataException((Loc.English ? $"This release does not include {InstallerName}." : $"В релизе нет установщика {InstallerName}."));
         string? digest = AssetUrl(release, n => n.Equals(InstallerName + ".sha256", StringComparison.OrdinalIgnoreCase));
         string? signature = AssetUrl(release, n => n.Equals(InstallerName + ".sig", StringComparison.OrdinalIgnoreCase));
         string? versionSignature = AssetUrl(release, n => n.Equals(InstallerName + ".sig2", StringComparison.OrdinalIgnoreCase));

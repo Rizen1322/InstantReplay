@@ -1,11 +1,12 @@
 ﻿<Window x:Class="Aura.Views.RegionCaptureWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:l="clr-namespace:Aura.Core.Settings"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:views="clr-namespace:Aura.Views"
         xmlns:c="clr-namespace:Aura.Controls"
         WindowStyle="None" ResizeMode="NoResize" ShowInTaskbar="False"
         Topmost="True" AllowsTransparency="False" Background="Black"
-        WindowStartupLocation="Manual" Cursor="Cross" Title="Aura: снимок области">
+        WindowStartupLocation="Manual" Cursor="Cross" Title="{l:Tr 'Aura: снимок области', 'Aura region capture'}">
 
     <Window.Resources>
         <!-- Стрелки, капли и буквы в наборе приложения нет — рисуем свои в сетке 24×24 -->
@@ -92,29 +93,29 @@
                 <!-- Только иконки: подписи растягивали панель шире выделения.
                      Что делает кнопка, объясняет подсказка при наведении. -->
                 <StackPanel Orientation="Horizontal">
-                    <ToggleButton x:Name="PencilBtn" Style="{StaticResource ToolButton}" ToolTip="Карандаш (B)">
+                    <ToggleButton x:Name="PencilBtn" Style="{StaticResource ToolButton}" ToolTip="{l:Tr 'Карандаш (B)', 'Pen (B)'}">
                         <c:Icon Data="{DynamicResource Ico.Pencil}" Size="17"/>
                     </ToggleButton>
-                    <ToggleButton x:Name="ArrowBtn" Style="{StaticResource ToolButton}" ToolTip="Стрелка (A)">
+                    <ToggleButton x:Name="ArrowBtn" Style="{StaticResource ToolButton}" ToolTip="{l:Tr 'Стрелка (A)', 'Arrow (A)'}">
                         <c:Icon Data="{StaticResource Ico.ArrowTool}" Size="17"/>
                     </ToggleButton>
-                    <ToggleButton x:Name="RectBtn" Style="{StaticResource ToolButton}" ToolTip="Прямоугольник (U)">
+                    <ToggleButton x:Name="RectBtn" Style="{StaticResource ToolButton}" ToolTip="{l:Tr 'Прямоугольник (U)', 'Rectangle (U)'}">
                         <c:Icon Data="{DynamicResource Ico.Box}" Size="17"/>
                     </ToggleButton>
-                    <ToggleButton x:Name="BlurBtn" Style="{StaticResource ToolButton}" ToolTip="Скрыть ник, почту или ключ крупными пикселями (R)">
+                    <ToggleButton x:Name="BlurBtn" Style="{StaticResource ToolButton}" ToolTip="{l:Tr 'Скрыть ник, почту или ключ крупными пикселями (R)', 'Pixelate names, email addresses or keys (R)'}">
                         <c:Icon Data="{StaticResource Ico.BlurTool}" Size="17"/>
                     </ToggleButton>
-                    <ToggleButton x:Name="TextBtn" Style="{StaticResource ToolButton}" ToolTip="Подпись (T)">
+                    <ToggleButton x:Name="TextBtn" Style="{StaticResource ToolButton}" ToolTip="{l:Tr 'Подпись (T)', 'Text (T)'}">
                         <c:Icon Data="{StaticResource Ico.TextTool}" Size="17"/>
                     </ToggleButton>
                     <ToggleButton x:Name="EraserBtn" Style="{StaticResource ToolButton}"
-                                  ToolTip="Стирка: убрать пометку под курсором (E)">
+                                  ToolTip="{l:Tr 'Стирка: убрать пометку под курсором (E)', 'Erase the annotation under the cursor (E)'}">
                         <c:Icon Data="{DynamicResource Ico.Eraser}" Size="17"/>
                     </ToggleButton>
                     <Border Width="1" Background="#1FFFFFFF" Margin="5,8"/>
                     <!-- Толщина линии: кнопка по кругу меняет три значения, а сама точка
                          показывает выбранное — отдельная подпись не нужна. -->
-                    <Button x:Name="ThicknessBtn" Style="{StaticResource ActionButton}" ToolTip="Толщина линии">
+                    <Button x:Name="ThicknessBtn" Style="{StaticResource ActionButton}" ToolTip="{l:Tr 'Толщина линии', 'Line width'}">
                         <Ellipse x:Name="ThicknessDot" Width="7" Height="7" Fill="#A3A8B2"/>
                     </Button>
 
@@ -123,7 +124,7 @@
                          места, чем все инструменты вместе, и панель переставала влезать
                          над узким выделением. Кнопка сама показывает текущий цвет, а по
                          клику раскрывается палитра вместе с пипеткой. -->
-                    <ToggleButton x:Name="ColorBtn" Style="{StaticResource ToolButton}" ToolTip="Цвет и пипетка">
+                    <ToggleButton x:Name="ColorBtn" Style="{StaticResource ToolButton}" ToolTip="{l:Tr 'Цвет и пипетка', 'Color and eyedropper'}">
                         <Grid>
                             <Ellipse x:Name="ColorDot" Width="17" Height="17" Fill="#E03B3B"/>
                             <Ellipse Width="17" Height="17" Stroke="#55FFFFFF" StrokeThickness="1"/>
@@ -131,11 +132,11 @@
                     </ToggleButton>
 
                     <Border Width="1" Background="#1FFFFFFF" Margin="5,8"/>
-                    <Button x:Name="UndoBtn" Style="{StaticResource ActionButton}" ToolTip="Убрать последнее (Ctrl+Z)">
+                    <Button x:Name="UndoBtn" Style="{StaticResource ActionButton}" ToolTip="{l:Tr 'Убрать последнее (Ctrl+Z)', 'Undo (Ctrl+Z)'}">
                         <c:Icon Data="{DynamicResource Ico.Undo}" Size="17"/>
                     </Button>
                     <!-- Та же стрелка зеркально: отдельной иконки «вернуть» в наборе нет -->
-                    <Button x:Name="RedoBtn" Style="{StaticResource ActionButton}" ToolTip="Вернуть отменённое (Ctrl+Y)">
+                    <Button x:Name="RedoBtn" Style="{StaticResource ActionButton}" ToolTip="{l:Tr 'Вернуть отменённое (Ctrl+Y)', 'Redo (Ctrl+Y)'}">
                         <c:Icon Data="{DynamicResource Ico.Undo}" Size="17">
                             <c:Icon.LayoutTransform>
                                 <ScaleTransform ScaleX="-1"/>
@@ -144,13 +145,13 @@
                     </Button>
 
                     <Border Width="1" Background="#1FFFFFFF" Margin="5,8"/>
-                    <Button x:Name="CopyBtn" Style="{StaticResource ActionButton}" ToolTip="В буфер обмена (Ctrl+C)">
+                    <Button x:Name="CopyBtn" Style="{StaticResource ActionButton}" ToolTip="{l:Tr 'В буфер обмена (Ctrl+C)', 'Copy (Ctrl+C)'}">
                         <c:Icon Data="{DynamicResource Ico.Copy}" Size="17"/>
                     </Button>
-                    <Button x:Name="SaveBtn" Style="{StaticResource ActionButton}" ToolTip="Сохранить в папку (Ctrl+S)">
+                    <Button x:Name="SaveBtn" Style="{StaticResource ActionButton}" ToolTip="{l:Tr 'Сохранить в папку (Ctrl+S)', 'Save to folder (Ctrl+S)'}">
                         <c:Icon Data="{DynamicResource Ico.Save}" Size="17" Foreground="#32D74B"/>
                     </Button>
-                    <Button x:Name="CloseBtn" Style="{StaticResource ActionButton}" ToolTip="Отмена (Esc)">
+                    <Button x:Name="CloseBtn" Style="{StaticResource ActionButton}" ToolTip="{l:Tr 'Отмена (Esc)', 'Cancel (Esc)'}">
                         <c:Icon Data="{DynamicResource Ico.X}" Size="17"/>
                     </Button>
                 </StackPanel>
@@ -174,7 +175,7 @@
                     <Border Width="1" Background="#1FFFFFFF" Margin="5,4"/>
                     <!-- Пипетка живёт здесь же: она про цвет, а не про рисование -->
                     <ToggleButton x:Name="EyedropperBtn" Style="{StaticResource ToolButton}"
-                                  ToolTip="Пипетка: взять цвет с кадра (I)">
+                                  ToolTip="{l:Tr 'Пипетка: взять цвет с кадра (I)', 'Pick a color from the frame (I)'}">
                         <c:Icon x:Name="EyedropperIcon" Data="{StaticResource Ico.Eyedropper}" Size="17"/>
                     </ToggleButton>
                 </StackPanel>
@@ -201,7 +202,7 @@
                 BorderBrush="#1FFFFFFF" BorderThickness="1"
                 Visibility="{Binding Visibility, ElementName=Hint}">
             <TextBlock x:Name="Hint" Foreground="#E8E8ED" FontSize="13"
-                       Text="Протяни область мышью. Ctrl выделяет окно целиком, Esc отменяет"/>
+                       Text="{l:Tr 'Протяни область мышью. Ctrl выделяет окно целиком, Esc отменяет', 'Drag to select a region. Ctrl selects an entire window. Esc cancels.'}"/>
         </Border>
     </Grid>
 </Window>

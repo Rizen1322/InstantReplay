@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
@@ -14,15 +15,15 @@ namespace Aura.Views;
 /// </summary>
 public static class Dialogs
 {
-    public static bool Ask(string title, string message, string okText = "Ок") =>
-        Show(title, message, okText, cancel: true, input: null) is not null;
+    public static bool Ask(string title, string message, string? okText = null) =>
+        Show(title, message, okText ?? Loc.Text("Ок", "OK"), cancel: true, input: null) is not null;
 
     public static void Say(string title, string message) =>
-        Show(title, message, "Понятно", cancel: false, input: null);
+        Show(title, message, Loc.Text("Понятно", "Got it"), cancel: false, input: null);
 
     /// <summary>Ввод строки. null — отменили.</summary>
-    public static string? Prompt(string title, string initial, string okText = "Готово") =>
-        Show(title, null, okText, cancel: true, input: initial);
+    public static string? Prompt(string title, string initial, string? okText = null) =>
+        Show(title, null, okText ?? Loc.Text("Готово", "Done"), cancel: true, input: initial);
 
     /// <summary>
     /// «Что нового» после обновления. Собирается теми же ресурсами темы, что и
@@ -86,7 +87,7 @@ public static class Dialogs
         });
         metaRow.Children.Add(new TextBlock
         {
-            Text = entries.Count > 5 ? "История обновлений" : "Что нового",
+            Text = entries.Count > 5 ? Loc.Text("История обновлений", "Update history") : Loc.Text("Что нового", "What’s new"),
             FontSize = 12,
             FontWeight = FontWeights.Medium,
             Foreground = (Brush)app.FindResource("Tx3Brush"),
@@ -115,7 +116,7 @@ public static class Dialogs
             Width = 30,
             Height = 30,
             Padding = new Thickness(0),
-            ToolTip = "Закрыть (Esc)",
+            ToolTip = Loc.Text("Закрыть (Esc)", "Close (Esc)"),
             VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(10, -4, -4, 0)
         };
@@ -224,14 +225,14 @@ public static class Dialogs
 
         var hintText = new TextBlock
         {
-            Text = entries.Count == 1 ? "Esc — закрыть" : $"Версий в списке: {entries.Count} · Esc — закрыть",
+            Text = entries.Count == 1 ? Loc.Text("Esc — закрыть", "Esc to close") : (Loc.English ? $"{entries.Count} versions · Esc to close" : $"Версий в списке: {entries.Count} · Esc — закрыть"),
             FontSize = 12,
             Foreground = (Brush)app.FindResource("Tx3Brush"),
             VerticalAlignment = VerticalAlignment.Center
         };
         var okButton = new Button
         {
-            Content = "Отлично",
+            Content = Loc.Text("Отлично", "Great"),
             Style = (Style)app.FindResource("BtnPri"),
             MinWidth = 132,
             Height = 36,
@@ -430,7 +431,7 @@ public static class Dialogs
         string? result = null;
         if (cancel)
         {
-            var cancelButton = new Button { Content = "Отмена", Margin = new Thickness(0, 0, 8, 0) };
+            var cancelButton = new Button { Content = Loc.Text("Отмена", "Cancel"), Margin = new Thickness(0, 0, 8, 0) };
             cancelButton.Click += (_, _) => window.Close();
             buttons.Children.Add(cancelButton);
         }

@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 namespace Aura.Core.Tools;
 
 public sealed record VideoSegment(string Path, TimeSpan Start, TimeSpan End, int AudioTrack = -1)
@@ -14,22 +15,22 @@ public sealed record VideoSegment(string Path, TimeSpan Start, TimeSpan End, int
 
     public void Validate()
     {
-        if (string.IsNullOrWhiteSpace(Path)) throw new ArgumentException("Не указан видеофайл.");
+        if (string.IsNullOrWhiteSpace(Path)) throw new ArgumentException(Loc.Text("Не указан видеофайл.", "No video file specified."));
         if (Start < TimeSpan.Zero || Duration < TimeSpan.FromMilliseconds(50))
-            throw new ArgumentException("Фрагмент должен быть не короче 0,05 секунды.");
+            throw new ArgumentException(Loc.Text("Фрагмент должен быть не короче 0,05 секунды.", "A segment must be at least 0.05 seconds long."));
         if (Gap < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(Gap));
         if (AudioTrack < -1) throw new ArgumentOutOfRangeException(nameof(AudioTrack));
         foreach (var audio in AudioEvents)
             if (audio.Track < 0 || audio.Start < TimeSpan.Zero || audio.End <= audio.Start ||
                 audio.Position < TimeSpan.Zero || audio.SourcePath is not null && string.IsNullOrWhiteSpace(audio.SourcePath) ||
                 !double.IsFinite(audio.Volume) || audio.Volume is < 0 or > 1)
-                throw new ArgumentException("Недопустимый звуковой фрагмент.");
+                throw new ArgumentException(Loc.Text("Недопустимый звуковой фрагмент.", "Invalid audio segment."));
         foreach (var track in AudioEvents.Where(a => a.Position is null).GroupBy(a => a.Track))
         {
             TimeSpan end = TimeSpan.Zero;
             foreach (var audio in track.OrderBy(a => a.Start))
             {
-                if (audio.Start < end) throw new ArgumentException("Звуковые фрагменты одной дорожки перекрываются.");
+                if (audio.Start < end) throw new ArgumentException(Loc.Text("Звуковые фрагменты одной дорожки перекрываются.", "Audio segments overlap on the same track."));
                 end = audio.End;
             }
         }
@@ -48,7 +49,7 @@ public sealed record VideoSegment(string Path, TimeSpan Start, TimeSpan End, int
             if (segment.End - end >= TimeSpan.FromMilliseconds(50))
                 kept.Add(keptLeft ? segment with { Id = Guid.NewGuid(), Start = end, Gap = TimeSpan.Zero } : segment with { Start = end });
         }
-        if (kept.Count == 0) throw new InvalidOperationException("Нельзя удалить весь ролик. Оставьте хотя бы один фрагмент.");
+        if (kept.Count == 0) throw new InvalidOperationException(Loc.Text("Нельзя удалить весь ролик. Оставьте хотя бы один фрагмент.", "Keep at least one segment in the video."));
         return kept;
     }
 }
@@ -96,7 +97,7 @@ internal sealed class VideoMontage
 
 public static class VideoFiles
 {
-    public const string Filter = "Видео|*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v;*.wmv;*.ts;*.mts;*.m2ts|Все файлы|*.*";
+    public static string Filter => Loc.Text("Видео|*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v;*.wmv;*.ts;*.mts;*.m2ts|Все файлы|*.*", "Video|*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v;*.wmv;*.ts;*.mts;*.m2ts|All files|*.*");
     public static bool IsVideo(string path) => System.IO.Path.GetExtension(path).ToLowerInvariant() is
         ".mp4" or ".mkv" or ".mov" or ".webm" or ".avi" or ".m4v" or ".wmv" or ".ts" or ".mts" or ".m2ts";
 }

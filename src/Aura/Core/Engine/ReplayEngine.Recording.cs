@@ -91,7 +91,7 @@ public sealed partial class ReplayEngine
         {
             StartRecordingLocked();
             if (_continuousRecordingRequested && (_recorder is null || _recorderDetached))
-                RecordingResumeFailedLocked("кодировщик не готов");
+                RecordingResumeFailedLocked(Loc.Text("кодировщик не готов", "encoder is not ready"));
         }
         catch (Exception ex) { RecordingResumeFailedLocked(ex.Message); }
     }
@@ -108,7 +108,7 @@ public sealed partial class ReplayEngine
             if (_state is not (EngineState.Stopped or EngineState.CaptureBlocked)) StopLocked();
         }
         Log.Warn("Recorder", $"Запись в файл не продолжена: {reason}");
-        Warning?.Invoke($"Запись в файл остановлена: {reason}");
+        Warning?.Invoke((Loc.English ? $"Recording stopped: {reason}" : $"Запись в файл остановлена: {reason}"));
     }
 
     /// <summary>Обработчик кадров энкодера, через который пишет текущая запись.</summary>
@@ -203,7 +203,7 @@ public sealed partial class ReplayEngine
             if (_continuousRecordingRequested)
             {
                 StartRecordingLocked();
-                if (_recorder is null) failure = "кодировщик не готов";
+                if (_recorder is null) failure = Loc.Text("кодировщик не готов", "encoder is not ready");
             }
         }
         catch (Exception ex) { failure = ex.Message; }
@@ -231,7 +231,7 @@ public sealed partial class ReplayEngine
         // Места нет — запись не начинаем: файл оборвался бы через пару минут.
         DiskSpace.Require(s.SaveRootPath,
                           Math.Max(DiskSpace.RecordingMinimumBytes, s.BitrateBps / 8 * 120),
-                          "записи в файл");
+                          Loc.Text("записи в файл", "recording"));
 
         string game = GameDetector.DetectForegroundGame();
         // Описание видеодорожки собирается на первом ключевом кадре записи: к нему
@@ -397,7 +397,7 @@ public sealed partial class ReplayEngine
                     // человек должен узнать, почему файл короче.
                     if (result.Error is { } error) Warning?.Invoke(error);
                 }
-                else SaveFailed?.Invoke(result.Error ?? "запись не закрылась");
+                else SaveFailed?.Invoke(result.Error ?? Loc.Text("запись не закрылась", "could not finalize the recording"));
             }
             catch (Exception ex)
             {

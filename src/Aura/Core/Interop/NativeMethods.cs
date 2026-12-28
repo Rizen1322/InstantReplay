@@ -223,6 +223,9 @@ internal static partial class NativeMethods
 
     [LibraryImport("user32.dll", SetLastError = true)]
     internal static partial int GetWindowLongW(IntPtr hWnd, int nIndex);
+    [LibraryImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool SetWindowDisplayAffinity(IntPtr hWnd, uint affinity);
+    internal const uint WDA_EXCLUDEFROMCAPTURE = 0x11;
     [LibraryImport("user32.dll", SetLastError = true)]
     internal static partial int SetWindowLongW(IntPtr hWnd, int nIndex, int dwNewLong);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]

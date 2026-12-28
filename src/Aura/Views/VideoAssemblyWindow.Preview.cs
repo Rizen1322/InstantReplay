@@ -1,3 +1,4 @@
+using Aura.Core.Settings;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -95,11 +96,11 @@ public partial class VideoAssemblyWindow
                     EnableMouseInput = false
                 };
                 // Mute before Play is not reliable: discard this player's audio output entirely.
-                if (!_assemblyPlayer.SetAudioOutput("adummy")) throw new InvalidOperationException("Не удалось отключить звук видеоплеера.");
+                if (!_assemblyPlayer.SetAudioOutput("adummy")) throw new InvalidOperationException(Loc.Text("Не удалось отключить звук видеоплеера.", "Could not mute video player."));
                 _assemblyPlayer.EndReached += (_, _) => Dispatcher.BeginInvoke(() =>
                 { if (_assemblyPlayer?.State == VLCState.Ended) AdvanceAssembly(); });
                 _assemblyPlayer.EncounteredError += (_, _) => Dispatcher.BeginInvoke(() =>
-                { _wantAssemblyPlaying = false; Status.Text = "Не удалось показать видео. Выберите другой клип или попробуйте сохранить ролик."; });
+                { _wantAssemblyPlaying = false; Status.Text = Loc.Text("Не удалось показать видео. Выберите другой клип или попробуйте сохранить ролик.", "Could not display video. Select a different clip or try saving the video."); });
                 AssemblyPreview.MediaPlayer = _assemblyPlayer;
                 _assemblyTimer.Start();
                 if (Segments.SelectedIndex < 0 && _segments.Count > 0) Segments.SelectedIndex = 0;
@@ -144,8 +145,8 @@ public partial class VideoAssemblyWindow
             TrimStart.Maximum = TrimEnd.Maximum = info.Duration.TotalSeconds;
             TrimStart.Value = part.Start.TotalSeconds; TrimEnd.Value = part.End.TotalSeconds;
             ClipAudio.Items.Clear();
-            ClipAudio.Items.Add(info.AudioTracks == 0 ? "Без звука" : "Все дорожки");
-            for (int i = 0; i < info.AudioTracks; i++) ClipAudio.Items.Add("Дорожка " + (i + 1));
+            ClipAudio.Items.Add(info.AudioTracks == 0 ? Loc.Text("Без звука", "No audio") : Loc.Text("Все дорожки", "All tracks"));
+            for (int i = 0; i < info.AudioTracks; i++) ClipAudio.Items.Add(Loc.Text("Дорожка ", "Track ") + (i + 1));
             ClipAudio.SelectedIndex = info.AudioTracks == 0 ? 0 : part.AudioTrack + 1;
             ClipAudio.IsEnabled = info.AudioTracks > 1;
             ClipAudio.Visibility = part.AudioTrack >= 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -210,7 +211,7 @@ public partial class VideoAssemblyWindow
             if (!played)
             {
                 if (!ReferenceEquals(_assemblyMedia, media)) media.Dispose();
-                throw new InvalidOperationException("Не удалось открыть видео для предпросмотра.");
+                throw new InvalidOperationException(Loc.Text("Не удалось открыть видео для предпросмотра.", "Could not open video for preview."));
             }
             if (_lifetime.IsCancellationRequested || revision != _assemblyLoadRevision)
             {
@@ -335,7 +336,7 @@ public partial class VideoAssemblyWindow
             if (_assemblyPlayer.VoutCount == 0 || time < _previewStart - 0.08)
             {
                 if (Environment.TickCount64 - _assemblyLoadStarted > 8000)
-                { _waitingAssemblyFrame = _wantAssemblyPlaying = false; _assemblyPlayer.SetPause(true); Status.Text = "Предпросмотр не отдал кадр. Попробуйте выбрать клип ещё раз."; }
+                { _waitingAssemblyFrame = _wantAssemblyPlaying = false; _assemblyPlayer.SetPause(true); Status.Text = Loc.Text("Предпросмотр не отдал кадр. Попробуйте выбрать клип ещё раз.", "Preview frame missing. Select the clip again."); }
                 return;
             }
             _waitingAssemblyFrame = false;
@@ -373,7 +374,7 @@ public partial class VideoAssemblyWindow
             if (_wantAssemblyPlaying) FollowTimelinePosition(global);
             PreviewTime.Text = $"{Clock(global)} / {Clock(AssemblyPosition.Maximum)}";
         }
-        PlayAssembly.Content = _wantAssemblyPlaying ? "Ⅱ Пауза" : "▶ Смотреть ролик";
+        PlayAssembly.Content = _wantAssemblyPlaying ? Loc.Text("Ⅱ Пауза", "Ⅱ Pause") : Loc.Text("▶ Смотреть ролик", "▶ Play video");
     }
 
     private void AdvanceAssembly()
@@ -405,7 +406,7 @@ public partial class VideoAssemblyWindow
             }
             _wantAssemblyPlaying = false;
             _assemblyPlayer?.SetPause(true);
-            PlayAssembly.Content = "▶ Смотреть ролик";
+            PlayAssembly.Content = Loc.Text("▶ Смотреть ролик", "▶ Play video");
         }
     }
 
@@ -496,7 +497,7 @@ public partial class VideoAssemblyWindow
             else if (_tailPosition is null) _assemblyPlayer.SetPause(false);
         }
         else _assemblyPlayer.SetPause(true);
-        PlayAssembly.Content = _wantAssemblyPlaying ? "Ⅱ Пауза" : "▶ Смотреть ролик";
+        PlayAssembly.Content = _wantAssemblyPlaying ? Loc.Text("Ⅱ Пауза", "Ⅱ Pause") : Loc.Text("▶ Смотреть ролик", "▶ Play video");
         SyncPreviewAudio(CurrentSourceSeconds, seek: _wantAssemblyPlaying);
     }
     private void ToStart_Click(object sender, RoutedEventArgs e) => SeekAssembly(0);
@@ -532,7 +533,7 @@ public partial class VideoAssemblyWindow
             var audio = detached.AudioEvents[eventIndex];
             TimeSpan at = audio.Start + TimeSpan.FromSeconds(Timeline.Position) - audio.Position!.Value;
             if (at - audio.Start < TimeSpan.FromMilliseconds(50) || audio.End - at < TimeSpan.FromMilliseconds(50))
-            { Status.Text = "Поставьте курсор внутри выбранного звукового фрагмента."; return; }
+            { Status.Text = Loc.Text("Поставьте курсор внутри выбранного звукового фрагмента.", "Position the playhead inside the selected audio segment."); return; }
             RememberAssembly();
             var events = detached.AudioEvents.ToList();
             events[eventIndex] = audio with { End = at };
@@ -554,7 +555,7 @@ public partial class VideoAssemblyWindow
         {
             if (Timeline.SelectedAudioTrack >= SourceAudioTracks(part.Path)) return;
             var split = AssemblyAudio.Split(part, Timeline.SelectedAudioTrack, TimeSpan.FromSeconds(seconds));
-            if (split == part) { Status.Text = "Поставьте курсор внутри звукового фрагмента."; return; }
+            if (split == part) { Status.Text = Loc.Text("Поставьте курсор внутри звукового фрагмента.", "Position the playhead inside the audio segment."); return; }
             RememberAssembly();
             int selected = Segments.SelectedIndex;
             _changingAssembly = true; _segments[selected] = split; Segments.SelectedIndex = selected; _changingAssembly = false;
@@ -563,7 +564,7 @@ public partial class VideoAssemblyWindow
         }
         var at = TimeSpan.FromSeconds(seconds);
         if (at - part.Start < TimeSpan.FromMilliseconds(50) || part.End - at < TimeSpan.FromMilliseconds(50))
-        { Status.Text = "Поставьте позицию просмотра внутри клипа, чтобы разрезать его."; return; }
+        { Status.Text = Loc.Text("Поставьте позицию просмотра внутри клипа, чтобы разрезать его.", "Position the playhead inside the clip to split it."); return; }
         RememberAssembly();
         int index = Segments.SelectedIndex;
         _wantAssemblyPlaying = false;

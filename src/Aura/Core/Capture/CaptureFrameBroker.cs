@@ -146,7 +146,7 @@ internal sealed class CaptureFrameBroker<TSlot> : IDisposable where TSlot : clas
         return published;
     }
 
-    public bool TryLeaseLatest(long generation, out CaptureFrameLease<TSlot>? lease)
+    public bool TryLeaseLatest(long generation, out CaptureFrameLease<TSlot>? lease, bool newestOnly = false)
     {
         lock (_gate)
         {
@@ -157,7 +157,7 @@ internal sealed class CaptureFrameBroker<TSlot> : IDisposable where TSlot : clas
                 return false;
             }
 
-            return TryLeaseLocked(generation, long.MinValue, out lease);
+            return TryLeaseLocked(generation, newestOnly ? _nextReadySequence - 1 : long.MinValue, out lease);
         }
     }
 
@@ -289,7 +289,11 @@ internal sealed class CaptureFrameBroker<TSlot> : IDisposable where TSlot : clas
                 return;
             }
 
-            slot.State = SlotState.Free;
+            // При неподвижном рабочем столе WGC может больше не публиковать кадры.
+            // Сохраняем последний чистый фон для новых слоёв, пока не придёт следующий.
+            // Ready по-прежнему доступен для перезаписи, отдельной копии в VRAM нет.
+            slot.State = !_disposed && generation == _generation && slot.ReadySequence == _nextReadySequence
+                ? SlotState.Ready : SlotState.Free;
             dispose = TakeSlotForDisposalIfNeeded(slot);
         }
 

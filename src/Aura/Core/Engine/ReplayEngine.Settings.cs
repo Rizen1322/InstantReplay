@@ -145,7 +145,7 @@ public sealed partial class ReplayEngine
             catch (Exception ex)
             {
                 Log.Error("Engine", ex);
-                Warning?.Invoke($"Настройки не применились: {ex.Message}");
+                Warning?.Invoke((Loc.English ? $"Could not apply settings: {ex.Message}" : $"Настройки не применились: {ex.Message}"));
             }
         }
     }
@@ -181,8 +181,10 @@ public sealed partial class ReplayEngine
         {
             Log.Warn("Engine", $"Повтор {s.ReplayLengthSeconds} с не помещается в арену при " +
                                $"{s.BitrateMbps} Мбит/с — ограничен до {effective} с");
-            Warning?.Invoke($"Длина повтора ограничена до {TimeSpan.FromSeconds(effective):m\\:ss}: " +
-                            (onDisk ? "не хватает места под буфер" : "не хватает оперативной памяти"));
+            var limit = TimeSpan.FromSeconds(effective);
+            Warning?.Invoke(Loc.English
+                ? $"Replay limited to {limit:m\\:ss}: " + (onDisk ? "not enough disk space for the buffer" : "not enough RAM")
+                : $"Длина повтора ограничена до {limit:m\\:ss}: " + (onDisk ? "не хватает места под буфер" : "не хватает оперативной памяти"));
         }
         return effective;
     }
@@ -198,13 +200,13 @@ public sealed partial class ReplayEngine
     private void RequireDiskSpaceForReplay(AppSettings s)
     {
         DiskSpace.Require(s.SaveRootPath, DiskSpace.ReplayClipBytes(s.BitrateBps, s.ReplayLengthSeconds),
-                          "сохранения повтора");
+                          Loc.Text("сохранения повтора", "saving the replay"));
         if (UseDiskBuffer(s))
         {
             int seconds = Math.Min(s.ReplayLengthSeconds, ReplayVideoBuffer.MaximumDurationSeconds(s.BitrateBps, true));
             DiskSpace.Require(ReplayVideoBuffer.DiskDirectory,
                               ReplayVideoBuffer.AllocatedCapacityBytes(s.BitrateBps, seconds, onDisk: true),
-                              "буфера повтора на диске");
+                              Loc.Text("буфера повтора на диске", "the on-disk replay buffer"));
         }
     }
 

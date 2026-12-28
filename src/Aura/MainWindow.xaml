@@ -1,5 +1,6 @@
 <Window x:Class="Aura.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:l="clr-namespace:Aura.Core.Settings"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:c="clr-namespace:Aura.Controls"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
@@ -84,14 +85,14 @@
                 <!-- Состояние повтора. Нажатие включает и выключает повтор. Красная
                      точка — единственный «живой» индикатор в интерфейсе. -->
                 <Button x:Name="StatusChip" Grid.Column="1" Margin="36,0,0,0" Height="30" Padding="11,0,12,0"
-                        Click="Master_Click" ToolTip="Включить или выключить мгновенный повтор"
+                        Click="Master_Click" ToolTip="{l:Tr 'Включить или выключить мгновенный повтор', 'Toggle instant replay'}"
                         Background="{DynamicResource HoverBrush}" BorderBrush="{DynamicResource SepBrush}">
                     <StackPanel Orientation="Horizontal">
                         <Grid Width="8" Height="8" VerticalAlignment="Center">
                             <Ellipse x:Name="StatusHalo" Fill="{DynamicResource RecSoftBrush}" Margin="-3"/>
                             <Ellipse x:Name="StatusDot" Fill="{DynamicResource RecBrush}"/>
                         </Grid>
-                        <TextBlock x:Name="StatusText" Text="Повтор" FontSize="12" FontWeight="SemiBold"
+                        <TextBlock x:Name="StatusText" Text="{l:Tr 'Повтор', 'Replay'}" FontSize="12" FontWeight="SemiBold"
                                    Margin="9,0,0,0" VerticalAlignment="Center"/>
                         <TextBlock x:Name="StatusTime" Text="0:00" FontSize="12" FontWeight="SemiBold"
                                    FontFamily="{DynamicResource DispFont}" Margin="8,0,0,0" VerticalAlignment="Center"/>
@@ -101,10 +102,10 @@
                 <!-- Идёт запись в файл: отдельная красная плашка со временем записи -->
                 <Border x:Name="RecChip" Grid.Column="2" HorizontalAlignment="Left" Margin="8,0,0,0" Height="30"
                         CornerRadius="8" Background="{DynamicResource RecBrush}" Padding="11,0,12,0"
-                        Visibility="Collapsed" ToolTip="Идёт запись в файл">
+                        Visibility="Collapsed" ToolTip="{l:Tr 'Идёт запись в файл', 'Recording to file'}">
                     <StackPanel Orientation="Horizontal">
                         <Ellipse Width="8" Height="8" Fill="White" VerticalAlignment="Center"/>
-                        <TextBlock Text="Запись" FontSize="12" FontWeight="SemiBold" Foreground="White"
+                        <TextBlock Text="{l:Tr 'Запись', 'Recording'}" FontSize="12" FontWeight="SemiBold" Foreground="White"
                                    Margin="8,0,0,0" VerticalAlignment="Center"/>
                         <TextBlock x:Name="RecTime" Text="0:00" FontSize="12" FontWeight="SemiBold" Foreground="White"
                                    FontFamily="{DynamicResource DispFont}" Margin="8,0,0,0" VerticalAlignment="Center"/>
@@ -119,13 +120,13 @@
                             VerticalAlignment="Center" Margin="0,0,10,0"/>
 
                 <StackPanel Grid.Column="4" Orientation="Horizontal">
-                    <Button Style="{StaticResource WindowButton}" Click="Minimize_Click" ToolTip="Свернуть">
+                    <Button Style="{StaticResource WindowButton}" Click="Minimize_Click" ToolTip="{l:Tr 'Свернуть', 'Minimize'}">
                         <c:Icon Data="{DynamicResource Ico.Min}" Size="11" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
                     </Button>
-                    <Button Style="{StaticResource WindowButton}" Click="Maximize_Click" ToolTip="Развернуть">
+                    <Button Style="{StaticResource WindowButton}" Click="Maximize_Click" ToolTip="{l:Tr 'Развернуть', 'Maximize'}">
                         <c:Icon Data="{DynamicResource Ico.Max}" Size="11" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
                     </Button>
-                    <Button Style="{StaticResource WindowCloseButton}" Click="Close_Click" ToolTip="Свернуть в трей">
+                    <Button Style="{StaticResource WindowCloseButton}" Click="Close_Click" ToolTip="{l:Tr 'Свернуть в трей', 'Minimize to tray'}">
                         <c:Icon Data="{DynamicResource Ico.X}" Size="11" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
                     </Button>
                 </StackPanel>
@@ -151,8 +152,8 @@
                                             VerticalAlignment="Center"/>
                                     <StackPanel Margin="9,0,0,0" VerticalAlignment="Center"
                                                 Visibility="{Binding IsCompact, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource Hide}}">
-                                        <TextBlock x:Name="UpdateTitle" FontSize="12" FontWeight="SemiBold" Text="Есть обновление"/>
-                                        <TextBlock Text="Нажми, чтобы поставить" FontSize="11" Foreground="{DynamicResource Tx2Brush}"/>
+                                        <TextBlock x:Name="UpdateTitle" FontSize="12" FontWeight="SemiBold" Text="{l:Tr 'Есть обновление', 'Update available'}"/>
+                                        <TextBlock Text="{l:Tr 'Нажми, чтобы поставить', 'Click to install'}" FontSize="11" Foreground="{DynamicResource Tx2Brush}"/>
                                     </StackPanel>
                                 </StackPanel>
                             </Border>
@@ -161,7 +162,7 @@
                         <Border BorderBrush="{DynamicResource SepBrush}" BorderThickness="0,1,0,0" Padding="10,12,10,0"
                                 Visibility="{Binding IsCompact, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource Hide}}">
                             <StackPanel>
-                                <TextBlock x:Name="DiskFree" FontSize="12" Foreground="{DynamicResource Tx3Brush}" Text="Диск: считаю…"/>
+                                <TextBlock x:Name="DiskFree" FontSize="12" Foreground="{DynamicResource Tx3Brush}" Text="{l:Tr 'Диск: считаю…', 'Disk · checking…'}"/>
                                 <TextBlock x:Name="DiskUsed" FontSize="12" Foreground="{DynamicResource Tx3Brush}" Margin="0,3,0,0"/>
                             </StackPanel>
                         </Border>
@@ -173,7 +174,8 @@
                          лежит под пунктами и переезжает между ними. Плашек было две
                          (по одной на группу), и при переходе между группами обе могли
                          остаться видимыми: подсвечивались два раздела разом. -->
-                    <Grid x:Name="NavArea" DockPanel.Dock="Top">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <Grid x:Name="NavArea" VerticalAlignment="Top">
                         <Border x:Name="Indicator" Height="36" CornerRadius="8" VerticalAlignment="Top"
                                 Background="{DynamicResource PressBrush}" Opacity="0">
                             <Border.RenderTransform><TranslateTransform x:Name="IndicatorShift"/></Border.RenderTransform>
@@ -184,70 +186,74 @@
 
                         <StackPanel>
                             <StackPanel x:Name="Nav1">
-                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="overview" IsChecked="True" Click="Nav_Click" ToolTip="Повтор">
+                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="overview" IsChecked="True" Click="Nav_Click" ToolTip="{l:Tr 'Повтор', 'Replay'}">
                                     <StackPanel Orientation="Horizontal">
                                         <c:Icon Style="{StaticResource NavIcon}" Data="{DynamicResource Ico.Target}"/>
-                                        <TextBlock Style="{StaticResource NavLabel}" Text="Повтор"/>
+                                        <TextBlock Style="{StaticResource NavLabel}" Text="{l:Tr 'Повтор', 'Replay'}"/>
                                     </StackPanel>
                                 </RadioButton>
-                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="clips" Click="Nav_Click" ToolTip="Клипы">
+                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="clips" Click="Nav_Click" ToolTip="{l:Tr 'Клипы', 'Clips'}">
                                     <Grid>
                                         <StackPanel Orientation="Horizontal">
                                             <c:Icon Style="{StaticResource NavIcon}" Data="{DynamicResource Ico.Clips}"/>
-                                            <TextBlock Style="{StaticResource NavLabel}" Text="Клипы"/>
+                                            <TextBlock Style="{StaticResource NavLabel}" Text="{l:Tr 'Клипы', 'Clips'}"/>
                                         </StackPanel>
                                     </Grid>
                                 </RadioButton>
                             </StackPanel>
 
-                            <TextBlock Text="Настройка" FontSize="11" Foreground="{DynamicResource Tx3Brush}" Margin="10,14,10,6"
+                            <TextBlock Text="{l:Tr 'Настройка', 'Settings'}" FontSize="11" Foreground="{DynamicResource Tx3Brush}" Margin="10,14,10,6"
                                        Visibility="{Binding IsCompact, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource Hide}}"/>
                             <Border Height="1" Background="{DynamicResource SepBrush}" Margin="8,10,8,9"
                                     Visibility="{Binding IsCompact, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource Show}}"/>
 
                             <StackPanel x:Name="Nav2">
-                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="capture" Click="Nav_Click" ToolTip="Видео">
+                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="capture" Click="Nav_Click" ToolTip="{l:Tr 'Видео', 'Video'}">
                                     <StackPanel Orientation="Horizontal">
                                         <c:Icon Style="{StaticResource NavIcon}" Data="{DynamicResource Ico.Video}"/>
-                                        <TextBlock Style="{StaticResource NavLabel}" Text="Видео"/>
+                                        <TextBlock Style="{StaticResource NavLabel}" Text="{l:Tr 'Видео', 'Video'}"/>
                                     </StackPanel>
                                 </RadioButton>
-                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="audio" Click="Nav_Click" ToolTip="Звук">
+                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="audio" Click="Nav_Click" ToolTip="{l:Tr 'Звук', 'Audio'}">
                                     <StackPanel Orientation="Horizontal">
                                         <c:Icon Style="{StaticResource NavIcon}" Data="{DynamicResource Ico.Wave}"/>
-                                        <TextBlock Style="{StaticResource NavLabel}" Text="Звук"/>
+                                        <TextBlock Style="{StaticResource NavLabel}" Text="{l:Tr 'Звук', 'Audio'}"/>
                                     </StackPanel>
                                 </RadioButton>
-                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="keys" Click="Nav_Click" ToolTip="Клавиши">
+                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="keys" Click="Nav_Click" ToolTip="{l:Tr 'Клавиши', 'Hotkeys'}">
                                     <StackPanel Orientation="Horizontal">
                                         <c:Icon Style="{StaticResource NavIcon}" Data="{DynamicResource Ico.Keys}"/>
-                                        <TextBlock Style="{StaticResource NavLabel}" Text="Клавиши"/>
+                                        <TextBlock Style="{StaticResource NavLabel}" Text="{l:Tr 'Клавиши', 'Hotkeys'}"/>
                                     </StackPanel>
                                 </RadioButton>
-                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="files" Click="Nav_Click" ToolTip="Файлы">
+                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="plugins" Click="Nav_Click" ToolTip="{l:Tr 'Плагины', 'Plugins'}">
+                                    <StackPanel Orientation="Horizontal">
+                                        <c:Icon Style="{StaticResource NavIcon}" Data="{DynamicResource Ico.Box}"/>
+                                        <TextBlock Style="{StaticResource NavLabel}" Text="{l:Tr 'Плагины', 'Plugins'}"/>
+                                    </StackPanel>
+                                </RadioButton>
+                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="files" Click="Nav_Click" ToolTip="{l:Tr 'Файлы', 'Files'}">
                                     <StackPanel Orientation="Horizontal">
                                         <c:Icon Style="{StaticResource NavIcon}" Data="{DynamicResource Ico.Folder}"/>
-                                        <TextBlock Style="{StaticResource NavLabel}" Text="Файлы"/>
+                                        <TextBlock Style="{StaticResource NavLabel}" Text="{l:Tr 'Файлы', 'Files'}"/>
                                     </StackPanel>
                                 </RadioButton>
-                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="app" Click="Nav_Click" ToolTip="Приложение">
+                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="app" Click="Nav_Click" ToolTip="{l:Tr 'Приложение', 'App'}">
                                     <StackPanel Orientation="Horizontal">
                                         <c:Icon Style="{StaticResource NavIcon}" Data="{DynamicResource Ico.Window}"/>
-                                        <TextBlock Style="{StaticResource NavLabel}" Text="Приложение"/>
+                                        <TextBlock Style="{StaticResource NavLabel}" Text="{l:Tr 'Приложение', 'App'}"/>
                                     </StackPanel>
                                 </RadioButton>
-                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="system" Click="Nav_Click" ToolTip="Система">
+                                <RadioButton Style="{StaticResource SideNavButton}" GroupName="Nav" Tag="system" Click="Nav_Click" ToolTip="{l:Tr 'Система', 'System'}">
                                     <StackPanel Orientation="Horizontal">
                                         <c:Icon Style="{StaticResource NavIcon}" Data="{DynamicResource Ico.Chip}"/>
-                                        <TextBlock Style="{StaticResource NavLabel}" Text="Система"/>
+                                        <TextBlock Style="{StaticResource NavLabel}" Text="{l:Tr 'Система', 'System'}"/>
                                     </StackPanel>
                                 </RadioButton>
                             </StackPanel>
                         </StackPanel>
                     </Grid>
-
-                    <!-- заполнитель, чтобы DockPanel растянул колонку -->
-                    <Grid/>
+                    </ScrollViewer>
                 </DockPanel>
             </Border>
 
@@ -279,9 +285,9 @@
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock x:Name="ApplyText" VerticalAlignment="Center" FontSize="12.5"
                                Foreground="{DynamicResource Tx2Brush}"/>
-                    <Button x:Name="ApplyRevert" Content="Отменить" Height="36" Margin="14,0,4,0"
+                    <Button x:Name="ApplyRevert" Content="{l:Tr 'Отменить', 'Discard'}" Height="36" Margin="14,0,4,0"
                             Style="{StaticResource BtnPlain}" Click="ApplyRevert_Click"/>
-                    <Button x:Name="ApplyOk" Content="Применить" Height="36"
+                    <Button x:Name="ApplyOk" Content="{l:Tr 'Применить', 'Apply'}" Height="36"
                             Style="{StaticResource BtnPri}" Click="ApplyOk_Click"/>
                 </StackPanel>
             </Border>

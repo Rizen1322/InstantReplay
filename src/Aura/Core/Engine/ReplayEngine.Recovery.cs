@@ -116,7 +116,7 @@ public sealed partial class ReplayEngine
                 catch (Exception ex)
                 {
                     Log.Error("Engine", $"Автовосстановление отменено: конвейер не остановился ({ex.Message})");
-                    Warning?.Invoke("Не удалось безопасно перезапустить захват");
+                    Warning?.Invoke(Loc.Text("Не удалось безопасно перезапустить захват", "Could not restart capture safely"));
                     return;
                 }
 
@@ -208,7 +208,7 @@ public sealed partial class ReplayEngine
                         // О восстановлении говорим, только если оно было заметным: не с
                         // первой попытки. Обычная смена режима при альт-табе чинится с
                         // первой, и сообщать о ней значило бы сообщать о каждом альт-табе.
-                        if (attempt > 1) Warning?.Invoke("Запись восстановлена");
+                        if (attempt > 1) Warning?.Invoke(Loc.Text("Запись восстановлена", "Recording resumed"));
                         return;
                     }
                     catch (OperationCanceledException) when (_stopRequested)
@@ -262,7 +262,7 @@ public sealed partial class ReplayEngine
         if (Interlocked.Exchange(ref _captureBlockedNotified, 1) != 0) return;
         Log.Warn("Engine", "Захват переведён в терминальную блокировку; накопленный RAM-повтор сохранён, " +
                            "автоматическое восстановление не повторяется до перезапуска Aura");
-        Warning?.Invoke("Захват не восстановился. Накопленный повтор можно сохранить. " +
-                        "Для продолжения перезапустите Aura.");
+        Warning?.Invoke(Loc.Text("Захват не восстановился. Накопленный повтор можно сохранить. " +
+                        "Для продолжения перезапустите Aura.", "Capture failed to recover. You can save the buffered replay. Restart Aura to continue."));
     }
 }

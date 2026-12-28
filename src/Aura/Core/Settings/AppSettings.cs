@@ -38,7 +38,7 @@ public enum NotificationPosition { TopLeft, TopRight, BottomLeft, BottomRight, T
 /// и при загрузке она превращается в тёмную.
 /// </summary>
 public enum AppTheme { Dark, Light, System, Deep }
-public enum AppLanguage { Ru, En }
+public enum AppLanguage { Ru, En, System }
 public enum SaveSound { None, Classic, Soft, Custom, Glass, Drop }
 
 /// <summary>
@@ -61,6 +61,7 @@ public sealed class AppSettings
     // ---------- Видео ----------
     /// <summary>Высота кадра: 720/1080/1440/2160. Ширина считается по аспекту монитора.</summary>
     public int VerticalResolution { get; set; } = 1080;
+    public const int MinFps = 15, MaxFps = 240;
     public int Fps { get; set; } = 60;
     /// <summary>
     /// Битрейт в Мбит/с (ползунок 4..150). 20 — набор «Обычный» для HEVC 1080p60,
@@ -227,7 +228,7 @@ public sealed class AppSettings
     /// <summary>Ширина боковой колонки в пикселях; тянется за правый край.</summary>
     public double SidebarWidth { get; set; } = 236;
     public AppTheme Theme { get; set; } = AppTheme.Dark;
-    public AppLanguage Language { get; set; } = AppLanguage.Ru;
+    public AppLanguage Language { get; set; } = AppLanguage.System;
     /// <summary>
     /// Масштаб интерфейса: 0 — подобрать по монитору (на 2K и 4K крупнее),
     /// иначе множитель 0.9 / 1.0 / 1.15 / 1.35.
@@ -268,7 +269,7 @@ public sealed class AppSettings
     {
         ReplayLengthSeconds = Math.Clamp(ReplayLengthSeconds, 5, 1800);
         VerticalResolution = Math.Clamp(VerticalResolution, 360, 4320);
-        Fps = Math.Clamp(Fps, 15, 240);
+        Fps = Math.Clamp(Fps, MinFps, MaxFps);
         BitrateMbps = Math.Clamp(BitrateMbps, 1, 200);
         MonitorIndex = Math.Max(0, MonitorIndex);
         MicNoiseGateDb = float.IsFinite(MicNoiseGateDb) ? Math.Clamp(MicNoiseGateDb, -70f, -10f) : -44f;
@@ -287,7 +288,7 @@ public sealed class AppSettings
         if (!Enum.IsDefined(TrackMode)) TrackMode = AudioTrackMode.Mixed;
         if (!Enum.IsDefined(NotificationPosition)) NotificationPosition = NotificationPosition.BottomRight;
         if (!Enum.IsDefined(Theme) || Theme == AppTheme.Deep) Theme = AppTheme.Dark;
-        if (!Enum.IsDefined(Language)) Language = AppLanguage.Ru;
+        if (!Enum.IsDefined(Language)) Language = AppLanguage.System;
         // «Капля» убрана в 2.0: у кого она была выбрана, играет «Мягкий»
         if (!Enum.IsDefined(SaveSound) || SaveSound == SaveSound.Drop) SaveSound = SaveSound.Soft;
 

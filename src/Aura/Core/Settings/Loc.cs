@@ -1,9 +1,45 @@
+using System.ComponentModel;
+using System.Globalization;
+
 namespace Aura.Core.Settings;
 
-/// <summary>Минимальная локализация RU/EN для строк уведомлений и трея.</summary>
+/// <summary>Выбор языка интерфейса и подписей Aura. Имена файлов и формат машинных данных не меняются.</summary>
 public static class Loc
 {
-    public static AppLanguage Lang { get; set; } = AppLanguage.Ru;
+    // Сохраняем язык при первом запуске до подмены CurrentUICulture.
+    private static readonly CultureInfo WindowsCulture = CultureInfo.CurrentUICulture;
+    private static AppLanguage _lang = AppLanguage.Ru;
+
+    public static AppLanguage Resolve(AppLanguage preference, CultureInfo windows) => preference switch
+    {
+        AppLanguage.Ru or AppLanguage.En => preference,
+        _ => windows.TwoLetterISOLanguageName == "ru" ? AppLanguage.Ru : AppLanguage.En
+    };
+
+    public static AppLanguage Lang
+    {
+        get => _lang;
+        set
+        {
+            var next = Resolve(value, WindowsCulture);
+            bool changed = next != _lang;
+            _lang = next;
+            CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.CurrentUICulture = Culture;
+            if (changed) Source.Notify();
+        }
+    }
+
+    public static CultureInfo Culture => CultureInfo.GetCultureInfo(English ? "en-US" : "ru-RU");
+    public static bool English => Lang == AppLanguage.En;
+    public static string Text(string ru, string en) => English ? en : ru;
+    internal static LanguageSource Source { get; } = new();
+
+    internal sealed class LanguageSource : INotifyPropertyChanged
+    {
+        public bool IsEnglish => English;
+        public event PropertyChangedEventHandler? PropertyChanged;
+        internal void Notify() => PropertyChanged?.Invoke(this, new(nameof(IsEnglish)));
+    }
 
     private static readonly Dictionary<string, (string ru, string en)> S = new()
     {

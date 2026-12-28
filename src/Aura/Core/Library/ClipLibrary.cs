@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.Globalization;
 using System.Windows;
 using System.Windows.Media;
 using Aura.Core.Logging;
@@ -27,7 +26,7 @@ public sealed class ClipItem : INotifyPropertyChanged
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
         }
     }
-    public string ProtectionLabel => IsProtected ? "Снять защиту" : "Защитить от удаления";
+    public string ProtectionLabel => IsProtected ? Loc.Text("Снять защиту", "Remove protection") : Loc.Text("Защитить от удаления", "Protect from deletion");
     public void ToggleProtection()
     {
         Protected.Set(FullPath, !IsProtected);
@@ -56,7 +55,7 @@ public sealed class ClipItem : INotifyPropertyChanged
         // Подпись «без папки» — не данные, а то, что видит человек: она идёт через
         // Loc, иначе в английском интерфейсе торчало бы русское «Без папки».
         string? dir = Path.GetDirectoryName(path);
-        Game = dir is null || PathsEqual(dir, root) ? Loc.T("no_folder") : Path.GetFileName(dir);
+        _folder = dir is null || PathsEqual(dir, root) ? null : Path.GetFileName(dir);
     }
 
     /// <summary>
@@ -65,9 +64,7 @@ public sealed class ClipItem : INotifyPropertyChanged
     /// вычисляемые свойства отдают дату на актуальном языке; уже нарисованные
     /// карточки перечитают их при следующей перезагрузке списка.
     /// </summary>
-    private static CultureInfo DateCulture => Loc.Lang == AppLanguage.Ru
-        ? CultureInfo.GetCultureInfo("ru-RU")
-        : CultureInfo.GetCultureInfo("en-US");
+    private static System.Globalization.CultureInfo DateCulture => Loc.Culture;
 
     private static bool PathsEqual(string a, string b) => string.Equals(
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(a)),
@@ -77,7 +74,8 @@ public sealed class ClipItem : INotifyPropertyChanged
     public string FullPath { get; }
     public string FileName => Path.GetFileName(FullPath);
     public string Title { get; }
-    public string Game { get; }
+    private readonly string? _folder;
+    public string Game => _folder ?? Loc.T("no_folder");
     public DateTime Created { get; }
     public long SizeBytes { get; }
     public bool IsScreenshot { get; }
