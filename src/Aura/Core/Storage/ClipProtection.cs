@@ -68,8 +68,18 @@ internal sealed class ClipProtection(string file)
 
     private static Status Match(Mark saved, Mark current)
     {
-        if (saved.Identity != null && current.Identity != null)
-            return saved.Identity == current.Identity ? Status.Protected : Status.None;
+        if (saved.Identity is { } storedId && current.Identity is { } actualId)
+        {
+            if (storedId == actualId) return Status.Protected;
+            // Последнее поле v2 — время создания. При переименовании Windows
+            // может перенести его от прежнего владельца имени. Тот же том и
+            // FileId требуют подтверждения, так как возможна и повторная выдача ID.
+            int separator = storedId.LastIndexOf('-');
+            return separator > 0 && separator == actualId.LastIndexOf('-') &&
+                   storedId.AsSpan(0, separator).SequenceEqual(actualId.AsSpan(0, separator))
+                ? Status.ConfirmIdentity
+                : Status.None;
+        }
         if (Paths.Equals(saved.Path, current.Path))
         {
             if (saved.Stamp == null || saved.Stamp == current.Stamp) return Status.Protected;

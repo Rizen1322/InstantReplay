@@ -264,7 +264,7 @@ public partial class App : Application
         // без него. Упасть здесь означало оборвать весь остаток запуска.
         try { InitTray(); }
         catch (Exception ex) { Log.Error("App", $"Значок в трее не создан: {ex.Message}"); }
-        StartShowWindowListener();
+        StartShowWindowListener(QuitEventName);
 
         // В режиме --dev окно показываем всегда: иначе с включённым «стартовать
         // свёрнутым в трей» отладочная копия молча уходит в трей.
@@ -1189,7 +1189,7 @@ public partial class App : Application
     /// Ждём сигнала от новых копий приложения в фоне: именованное событие работает
     /// и при спрятанном окне, и когда окна ещё нет (запуск свёрнутым в трей).
     /// </summary>
-    private void StartShowWindowListener()
+    private void StartShowWindowListener(string quitEventName)
     {
         if (!_devInstance)
         {
@@ -1219,8 +1219,8 @@ public partial class App : Application
                 busy = AppSignals.CreateEvent(InstallShutdown.Busy(Environment.ProcessId));
                 install = AppSignals.CreateEvent(InstallShutdown.Request(Environment.ProcessId));
             }
-            quit = _devInstance ? new EventWaitHandle(false, EventResetMode.AutoReset, QuitEventName + ".dev")
-                                : AppSignals.CreateEvent(QuitEventName);
+            quit = _devInstance ? new EventWaitHandle(false, EventResetMode.AutoReset, quitEventName + ".dev")
+                                : AppSignals.CreateEvent(quitEventName);
         }
         catch (Exception ex) { Log.Warn("App", $"Сигнал выхода недоступен: {ex.Message}"); return; }
         new Thread(() =>

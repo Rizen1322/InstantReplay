@@ -248,8 +248,10 @@ Console.WriteLine("PASS: same-thread UI events queue asynchronously and are deli
 var appType = typeof(Aura.App);
 var devFlag = appType.GetField("_devInstance", BindingFlags.Static | BindingFlags.NonPublic)!;
 devFlag.SetValue(null, true);
-appType.GetMethod("StartShowWindowListener", Private)!.Invoke(RuntimeHelpers.GetUninitializedObject(appType), null);
-Require(EventWaitHandle.TryOpenExisting(@"Global\Aura.Quit.dev", out var devQuit), "Dev instance did not register its quit signal");
+// Never share a quit event with a user's running or elevated development instance.
+string testQuitName = @"Local\Aura.Lifecycle.Quit." + Guid.NewGuid().ToString("N");
+appType.GetMethod("StartShowWindowListener", Private)!.Invoke(RuntimeHelpers.GetUninitializedObject(appType), [testQuitName]);
+Require(EventWaitHandle.TryOpenExisting(testQuitName + ".dev", out var devQuit), "Dev instance did not register its quit signal");
 devQuit!.Dispose();
 Require(appType.GetField("_showWindowSignal", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null) is null,
     "Dev instance registered the production show-window signal");

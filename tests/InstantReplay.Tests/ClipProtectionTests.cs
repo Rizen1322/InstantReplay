@@ -31,6 +31,28 @@ public sealed class ClipProtectionTests : IDisposable
     }
 
     [Fact]
+    public void Changed_creation_time_does_not_remove_protection_from_the_same_file_id()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        string original = Local("first.mp4"), renamed = Local("renamed.mp4"), marks = Local("marks.txt");
+        File.WriteAllText(original, "video");
+        new ClipProtection(marks).Set(original, true);
+        File.Move(original, renamed);
+        // A newly occupied name can supply its previous creation time on Windows.
+        var creation = File.GetCreationTimeUtc(renamed);
+        File.SetCreationTimeUtc(renamed, creation.AddDays(-2));
+        Assert.NotEqual(creation, File.GetCreationTimeUtc(renamed));
+        var after = new ClipProtection(marks);
+        Assert.Null(after.SelectForDeletion(renamed, 5, File.GetLastWriteTimeUtc(renamed)));
+        Assert.Equal(ClipProtection.Status.ConfirmIdentity, after.GetStatus(renamed));
+        Assert.Throws<IOException>(() => after.Set(renamed, false));
+        after.Set(renamed, true);
+        Assert.Equal(ClipProtection.Status.Protected, new ClipProtection(marks).GetStatus(renamed));
+        after.Set(renamed, false);
+        Assert.NotNull(after.SelectForDeletion(renamed, 5, File.GetLastWriteTimeUtc(renamed)));
+    }
+
+    [Fact]
     public void Deletion_rechecks_the_selection_and_current_protection_after_confirmation()
     {
         var store = new ClipProtection(Local("marks.txt"));
