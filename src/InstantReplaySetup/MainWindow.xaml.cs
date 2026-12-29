@@ -1,12 +1,12 @@
 using System.Diagnostics;
 using System.IO;
-using System.IO.Compression;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Input;
 using Microsoft.Win32;
 using NAudio.Wave;
 using NLayer.NAudioSupport;
+using Aura.Core.SystemIntegration;
 
 namespace InstantReplaySetup;
 
@@ -26,14 +26,12 @@ public partial class MainWindow : Window
     private const string OldAppName = "Instant Replay";
     private const string OldProcessName = "InstantReplay";
     private const string OldUninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\InstantReplay";
-    private const string OldTaskName = "InstantReplay";
 
     // Sparse-пакет: даёт приложению package identity, без которой Windows не отдаёт
     // право graphicsCaptureWithoutBorder и рисует жёлтую рамку поверх записи.
     // Файлы приложения он не содержит — только манифест, а внешним расположением
     // назначается папка app\. Имя должно совпадать с Identity/@Name в манифесте
     // пакета и с packageName в app.manifest приложения.
-    private const string IdentityPackageName = "Rizen1322.Aura";
     private const string IdentityPackageFile = "Aura.Identity.msix";
 
     private readonly InstallerAudioState _audioState = new();
@@ -43,7 +41,9 @@ public partial class MainWindow : Window
 
     // Снимаются с UI ДО фоновой работы: PathBox трогать из другого потока нельзя
     private string _root = "", _appDir = "", _mainExe = "";
-    private bool _mayRestartPrevious;
+    private bool _autostartWarning;
+    private InstallOperation? _operation;
+    private readonly List<string> _cleanupWarnings = [];
 
     /// <summary>
     /// Папка установки по умолчанию: Program Files. Раньше Aura ставилась в
@@ -89,6 +89,8 @@ public partial class MainWindow : Window
         StartMusic();
 
         if (App.UninstallMode) SwitchToUninstall();
+        else if (InstallerSettings.PreviousAutostart(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Log) is bool previous)
+            Autostart.IsChecked = previous;
     }
 
     // ---------------- Тихое обновление ----------------
@@ -109,47 +111,91 @@ public partial class MainWindow : Window
         ProgressTitle.Text = "Обновление…";
         PageOptions.Visibility = Visibility.Collapsed;
         PageProgress.Visibility = Visibility.Visible;
+        if (await RunInstallationAsync(desktop: false, autostart: null))
+            LaunchInstalled();
+        if (IsLoaded) Close();
+    }
 
-        // Автозапуск при обновлении не переключаем: текущий выбор пользователя
-        // уже лежит в settings.json, приложение сверит его само при старте.
-        bool keepAutostart = ReadAutostartSetting();
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        if (_operation is { } operation)
+        {
+            e.Cancel = true;
+            ProgressStatus.Text = operation.RequestClose()
+                ? "Отмена операции…"
+                : "Закроем окно после завершения операции…";
+        }
+        base.OnClosing(e);
+    }
 
+    private async Task<bool> RunInstallationAsync(bool desktop, bool? autostart)
+    {
+        _cleanupWarnings.Clear();
+        var operation = _operation = new InstallOperation();
         try
         {
-            await Task.Run(() => DoInstall(desktopShortcut: false, autostart: keepAutostart));
-            if (File.Exists(_mainExe))
-                Process.Start(new ProcessStartInfo(_mainExe)
-                { WorkingDirectory = _appDir, UseShellExecute = true });
+            await Task.Run(() => DoInstall(operation, desktop, autostart));
+            return !operation.CloseRequested;
+        }
+        catch (OperationCanceledException) when (operation.CloseRequested)
+        {
+            TryRestartPrevious(operation);
+            return false;
         }
         catch (Exception ex)
         {
-            Log($"Обновление не удалось: {ex.Message}");
-            try
-            {
-                if (_mayRestartPrevious && File.Exists(_mainExe))
-                    Process.Start(new ProcessStartInfo(_mainExe) { WorkingDirectory = _appDir, UseShellExecute = true });
-            }
-            catch (Exception restart) { Log($"Не удалось запустить Aura после отката: {restart.Message}"); }
-            MessageBox.Show(this,
-                $"Не удалось обновить Aura:\n\n{ex.Message}\n\nПредыдущие файлы сохранены; подробности — в журнале установщика.",
-                "Ошибка обновления", MessageBoxButton.OK, MessageBoxImage.Error);
+            Log($"Установка Aura: {ex}");
+            TryRestartPrevious(operation);
+            MessageBox.Show(this, ex.Message, operation.Committed
+                ? "Aura установлена, но не все дополнительные действия выполнены"
+                : App.UpdateMode ? "Ошибка обновления" : "Ошибка установки", MessageBoxButton.OK, MessageBoxImage.Error);
+            return false;
         }
-        Close();
+        finally
+        {
+            _operation = null;
+            if (_cleanupWarnings.Count > 0)
+                MessageBox.Show(this, string.Join("\n\n", _cleanupWarnings), "Очистка файлов установки Aura",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            if (operation.CloseRequested) Close();
+        }
     }
 
-    /// <summary>Текущее значение автозапуска из settings.json (чтобы не сбросить его обновлением).</summary>
-    private static bool ReadAutostartSetting()
+    private void CleanupWarning(string text)
     {
+        Log(text);
+        _cleanupWarnings.Add(text);
+    }
+
+    private void TryRestartPrevious(InstallOperation operation)
+    {
+        if (operation.PreviousExecutable is not { } previous || InstallTransaction.IsPending(_root)) return;
         try
         {
-            string file = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Aura", "settings.json");
-            if (!File.Exists(file)) return false;
-            var node = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file));
-            return node?["AutoStartWithWindows"]?.GetValue<bool>() ?? false;
+            if (File.Exists(previous) && Aura.Core.Tools.ExecutableTrust.IsProtected(previous))
+                Launch(previous);
         }
-        catch { return false; }
+        catch (Exception ex) { Log($"Не удалось запустить прежнюю Aura: {ex.Message}"); }
+    }
+
+    private static void Launch(string executable)
+    {
+        using var process = Process.Start(new ProcessStartInfo(executable)
+        {
+            WorkingDirectory = Path.GetDirectoryName(executable)!,
+            UseShellExecute = true
+        }) ?? throw new IOException("Windows не запустила приложение.");
+    }
+
+    private void LaunchInstalled()
+    {
+        try { Launch(_mainExe); }
+        catch (Exception ex)
+        {
+            Log($"Не удалось запустить установленную Aura: {ex.Message}");
+            MessageBox.Show(this, $"Aura установлена, но не запустилась:\n\n{ex.Message}\n\nОткройте её вручную:\n{_mainExe}",
+                "Запуск Aura", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     // ---------------- Музыка ----------------
@@ -224,14 +270,29 @@ public partial class MainWindow : Window
 
     private void StopMusic()
     {
-        WaveOutEvent? output = _music;
+        var output = _music;
+        var reader = _musicReader;
+        var stream = _musicStream;
         _music = null;
-        try { output?.Stop(); } catch { }
-        try { output?.Dispose(); } catch { }
-        try { _musicReader?.Dispose(); } catch { }
         _musicReader = null;
-        try { _musicStream?.Dispose(); } catch { }
         _musicStream = null;
+
+        // Сбой устройства не должен помешать закрыть декодер и поток ресурса.
+        Exception? firstFailure = null;
+        if (output is not null)
+        {
+            Release(output.Stop);
+            Release(output.Dispose);
+        }
+        if (reader is not null) Release(reader.Dispose);
+        if (stream is not null) Release(stream.Dispose);
+        if (firstFailure is not null) Log($"Завершение музыки установщика: {firstFailure.Message}");
+
+        void Release(Action close)
+        {
+            try { close(); }
+            catch (Exception ex) { firstFailure ??= ex; }
+        }
     }
 
     // ---------------- Ресурсы ----------------
@@ -270,293 +331,205 @@ public partial class MainWindow : Window
         bool desktop = DesktopShortcut.IsChecked == true;
         bool autostart = Autostart.IsChecked == true;
 
-        try
+        if (await RunInstallationAsync(desktop, autostart))
         {
-            await Task.Run(() => DoInstall(desktop, autostart));
             DoneText.Text = $"Aura установлена в\n{_root}";
+            if (_autostartWarning)
+                MessageBox.Show(this, "Не удалось настроить автозапуск. Проверьте его в настройках Aura.",
+                    "Автозапуск Aura", MessageBoxButton.OK, MessageBoxImage.Warning);
             PageProgress.Visibility = Visibility.Collapsed;
             PageDone.Visibility = Visibility.Visible;
         }
-        catch (Exception ex)
+        else
         {
-            try
-            {
-                if (_mayRestartPrevious && File.Exists(_mainExe))
-                    Process.Start(new ProcessStartInfo(_mainExe) { WorkingDirectory = _appDir, UseShellExecute = true });
-            }
-            catch (Exception restart) { Log($"Не удалось запустить Aura после отката: {restart.Message}"); }
-            MessageBox.Show(this, ex.Message, "Ошибка установки", MessageBoxButton.OK, MessageBoxImage.Error);
             PageProgress.Visibility = Visibility.Collapsed;
             PageOptions.Visibility = Visibility.Visible;
         }
     }
 
-    private void DoInstall(bool desktopShortcut, bool autostart)
+    private void DoInstall(InstallOperation operation, bool desktopShortcut, bool? autostart)
     {
-        _mayRestartPrevious = false;
+        using var exclusive = InstallOperation.AcquireExclusive();
+        operation.CheckCancellation();
+        // Даже восстановление оборванной установки может менять существующие
+        // файлы. Сначала полностью читаем и проверяем именно встроенный архив.
+        SetStatus("Проверка поставки…", 1);
+        using var payload = InstallerPayloadVerification.OpenEmbedded();
+        InstallerPayloadVerification.VerifyEmbedded(payload);
+        operation.CheckCancellation();
+        _autostartWarning = false;
         _root = Path.GetFullPath(_root);
         _appDir = Path.Combine(_root, "app");
         _mainExe = Path.Combine(_appDir, ExeName);
-        if (App.UpdateMode)
-        {
-            bool migrating = !string.IsNullOrWhiteSpace(App.UpdateTarget) &&
-                             !Path.GetFullPath(App.UpdateTarget!).TrimEnd('\\')
-                                 .Equals(_root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
-            if (migrating)
-            {
-                InstallTransaction.RejectLinks(App.UpdateTarget!);
-                InstallTransaction.RejectLinks(Path.Combine(App.UpdateTarget!, "app"));
-                if (InstallTransaction.IsLegacyInstallRoot(_root))
-                    InstallTransaction.EnsureMarker(_root);
-            }
-            else
-            {
-                if (InstallTransaction.IsLegacyInstallRoot(_root))
-                    InstallTransaction.EnsureMarker(_root);
-                InstallTransaction.ValidateUpdateRoot(_root);
-            }
-        }
-        else if (InstallTransaction.IsLegacyInstallRoot(_root))
-        {
-            InstallTransaction.EnsureMarker(_root);
-        }
-        InstallTransaction.ValidateTargetRoot(_root);
-        _mayRestartPrevious = Aura.Core.Tools.ExecutableTrust.IsProtected(_mainExe);
-        SetStatus("Подготовка…", 2);
-
-        // Закрываем и новое приложение, и старое: при обновлении с 1.0.x работает
-        // ещё InstantReplay.exe и держит файлы в папке установки.
-        // При обновлении Aura закрывается сама: дописывает запись и сохраняет
-        // настройки. Ждём её, и только если она не успела, завершаем силой —
-        // раньше установщик сразу убивал процесс, и запись оставалась недописанной.
-        // Сначала просим выйти штатно (Aura --quit слушает это событие): убийство процесса
-        // с живой сессией NVENC сбрасывало видеокарту, и вместе с ней падала игра.
-        bool asked = false;
-        try
-        {
-            if (System.Threading.EventWaitHandle.TryOpenExisting(@"Global\Aura.Quit", out var quit))
-                using (quit) asked = quit.Set();
-        }
-        catch { }
-        foreach (string name in new[] { ProcessName, OldProcessName, "Aura.EncoderHost" })
-            foreach (var p in Process.GetProcessesByName(name))
-                using (p)
-                    try
-                    {
-                        if (!p.WaitForExit(App.UpdateMode || asked ? 20000 : 0)) { p.Kill(); p.WaitForExit(3000); }
-                    }
-                    catch { }
-
-        MigrateFromInstantReplay();
         var previousRoots = FindPreviousRoots();
+        ValidateInstallTarget();
+
+        string profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Aura");
+        var roots = previousRoots.Append(_root).ToArray();
+        PrepareForReplacement(operation, profile, roots);
+        InstallAndRegister(operation, roots, desktopShortcut, payload);
+        FinishInstallation(previousRoots);
+        ConfigureAutostart(profile, autostart);
+        SetStatus("Готово", 100);
+    }
+
+    private void ValidateInstallTarget()
+    {
+        if (InstallTransaction.IsPending(_root))
+        {
+            InstallShutdown.EnsureClosed([_root]);
+            InstallTransaction.Recover(_root, CleanupWarning);
+            Log("Восстановлена версия после прерванной установки.");
+        }
+        bool migrating = App.UpdateMode && !string.IsNullOrWhiteSpace(App.UpdateTarget) &&
+            !Path.TrimEndingDirectorySeparator(Path.GetFullPath(App.UpdateTarget!))
+                .Equals(Path.TrimEndingDirectorySeparator(_root), StringComparison.OrdinalIgnoreCase);
+        if (migrating)
+        {
+            InstallTransaction.RejectLinks(App.UpdateTarget!);
+            InstallTransaction.RejectLinks(Path.Combine(App.UpdateTarget!, "app"));
+        }
+        if (InstallTransaction.IsLegacyInstallRoot(_root)) InstallTransaction.EnsureMarker(_root);
+        if (App.UpdateMode && !migrating) InstallTransaction.ValidateUpdateRoot(_root);
+        InstallTransaction.ValidateTargetRoot(_root);
+    }
+
+    private void PrepareForReplacement(InstallOperation operation, string profile, string[] roots)
+    {
+        SetStatus("Подготовка…", 2);
+        operation.CheckCancellation();
+        // Первичная проверка до запроса выхода. Окончательная после завершения
+        // всех сохранений и переноса старого профиля. Диагностика нужна один раз.
+        InstallerSettings.CheckStorageFolders(profile, roots);
+        foreach (string root in roots) InstalledFiles.Inspect(Path.Combine(root, "app"));
+
+        SetStatus("Ожидание выхода Aura…", 3);
+        operation.RememberClosed(InstallShutdown.Close(roots));
+        operation.CheckCancellation();
+        foreach (string root in roots) InstalledFiles.Inspect(Path.Combine(root, "app"));
+        InstallerSettings.MigrateFromInstantReplay(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Log);
+        InstallerSettings.CheckStorageFolders(profile, roots, Log);
 
         Directory.CreateDirectory(_root);
         HardenDirectory(_root);
         InstallTransaction.EnsureMarker(_root);
+    }
 
-        using var transaction = new InstallTransaction(_root);
+    private void InstallAndRegister(InstallOperation operation, string[] roots, bool desktopShortcut, Stream payload)
+    {
+        using var transaction = new InstallTransaction(_root, CleanupWarning);
+        long bytes = transaction.Stage(payload, operation, (done, total) =>
+            SetStatus($"Распаковка файлов… {done} из {total}", 4 + done * 82.0 / total));
 
-        // Распаковка полезной нагрузки: бинарники аккуратно в подпапку app\
-        using (var stream = OpenResource("payload.zip")
-            ?? throw new InvalidOperationException("В установщике нет полезной нагрузки (payload.zip). Соберите через build_setup.ps1."))
-        using (var zip = new ZipArchive(stream, ZipArchiveMode.Read))
+        // За время распаковки пользователь мог снова открыть приложение.
+        InstallShutdown.EnsureClosed(roots);
+        operation.BeginCommit();
+        transaction.Install();
+        using var registration = new InstallRegistration();
+        try
         {
-            int total = zip.Entries.Count, done = 0;
-            long bytes = 0;
-            foreach (var entry in zip.Entries)
-            {
-                string target = Path.GetFullPath(Path.Combine(transaction.StagingDirectory, entry.FullName));
-                if (!target.StartsWith(transaction.StagingDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("Недопустимый путь в payload.zip: " + entry.FullName);
-                if (string.IsNullOrEmpty(entry.Name)) { Directory.CreateDirectory(target); continue; }
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                entry.ExtractToFile(target, overwrite: true);
-                bytes += entry.Length;
-                done++;
-                if (done % 12 == 0 || done == total)
-                    SetStatus($"Распаковка файлов… {done} из {total}", 4 + done * 82.0 / total);
-            }
-
-            transaction.Install();
-            SetStatus("Создание ярлыков…", 90);
-            // Установка на весь компьютер — ярлык в общем «Пуске». Прежний личный
-            // ярлык указывал бы на удалённую папку.
-            TryDelete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu),
-                                   "Programs", $"{AppName}.lnk"));
-            string startMenu = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu), "Programs");
-            CreateShortcut(Path.Combine(startMenu, $"{AppName}.lnk"));
-            if (desktopShortcut)
-                CreateShortcut(Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), $"{AppName}.lnk"));
-
-            SetStatus("Регистрация…", 95);
-            // Отдельный компактный деинсталлятор лежит в payload. Раньше сюда
-            // копировался весь установщик вместе с payload.zip, что добавляло
-            // установленной программе ещё 250–300 МБ.
-            string uninstaller = Path.Combine(_appDir, UninstallerName);
-            if (!File.Exists(uninstaller))
-                throw new InvalidOperationException($"В поставке нет {UninstallerName}");
-
-            // Обновление с прежней версии удаляет её огромную копию установщика.
-            TryDelete(Path.Combine(_root, "Uninstall.exe"));
-
-            // Запись в «Установленных программах» — на весь компьютер (HKLM), как и
-            // сама установка. Личная запись прежних версий убирается.
-            try { Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, throwOnMissingSubKey: false); } catch { }
-            using (var key = Registry.LocalMachine.CreateSubKey(UninstallKey))
-            {
-                key.SetValue("DisplayName", AppName);
-                key.SetValue("DisplayVersion", InstalledVersion());
-                key.SetValue("Publisher", "Aura");
-                key.SetValue("DisplayIcon", _mainExe);
-                key.SetValue("InstallLocation", _root);
-                key.SetValue("UninstallString", $"\"{uninstaller}\"");
-                key.SetValue("NoModify", 1, RegistryValueKind.DWord);
-                key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
-                key.SetValue("EstimatedSize", (int)(bytes / 1024), RegistryValueKind.DWord);
-            }
-
-            // Автозапуск создаётся не здесь: приложение работает от администратора,
-            // и задачу Планировщика (RunLevel=Highest) может создать только elevated
-            // процесс. Установщик лишь записывает выбор в настройки — приложение при
-            // первом запуске (с правами админа) само заведёт задачу через Reconcile.
-            // Заодно чистим устаревший ключ Run от прежних версий.
-            try
-            {
-                using var run = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
-                run?.DeleteValue(OldProcessName, throwOnMissingValue: false);
-                run?.DeleteValue(ProcessName, throwOnMissingValue: false);
-            }
-            catch { }
-            RemoveOldTraces();
-            SyncAutostartSetting(autostart);
-
-            SetStatus("Регистрация пакета identity…", 97);
-            RegisterIdentityPackage();
+            RegisterInstallation(registration, desktopShortcut, bytes);
+            transaction.Complete();
         }
+        catch (Exception ex)
+        {
+            // Зафиксировать причину до отката, который сам может закончиться ошибкой.
+            Log($"Регистрация новой версии Aura: {ex}");
+            throw;
+        }
+        registration.Complete();
+        operation.Complete();
+    }
 
-        // Прежняя установка в папке пользователя больше не нужна: удаляем её
-        // целиком, иначе там остался бы старый Aura.exe, доступный на запись.
+    private void FinishInstallation(IEnumerable<string> previousRoots)
+    {
+        // Старую регистрацию, ярлыки и необязательный пакет меняем лишь после
+        // успешной смены версии. Они не должны ломать откат исполняемых файлов.
+        RemoveOldTraces();
+        TryDelete(Path.Combine(_root, "Uninstall.exe"));
+        SetStatus("Регистрация пакета identity…", 97);
+        RegisterIdentityPackage();
         foreach (string old in previousRoots)
         {
             SetStatus("Удаление прежней установки…", 99);
-            RemovePreviousRoot(old);
+            try { RemovePreviousRoot(old); }
+            catch (Exception ex) { CleanupWarning($"Прежняя установка сохранена в {old}: {ex.Message}"); }
         }
-        transaction.Complete();
-        SetStatus("Готово", 100);
     }
 
-    /// <summary>
-    /// Прежние установки Aura, которые надо убрать после установки в новую папку:
-    /// путь из личной записи в «Установленных программах» и старая папка по
-    /// умолчанию. Берём только папки с меткой установки: так чужое не тронем.
-    /// </summary>
+    private void ConfigureAutostart(string profile, bool? autostart)
+    {
+        try
+        {
+            InstallerSettings.ApplyAutostart(profile, autostart, enabled =>
+            {
+                new WindowsStartupTask().Apply(enabled, _mainExe);
+                using var run = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
+                run?.DeleteValue(OldProcessName, throwOnMissingValue: false);
+                run?.DeleteValue(ProcessName, throwOnMissingValue: false);
+            });
+        }
+        catch (Exception ex)
+        {
+            Log($"Не удалось настроить автозапуск: {ex}");
+            _autostartWarning = true;
+        }
+    }
+
+    private void RegisterInstallation(InstallRegistration registration, bool desktopShortcut, long bytes)
+    {
+        SetStatus("Создание ярлыков…", 90);
+        string startMenu = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu), "Programs");
+        registration.Shortcut(Path.Combine(startMenu, $"{AppName}.lnk"), CreateShortcut);
+        string desktop = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), $"{AppName}.lnk");
+        if (desktopShortcut || File.Exists(desktop)) registration.Shortcut(desktop, CreateShortcut);
+
+        SetStatus("Регистрация…", 95);
+        string uninstaller = Path.Combine(_appDir, UninstallerName);
+        if (!File.Exists(uninstaller)) throw new InvalidOperationException($"В поставке нет {UninstallerName}");
+        registration.RegistryValues(UninstallKey, new Dictionary<string, object>
+        {
+            ["DisplayName"] = AppName,
+            ["DisplayVersion"] = InstalledVersion(),
+            ["Publisher"] = AppName,
+            ["DisplayIcon"] = _mainExe,
+            ["InstallLocation"] = _root,
+            ["UninstallString"] = $"\"{uninstaller}\"",
+            ["NoModify"] = 1,
+            ["NoRepair"] = 1,
+            ["EstimatedSize"] = (int)(bytes / 1024)
+        });
+    }
+
     private List<string> FindPreviousRoots()
     {
-        var found = new List<string>();
-        void Consider(string? root)
-        {
-            if (string.IsNullOrWhiteSpace(root)) return;
-            try
+        var candidates = new List<string?> { App.UpdateTarget };
+        foreach (var hive in new[] { Registry.LocalMachine, Registry.CurrentUser })
+            foreach (var name in new[] { UninstallKey, OldUninstallKey })
             {
-                string full = Path.GetFullPath(root).TrimEnd('\\');
-                if (Directory.GetParent(full) is null) return;
-                if (full.Equals(Path.GetFullPath(_root).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return;
-                InstallTransaction.RejectLinks(full);
-                InstallTransaction.RejectLinks(Path.Combine(full, "app"));
-                var marker = new FileInfo(Path.Combine(full, InstallMarkerName));
-                if (!marker.Exists || (marker.Attributes & FileAttributes.ReparsePoint) != 0)
-                {
-                    if (!InstallTransaction.IsLegacyInstallRoot(full)) return;
-                }
-                if (!found.Contains(full, StringComparer.OrdinalIgnoreCase)) found.Add(full);
+                using var key = hive.OpenSubKey(name);
+                candidates.Add(key?.GetValue("InstallLocation") as string);
             }
-            catch { }
-        }
-        if (!string.IsNullOrWhiteSpace(App.UpdateTarget))
-            Consider(App.UpdateTarget);
-        try
-        {
-            using var key = Registry.CurrentUser.OpenSubKey(UninstallKey);
-            Consider(key?.GetValue("InstallLocation") as string);
-        }
-        catch { }
-        Consider(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                              "Programs", "Aura"));
-        return found;
+        string programs = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
+        candidates.Add(Path.Combine(programs, AppName));
+        candidates.Add(Path.Combine(programs, OldProcessName));
+        return InstallTransaction.PreviousRoots(_root, candidates);
     }
 
-    /// <summary>
-    /// Удаляет только то, что туда клала Aura: папку app, метку и старый
-    /// Uninstall.exe. Саму папку только если она осталась пустой: человек мог
-    /// выбрать для установки общую папку, и чужие файлы в ней трогать нельзя.
-    /// </summary>
     private static void RemovePreviousRoot(string root)
     {
-        string fullRoot;
-        try
-        {
-            fullRoot = Path.GetFullPath(root);
-            if (Directory.GetParent(fullRoot) is null) return;
-            InstallTransaction.RejectLinks(fullRoot);
-            InstallTransaction.RejectLinks(Path.Combine(fullRoot, "app"));
-        }
-        catch (Exception ex)
-        {
-            Log($"Пропуск удаления небезопасной папки ({ex.Message}): {root}");
-            return;
-        }
-
+        string fullRoot = Path.GetFullPath(root);
+        if (Directory.GetParent(fullRoot) is null) throw new IOException("Недопустимая папка установки.");
+        InstallTransaction.RejectLinks(fullRoot);
         string app = Path.Combine(fullRoot, "app");
-        try
-        {
-            var appInfo = new DirectoryInfo(app);
-            if (appInfo.Exists && (appInfo.Attributes & FileAttributes.ReparsePoint) == 0)
-                Directory.Delete(app, recursive: true);
-            Log($"Прежняя установка удалена: {fullRoot}");
-        }
-        catch (Exception ex)
-        {
-            // Файл занят (например, открыт в проводнике): удалим после перезагрузки
-            Log($"Прежнюю установку не удалось удалить сразу ({ex.Message}), удалю при перезагрузке: {app}");
-            try
-            {
-                var appInfo = new DirectoryInfo(app);
-                if (appInfo.Exists && (appInfo.Attributes & FileAttributes.ReparsePoint) == 0)
-                {
-                    foreach (string file in Directory.EnumerateFiles(app, "*", SearchOption.AllDirectories))
-                        if (!TryDeleteFile(file)) MoveFileExW(file, null, MovefileDelayUntilReboot);
-                    foreach (string dir in Directory.EnumerateDirectories(app, "*", SearchOption.AllDirectories)
-                                                    .OrderByDescending(d => d.Length))
-                        MoveFileExW(dir, null, MovefileDelayUntilReboot);
-                    MoveFileExW(app, null, MovefileDelayUntilReboot);
-                }
-            }
-            catch { }
-        }
+        InstallTransaction.RejectLinks(app);
+        InstallShutdown.EnsureClosed([fullRoot]);
+        InstalledFiles.Inspect(app).Delete();
         TryDelete(Path.Combine(fullRoot, "Uninstall.exe"));
         TryDelete(Path.Combine(fullRoot, InstallMarkerName));
-        try
-        {
-            var rootInfo = new DirectoryInfo(fullRoot);
-            if (rootInfo.Exists &&
-                (rootInfo.Attributes & FileAttributes.ReparsePoint) == 0 &&
-                !Directory.EnumerateFileSystemEntries(fullRoot).Any())
-                Directory.Delete(fullRoot);
-        }
-        catch { }
+        if (Directory.Exists(fullRoot) && !Directory.EnumerateFileSystemEntries(fullRoot).Any())
+            Directory.Delete(fullRoot);
     }
-
-    private static bool TryDeleteFile(string path)
-    {
-        try { File.Delete(path); return true; } catch { return false; }
-    }
-
-    private const int MovefileDelayUntilReboot = 0x4;
-
-    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
-    private static extern bool MoveFileExW(string existing, string? replacement, int flags);
 
     /// <summary>
     /// Права на папку установки: менять файлы могут только администраторы и
@@ -606,58 +579,13 @@ public partial class MainWindow : Window
         if (!File.Exists(msix)) { Log($"Пакет identity не найден: {msix}"); return; }
 
         string script =
-            $"Get-AppxPackage -Name '{IdentityPackageName}' | Remove-AppxPackage -ErrorAction SilentlyContinue; " +
+            $"Get-AppxPackage -Name '{InstallComponents.IdentityPackageName}' | Remove-AppxPackage -ErrorAction SilentlyContinue; " +
             $"Add-AppxPackage -Path '{msix.Replace("'", "''")}' -ExternalLocation '{_appDir.Replace("'", "''")}'";
 
-        var (code, output) = RunPowerShell(script);
+        var (code, output) = InstallComponents.RunPowerShell(script);
         Log(code == 0
             ? "Пакет identity зарегистрирован"
             : $"Пакет identity не зарегистрирован (код {code}): {output}");
-    }
-
-    /// <summary>Снимает регистрацию пакета identity при удалении приложения.</summary>
-    private static void UnregisterIdentityPackage()
-    {
-        var (code, output) = RunPowerShell(
-            $"Get-AppxPackage -Name '{IdentityPackageName}' | Remove-AppxPackage");
-        if (code != 0) Log($"Пакет identity не удалён (код {code}): {output}");
-    }
-
-    private static (int Code, string Output) RunPowerShell(string script)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo("powershell.exe",
-                $"-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"{script}\"")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            using var p = Process.Start(psi);
-            if (p is null) return (-1, "процесс не запустился");
-
-            // Оба потока читаем сразу и параллельно: синхронный ReadToEnd до
-            // WaitForExit встаёт намертво, если powershell заполнил буфер трубы и
-            // ждёт, пока мы его вычитаем. Раньше установка могла зависнуть на
-            // регистрации пакета identity.
-            Task<string> stdout = p.StandardOutput.ReadToEndAsync();
-            Task<string> stderr = p.StandardError.ReadToEndAsync();
-            if (!p.WaitForExit(60000))
-            {
-                try { p.Kill(entireProcessTree: true); } catch { }
-                try { p.WaitForExit(2000); } catch { }
-                // Дочитываем ограниченно: после Kill трубы закрываются, но если
-                // процесс так и не умер, ждать чтения бесконечно нельзя.
-                try { Task.WaitAll(new[] { stdout, stderr }, 2000); } catch { }
-                return (-1, "powershell не завершился за 60 секунд");
-            }
-
-            string output = (stdout.GetAwaiter().GetResult() + stderr.GetAwaiter().GetResult()).Trim();
-            return (p.ExitCode, output.Replace("\r\n", " "));
-        }
-        catch (Exception ex) { return (-1, ex.Message); }
     }
 
     /// <summary>
@@ -674,89 +602,27 @@ public partial class MainWindow : Window
                 if (!string.IsNullOrWhiteSpace(v)) return v!;
             }
         }
-        catch { }
-        return "1.0.0";
+        catch (Exception ex) { throw new IOException("Не удалось прочитать версию установленной Aura.", ex); }
+        throw new IOException("В поставке не указана версия Aura.");
     }
 
-    /// <summary>Записывает AutoStartWithWindows в settings.json приложения (создаёт при отсутствии).</summary>
-    private static void SyncAutostartSetting(bool enabled)
-    {
-        try
-        {
-            string dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Aura");
-            Directory.CreateDirectory(dir);
-            string file = Path.Combine(dir, "settings.json");
-
-            System.Text.Json.Nodes.JsonNode? node = null;
-            if (File.Exists(file))
-                try { node = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file)); } catch { }
-            node ??= new System.Text.Json.Nodes.JsonObject();
-
-            node["AutoStartWithWindows"] = enabled;
-            File.WriteAllText(file, node.ToJsonString(
-                new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
-        }
-        catch { /* не критично для установки */ }
-    }
-
-    /// <summary>
-    /// Переезд с прежней версии: настройки и кэш миниатюр лежали в
-    /// %LocalAppData%\InstantReplay. Копируем их в %LocalAppData%\Aura, если там
-    /// ещё пусто — иначе после обновления человек увидел бы чистое приложение
-    /// с настройками по умолчанию и не своей папкой записей.
-    /// </summary>
-    private static void MigrateFromInstantReplay()
-    {
-        try
-        {
-            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            string old = Path.Combine(local, "InstantReplay");
-            string now = Path.Combine(local, "Aura");
-            if (!Directory.Exists(old)) return;
-            if (File.Exists(Path.Combine(now, "settings.json"))) return;   // уже переехали
-
-            Directory.CreateDirectory(now);
-            foreach (string file in Directory.GetFiles(old))
-                File.Copy(file, Path.Combine(now, Path.GetFileName(file)), overwrite: false);
-
-            string oldThumbs = Path.Combine(old, "thumbs");
-            if (Directory.Exists(oldThumbs))
-            {
-                string newThumbs = Path.Combine(now, "thumbs");
-                Directory.CreateDirectory(newThumbs);
-                foreach (string file in Directory.GetFiles(oldThumbs))
-                    File.Copy(file, Path.Combine(newThumbs, Path.GetFileName(file)), overwrite: false);
-            }
-            Log("Настройки перенесены из InstantReplay");
-        }
-        catch (Exception ex) { Log($"Перенос настроек: {ex.Message}"); }
-    }
-
-    /// <summary>
-    /// Следы прежней версии: ярлыки «Instant Replay», запись в «Установленных
-    /// программах» и задача автозапуска. Файлы приложения чистить не нужно —
-    /// папка app\ пересоздаётся с нуля при каждой установке.
-    /// </summary>
     private void RemoveOldTraces()
     {
+        TryDelete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", $"{AppName}.lnk"));
+        try { Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, throwOnMissingSubKey: false); }
+        catch (Exception ex) { Log($"Не удалось убрать прежнюю регистрацию Aura: {ex.Message}"); }
         TryDelete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu),
                                "Programs", $"{OldAppName}.lnk"));
         TryDelete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
                                $"{OldAppName}.lnk"));
-        try { Registry.CurrentUser.DeleteSubKeyTree(OldUninstallKey, throwOnMissingSubKey: false); } catch { }
-        try
-        {
-            Process.Start(new ProcessStartInfo("schtasks.exe", $"/Delete /TN \"{OldTaskName}\" /F")
-            { UseShellExecute = false, CreateNoWindow = true })?.WaitForExit(5000);
-        }
-        catch { }
+        try { Registry.CurrentUser.DeleteSubKeyTree(OldUninstallKey, throwOnMissingSubKey: false); }
+        catch (Exception ex) { Log($"Не удалось убрать регистрацию InstantReplay: {ex.Message}"); }
     }
 
     private void CreateShortcut(string lnkPath)
     {
         Type? t = Type.GetTypeFromProgID("WScript.Shell");
-        if (t is null) return;
+        if (t is null) throw new InvalidOperationException("Windows не смогла создать ярлык.");
         dynamic shell = Activator.CreateInstance(t)!;
         try
         {
@@ -783,19 +649,22 @@ public partial class MainWindow : Window
             File.AppendAllText(Path.Combine(dir, "setup.log"),
                 $"{DateTime.Now:HH:mm:ss} {message}{Environment.NewLine}");
         }
-        catch { }
+        catch (Exception ex)
+        {
+            // Отказ самого журнала не должен скрыть исходную ошибку установки.
+            Trace.TraceWarning($"Журнал установки Aura недоступен ({ex.Message}). {message}");
+        }
     }
 
     private void SetStatus(string text, double percent) => Dispatcher.Invoke(() =>
     {
-        ProgressStatus.Text = text;
+        if (_operation?.CloseRequested != true) ProgressStatus.Text = text;
         Progress.Value = percent;
     });
 
     private void Done_Click(object sender, RoutedEventArgs e)
     {
-        if (!App.UninstallMode && LaunchAfter.IsChecked == true && File.Exists(_mainExe))
-            Process.Start(new ProcessStartInfo(_mainExe) { WorkingDirectory = _appDir, UseShellExecute = true });
+        if (!App.UninstallMode && LaunchAfter.IsChecked == true) LaunchInstalled();
         Close();
     }
 
@@ -833,121 +702,74 @@ public partial class MainWindow : Window
         // Раньше удалялась папка, где лежит сам установщик: запуск
         // «InstantReplaySetup.exe /uninstall» из «Загрузок» стирал «Загрузки».
         // Теперь удаляем только настоящую папку установки: с меткой и app\Aura.exe.
-        string? root = InstalledRoot();
+        string? root = InstalledRoot(out var lookupFailure);
         if (root is null)
         {
-            MessageBox.Show(this, "Установленная Aura не найдена.", "Удаление Aura",
-                            MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show(this, lookupFailure is null ? "Установленная Aura не найдена."
+                : $"Не удалось проверить установленную Aura.\n{lookupFailure}", "Удаление Aura",
+                MessageBoxButton.OK, lookupFailure is null ? MessageBoxImage.Information : MessageBoxImage.Warning);
             Close();
             return;
         }
-        await Task.Run(() =>
-        {
-            SetStatus("Закрытие приложения…", 15);
-            bool asked = false;
-            try
-            {
-                if (System.Threading.EventWaitHandle.TryOpenExisting(@"Global\Aura.Quit", out var quit))
-                    using (quit) asked = quit.Set();
-            }
-            catch { }
-            foreach (string name in new[] { ProcessName, OldProcessName, "Aura.EncoderHost" })
-                foreach (var p in Process.GetProcessesByName(name))
-                    using (p)
-                        try
-                        {
-                            if (!p.WaitForExit(asked ? 5000 : 0)) { p.Kill(); p.WaitForExit(3000); }
-                        }
-                        catch { }
-
-            SetStatus("Удаление ярлыков…", 40);
-            foreach (string name in new[] { AppName, OldAppName })
-            {
-                TryDelete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", $"{name}.lnk"));
-                TryDelete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), $"{name}.lnk"));
-            }
-
-            SetStatus("Очистка реестра…", 60);
-            try { Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, throwOnMissingSubKey: false); } catch { }
-            try { Registry.CurrentUser.DeleteSubKeyTree(OldUninstallKey, throwOnMissingSubKey: false); } catch { }
-            try
-            {
-                using var run = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
-                run?.DeleteValue(ProcessName, throwOnMissingValue: false);
-                run?.DeleteValue(OldProcessName, throwOnMissingValue: false);
-            }
-            catch { }
-            // Задачи автозапуска в Планировщике — и новая, и от прежней версии
-            foreach (string task in new[] { AppName, OldTaskName })
-                try
-                {
-                    Process.Start(new ProcessStartInfo("schtasks.exe", $"/Delete /TN \"{task}\" /F")
-                    { UseShellExecute = false, CreateNoWindow = true })?.WaitForExit(5000);
-                }
-                catch { }
-
-            SetStatus("Удаление пакета identity…", 75);
-            UnregisterIdentityPackage();
-
-            SetStatus("Удаление файлов…", 80);
-            try { Registry.LocalMachine.DeleteSubKeyTree(UninstallKey, throwOnMissingSubKey: false); } catch { }
-            TryDelete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu),
-                                   "Programs", $"{AppName}.lnk"));
-            RemovePreviousRoot(root);
-        });
-
-        ScheduleSafeDirectoryCleanup(root);
-        Close();
-    }
-
-    private static void ScheduleSafeDirectoryCleanup(string root)
-    {
+        var operation = _operation = new InstallOperation();
+        bool finished = false;
         try
         {
-            string fullRoot = Path.GetFullPath(root);
-            if (!Directory.Exists(fullRoot)) return;
-            InstallTransaction.RejectLinks(fullRoot);
-
-            string appDir = Path.Combine(fullRoot, "app");
-            string marker = Path.Combine(fullRoot, InstallMarkerName);
-            string legacyUninstaller = Path.Combine(fullRoot, "Uninstall.exe");
-
-            string escapedRoot = fullRoot.Replace("'", "''", StringComparison.Ordinal);
-            string escapedApp = appDir.Replace("'", "''", StringComparison.Ordinal);
-            string escapedMarker = marker.Replace("'", "''", StringComparison.Ordinal);
-            string escapedLegacy = legacyUninstaller.Replace("'", "''", StringComparison.Ordinal);
-            string script =
-                "Start-Sleep -Seconds 2; " +
-                $"$root = '{escapedRoot}'; $app = '{escapedApp}'; " +
-                "function Test-NoReparse([string]$p) { " +
-                "  if (-not (Test-Path -LiteralPath $p)) { return $true } " +
-                "  $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; " +
-                "  return ($null -ne $item) -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) " +
-                "}; " +
-                "if ((Test-NoReparse $root) -and (Test-NoReparse $app)) { " +
-                "  if (Test-Path -LiteralPath $app) { Remove-Item -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue }; " +
-                $"  Remove-Item -LiteralPath '{escapedMarker}' -Force -ErrorAction SilentlyContinue; " +
-                $"  Remove-Item -LiteralPath '{escapedLegacy}' -Force -ErrorAction SilentlyContinue; " +
-                "  if ((Test-Path -LiteralPath $root) -and ((Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)) { " +
-                "    Remove-Item -LiteralPath $root -Force -ErrorAction SilentlyContinue " +
-                "  } " +
-                "}";
-            string encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
-            Process.Start(new ProcessStartInfo(
-                "powershell.exe",
-                $"-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {encoded}")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden
-            });
+            await Task.Run(() => Uninstall(root, operation));
+            finished = true;
         }
-        catch { }
+        catch (OperationCanceledException) when (operation.CloseRequested)
+        {
+            Log("Удаление отменено пользователем до изменения файлов.");
+        }
+        catch (Exception ex)
+        {
+            Log($"Удаление: {ex}");
+            MessageBox.Show(this, ex.Message, "Не удалось удалить Aura", MessageBoxButton.OK, MessageBoxImage.Warning);
+            PageProgress.Visibility = Visibility.Collapsed;
+            PageDone.Visibility = Visibility.Visible;
+        }
+        finally
+        {
+            _operation = null;
+            if (finished || operation.CloseRequested) Close();
+        }
+    }
+
+    private void Uninstall(string root, InstallOperation operation)
+    {
+        using var exclusive = InstallOperation.AcquireExclusive();
+        operation.CheckCancellation();
+        string app = Path.Combine(root, "app");
+        InstalledFiles.Inspect(app);
+        SetStatus("Ожидание выхода Aura…", 15);
+        InstallShutdown.Close([root]);
+        InstallShutdown.EnsureClosed([root]);
+        operation.BeginCommit();
+        SetStatus("Удаление файлов…", 40);
+        InstallRemoval.Apply(root, Environment.ProcessPath, () =>
+        {
+            SetStatus("Удаление ярлыков…", 60);
+            foreach (string name in new[] { AppName, OldAppName })
+            {
+                File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", $"{name}.lnk"));
+                File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu), "Programs", $"{name}.lnk"));
+                File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), $"{name}.lnk"));
+            }
+            using var run = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
+            run?.DeleteValue(ProcessName, throwOnMissingValue: false);
+            run?.DeleteValue(OldProcessName, throwOnMissingValue: false);
+            new WindowsStartupTask().Apply(false, Path.Combine(app, ExeName));
+            SetStatus("Удаление пакета identity…", 75);
+            InstallComponents.RemoveIdentityPackage(InstallComponents.RunPowerShell);
+        }, () => InstallRemoval.Unregister(root), file => InstallRemoval.ScheduleCleanup(file, silent: false));
+        operation.Complete();
     }
 
     /// <summary>Корень установленной Aura из записи «Установленных программ»; null — не найдено.</summary>
-    private static string? InstalledRoot()
+    private static string? InstalledRoot(out string? failure)
     {
+        failure = null;
         foreach (var hive in new[] { Registry.LocalMachine, Registry.CurrentUser })
             try
             {
@@ -963,17 +785,23 @@ public partial class MainWindow : Window
                 if (!marker.Exists || (marker.Attributes & FileAttributes.ReparsePoint) != 0)
                     continue;
                 string exePath = Path.Combine(appDir, ExeName);
+                if (!File.Exists(exePath)) exePath = Path.Combine(appDir, UninstallerName);
                 if (!File.Exists(exePath) || !Aura.Core.Tools.ExecutableTrust.IsProtected(exePath))
                     continue;
                 return root;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                failure ??= ex.Message;
+                Log($"Проверка расположения Aura в {hive.Name}: {ex.Message}");
+            }
         return null;
     }
 
     private static void TryDelete(string path)
     {
-        try { if (File.Exists(path)) File.Delete(path); } catch { }
+        try { if (File.Exists(path)) File.Delete(path); }
+        catch (Exception ex) { Log($"Не удалось удалить {path}: {ex.Message}"); }
     }
 
     // ---------------- Окно ----------------

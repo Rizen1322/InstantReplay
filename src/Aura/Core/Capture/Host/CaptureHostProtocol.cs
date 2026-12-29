@@ -62,6 +62,7 @@ internal static class CaptureHostProtocol
     public const int OffPhase = 92;
     public const int OffHeartbeatQpc = 96;
     public const int OffDroppedFrames = 104;
+    public const int OffFailureHResult = 112;       // Отдельно от последней фазы опроса DDA.
     public const int OffMonitorIdentity = 128;      // UTF-16, 512 байт
     public const int MonitorIdentityBytes = 512;
     public const int OffRingHandleBase = 656;       // SlotCount × Int64: NT-хендлы кольца (создаёт воркер)
@@ -89,6 +90,8 @@ internal static class CaptureHostProtocol
         int lastMeta = SlotMetadataOffset(SlotCount - 1) + SlotMetadataBytes;
         return Version > 0
                && SlotCount > 0
+               && OffDroppedFrames + sizeof(long) <= OffFailureHResult
+               && OffFailureHResult + sizeof(int) <= OffMonitorIdentity
                && SlotMetadataBase > OffPublishedEpoch + sizeof(long)
                && lastMeta <= HeaderBytes
                && OffRingHandleBase + SlotCount * sizeof(long) <= OffChildFenceHandle

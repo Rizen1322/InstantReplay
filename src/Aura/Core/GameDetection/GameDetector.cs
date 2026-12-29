@@ -20,19 +20,45 @@ namespace Aura.Core.GameDetection;
 /// </summary>
 public static class GameDetector
 {
-    private static GameDatabase _database = GameDatabase.Load();
-
-    /// <summary>Своё имя процесса: окно самой Aura игрой считать нельзя ни при каком раскладе.</summary>
+    private static ForegroundCache _cache = CreateCache();
     private static readonly string SelfProcess = GetSelfName();
 
-    // Кэш последнего ответа. Ключ — пара (pid, hwnd), а не только pid: номер процесса
-    // система переиспользует, а окно принадлежит конкретному процессу, и у нового
-    // процесса будет другое окно. Совпадение и pid, и hwnd на другой программе —
-    // случай, которым можно пренебречь.
-    private static readonly object _cacheSync = new();
-    private static uint _cachedPid;
-    private static IntPtr _cachedHwnd;
-    private static string _cachedName = "";
+    // Только данные процесса и базы переживают очередной опрос. Полноэкранный
+    // режим может измениться при прежних PID и HWND в обе стороны.
+    internal sealed class GameName(string name, bool requiresFullscreen = false, string? path = null)
+    {
+        private string? _displayName;
+
+        public string ForWindow(IntPtr hwnd, Func<IntPtr, bool> coversMonitor)
+        {
+            if (requiresFullscreen && !coversMonitor(hwnd)) return "Desktop";
+            // Чтение ресурсов EXE по-прежнему не требуется для обычного окна.
+            return _displayName ??= path is null ? name : ReadDisplayName(name, path);
+        }
+    }
+
+    internal sealed class ForegroundCache(Func<uint, GameName> resolve, Func<IntPtr, bool> coversMonitor)
+    {
+        private sealed record Entry(uint Pid, IntPtr Window, GameName Game);
+        private Entry? _last;
+
+        public string Lookup(uint pid, IntPtr hwnd)
+        {
+            var entry = Volatile.Read(ref _last);
+            if (entry is null || entry.Pid != pid || entry.Window != hwnd)
+            {
+                entry = new Entry(pid, hwnd, resolve(pid));
+                Volatile.Write(ref _last, entry);
+            }
+            return entry.Game.ForWindow(hwnd, coversMonitor);
+        }
+    }
+
+    private static ForegroundCache CreateCache()
+    {
+        var database = GameDatabase.Load();
+        return new ForegroundCache(pid => Resolve(pid, database), CoversMonitor);
+    }
 
     private static string GetSelfName()
     {
@@ -41,11 +67,7 @@ public static class GameDetector
     }
 
     /// <summary>Перечитать games.json и сбросить кэш — после правки списков вручную.</summary>
-    public static void ReloadDatabase()
-    {
-        _database = GameDatabase.Load();
-        lock (_cacheSync) { _cachedPid = 0; _cachedHwnd = IntPtr.Zero; _cachedName = ""; }
-    }
+    public static void ReloadDatabase() => Volatile.Write(ref _cache, CreateCache());
 
     public static string DetectForegroundGame()
     {
@@ -54,27 +76,7 @@ public static class GameDetector
             IntPtr hwnd = NativeMethods.GetForegroundWindow();
             if (hwnd == IntPtr.Zero) return "Desktop";
             NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
-            if (pid == 0) return "Desktop";
-
-            // Сначала дешёвая проверка кэша. Process.GetProcessById перечисляет ВСЕ
-            // процессы системы (NtQuerySystemInformation), а движок спрашивает игру
-            // раз в две секунды — на подавляющем большинстве опросов на переднем плане
-            // то же окно того же процесса, и обходиться без перечисления можно.
-            lock (_cacheSync)
-                if (pid == _cachedPid && hwnd == _cachedHwnd)
-                    return _cachedName;
-
-            using var proc = Process.GetProcessById((int)pid);
-            string exe = proc.ProcessName;
-
-            string? name = Resolve(proc, exe, hwnd);
-
-            // null: окно пока не похоже на игру (не на весь экран и не из папки
-            // игр). Не кэшируем: игра часто стартует окном и через секунду
-            // разворачивается, и ответ должен смениться вместе с ней.
-            if (name is null) return "Desktop";
-            lock (_cacheSync) { _cachedPid = pid; _cachedHwnd = hwnd; _cachedName = name; }
-            return name;
+            return pid == 0 ? "Desktop" : Volatile.Read(ref _cache).Lookup(pid, hwnd);
         }
         catch (Exception ex)
         {
@@ -83,47 +85,31 @@ public static class GameDetector
         }
     }
 
-    /// <summary>
-    /// Разрешение имени без кэша, самая дорогая часть. null: программа неизвестна
-    /// и её окно на игру не похоже.
-    /// </summary>
-    private static string? Resolve(Process proc, string exe, IntPtr hwnd)
+    private static GameName Resolve(uint pid, GameDatabase database)
     {
-        var database = _database;
-
-        // Словарь игр проверяем первым: если имя вдруг попадёт и в список
-        // исключений, игра всё равно выиграет.
-        if (database.TryGetGame(exe, out var known)) return Sanitize(known);
-        if (exe.Equals(SelfProcess, StringComparison.OrdinalIgnoreCase)) return "Desktop";
-        if (database.IsIgnored(exe)) return "Desktop";
+        using var proc = Process.GetProcessById((int)pid);
+        string exe = proc.ProcessName;
+        if (database.TryGetGame(exe, out var known)) return new(Sanitize(known));
+        if (exe.Equals(SelfProcess, StringComparison.OrdinalIgnoreCase) || database.IsIgnored(exe))
+            return new("Desktop");
 
         string? path = null;
         try { path = proc.MainModule?.FileName; }
         catch { /* MainModule недоступен у процессов с более высокими правами */ }
+        if (IsWindowsComponent(path)) return new("Desktop");
+        if (SteamFolderName(path) is { } steamName) return new(Sanitize(steamName));
+        return new(Sanitize(exe), requiresFullscreen: !IsGameLibraryPath(path), path: path);
+    }
 
-        // Всё из системных папок Windows — точно не игра (игры туда не ставятся)
-        if (IsWindowsComponent(path)) return "Desktop";
-
-        // Незнакомая программа считается игрой, только если она из папки игр
-        // (Steam, Epic, Xbox и другие) или её окно закрывает весь монитор. Иначе
-        // любое окно на переднем плане, от оверлея до утилиты, заводило себе
-        // папку в библиотеке записей.
-        if (!IsGameLibraryPath(path) && !CoversMonitor(hwnd)) return null;
-
-        // У Steam самое точное имя игры: папка в steamapps\common
-        if (SteamFolderName(path) is { } steamName) return Sanitize(steamName);
-
-        // Пробуем человекочитаемое имя из ресурсов exe
-        if (path is not null)
-            try
-            {
-                string? desc = FileVersionInfo.GetVersionInfo(path).FileDescription;
-                if (!string.IsNullOrWhiteSpace(desc) && desc.Length <= 60)
-                    return Sanitize(desc.Trim());
-            }
-            catch { }
-
-        return Sanitize(exe);
+    private static string ReadDisplayName(string fallback, string path)
+    {
+        try
+        {
+            string? desc = FileVersionInfo.GetVersionInfo(path).FileDescription;
+            if (!string.IsNullOrWhiteSpace(desc) && desc.Length <= 60) return Sanitize(desc.Trim());
+        }
+        catch { /* Нет доступа к ресурсам EXE, остаётся имя процесса. */ }
+        return fallback;
     }
 
     /// <summary>Куда ставят игры магазины и лаунчеры.</summary>
@@ -185,17 +171,5 @@ public static class GameDetector
     }
 
     /// <summary>Имя папки без запрещённых символов.</summary>
-    internal static string Sanitize(string name)
-    {
-        foreach (char c in Path.GetInvalidFileNameChars())
-            name = name.Replace(c, '_');
-        name = name.Trim().TrimEnd('.');
-        if (name.Length > 100) name = name[..100].TrimEnd('.', ' ');
-        if (name.Length > 0 && char.IsHighSurrogate(name[^1])) name = name[..^1];
-        string stem = name.Split('.')[0].TrimEnd(' ').ToUpperInvariant();
-        if (stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$" ||
-            (stem.Length == 4 && (stem.StartsWith("COM") || stem.StartsWith("LPT")) &&
-             "123456789¹²³".Contains(stem[3]))) name = "_" + name;
-        return string.IsNullOrWhiteSpace(name) ? "Desktop" : name;
-    }
+    internal static string Sanitize(string name) => Storage.FileNaming.GameFolder(name);
 }

@@ -17,6 +17,8 @@ public sealed class AacDecoder : IDisposable
 
     private readonly IMFTransform _transform;
     private int _outputSize;
+    private long? _lastInput;
+    private bool _completed;
     private byte[] _outBuffer = new byte[16384];
 
     public int Channels { get; }
@@ -24,28 +26,35 @@ public sealed class AacDecoder : IDisposable
     public AacDecoder(int sampleRate, int channels, byte[] audioSpecificConfig)
     {
         Channels = channels;
-        _transform = Create();
-
-        // MF_MT_USER_DATA декодера — хвост HEAACWAVEINFO (12 байт) и AudioSpecificConfig:
-        // тот же формат, что отдаёт энкодер (см. Mp4AudioFormat.AscFromMfUserData)
-        var userData = new byte[12 + audioSpecificConfig.Length];
-        audioSpecificConfig.CopyTo(userData, 12);
-        using (var input = MediaFactory.MFCreateMediaType())
+        _transform = AacTransform.Create(ClsidAacDecoder);
+        try
         {
-            input.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Audio);
-            input.Set(MediaTypeAttributeKeys.Subtype, AudioFormatGuids.Aac);
-            input.Set(MediaTypeAttributeKeys.AudioSamplesPerSecond, (uint)sampleRate);
-            input.Set(MediaTypeAttributeKeys.AudioNumChannels, (uint)channels);
-            input.Set(MediaTypeAttributeKeys.AacPayloadType, 0u);   // сырой AAC, без ADTS
-            input.SetBlob(MediaTypeAttributeKeys.UserData, userData);
-            _transform.SetInputType(0, input, 0);
+            // MF_MT_USER_DATA декодера — хвост HEAACWAVEINFO (12 байт) и AudioSpecificConfig:
+            // тот же формат, что отдаёт энкодер (см. Mp4AudioFormat.AscFromMfUserData)
+            var userData = new byte[12 + audioSpecificConfig.Length];
+            audioSpecificConfig.CopyTo(userData, 12);
+            using (var input = MediaFactory.MFCreateMediaType())
+            {
+                input.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Audio);
+                input.Set(MediaTypeAttributeKeys.Subtype, AudioFormatGuids.Aac);
+                input.Set(MediaTypeAttributeKeys.AudioSamplesPerSecond, (uint)sampleRate);
+                input.Set(MediaTypeAttributeKeys.AudioNumChannels, (uint)channels);
+                input.Set(MediaTypeAttributeKeys.AacPayloadType, 0u);   // сырой AAC, без ADTS
+                input.SetBlob(MediaTypeAttributeKeys.UserData, userData);
+                _transform.SetInputType(0, input, 0);
+            }
+            // Выход берём из предложенных декодером: собранный вручную тип он отвергает
+            // (у него свои обязательные атрибуты). Нужен float с тем же числом каналов.
+            SelectOutputType();
+            UpdateOutputSize();
+            _transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, UIntPtr.Zero);
+            _transform.ProcessMessage(TMessageType.MessageNotifyStartOfStream, UIntPtr.Zero);
         }
-        // Выход берём из предложенных декодером: собранный вручную тип он отвергает
-        // (у него свои обязательные атрибуты). Нужен float с тем же числом каналов.
-        SelectOutputType();
-        UpdateOutputSize();
-        _transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, UIntPtr.Zero);
-        _transform.ProcessMessage(TMessageType.MessageNotifyStartOfStream, UIntPtr.Zero);
+        catch
+        {
+            _transform.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -59,7 +68,7 @@ public sealed class AacDecoder : IDisposable
         {
             IMFMediaType offered;
             try { offered = _transform.GetOutputAvailableType(0, index); }
-            catch { break; }
+            catch (SharpGen.Runtime.SharpGenException ex) when (ex.ResultCode == ResultCode.NoMoreTypes) { break; }
             using (offered)
             {
                 if (offered.GetGUID(MediaTypeAttributeKeys.Subtype) != AudioFormatGuids.Float ||
@@ -78,38 +87,33 @@ public sealed class AacDecoder : IDisposable
             Math.Max(_transform.GetOutputStreamInfo(0).Size, 1024 * Channels * 4 * 2));
     }
 
-    private static IMFTransform Create()
-    {
-        var type = Type.GetTypeFromCLSID(ClsidAacDecoder, throwOnError: true)!;
-        object instance = Activator.CreateInstance(type)!;
-        IntPtr unknown = Marshal.GetIUnknownForObject(instance);
-        try
-        {
-            Guid iid = typeof(IMFTransform).GUID;
-            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(unknown, in iid, out IntPtr transform));
-            return new IMFTransform(transform);
-        }
-        finally
-        {
-            Marshal.Release(unknown);
-            Marshal.FinalReleaseComObject(instance);
-        }
-    }
-
     /// <summary>Декодировать кадр; сэмплы (чередование каналов) дописываются в <paramref name="pcm"/>.</summary>
     public void Decode(ReadOnlySpan<byte> frame, long ptsTicks, List<float> pcm)
     {
+        if (_completed) throw new InvalidOperationException("Передача AAC после завершения декодирования");
         using (var buffer = MediaFactory.MFCreateMemoryBuffer(frame.Length))
         using (var sample = MediaFactory.MFCreateSample())
         {
             buffer.Lock(out IntPtr ptr, out _, out _);
-            unsafe { frame.CopyTo(new Span<byte>((void*)ptr, frame.Length)); }
-            buffer.Unlock();
+            try { unsafe { frame.CopyTo(new Span<byte>((void*)ptr, frame.Length)); } }
+            finally { buffer.Unlock(); }
             buffer.CurrentLength = frame.Length;
             sample.AddBuffer(buffer);
             sample.SampleTime = ptsTicks;
             _transform.ProcessInput(0, sample, 0);
         }
+        _lastInput = ptsTicks;
+        Drain(pcm);
+    }
+
+    /// <summary>Добавить оставшийся PCM в конец списка, закрыв ввод.</summary>
+    public void Complete(List<float> pcm)
+    {
+        if (_completed) return;
+        _completed = true;
+        if (_lastInput is null) return;
+        _transform.ProcessMessage(TMessageType.MessageNotifyEndOfStream, UIntPtr.Zero);
+        _transform.ProcessMessage(TMessageType.MessageCommandDrain, UIntPtr.Zero);
         Drain(pcm);
     }
 
@@ -125,18 +129,16 @@ public sealed class AacDecoder : IDisposable
             var hr = _transform.ProcessOutput(ProcessOutputFlags.None, 1, ref output, out _);
             output.Events?.Dispose();
 
-            if (hr == Vortice.MediaFoundation.ResultCode.TransformStreamChange)
+            switch (AacTransform.CheckOutput(hr.Code, _lastInput, renegotiated))
             {
-                // Декодер сменил выходной формат (задержка/upmix): без нового
-                // SetOutputType он дальше не отдаст ни одного кадра. Сэмпл и буфер
-                // освободит using, на следующем проходе соберём их под новый размер.
-                if (++renegotiated > 8) return;
-                SelectOutputType();
-                UpdateOutputSize();
-                continue;
+                case AacOutput.NeedInput:
+                    return;
+                case AacOutput.Renegotiate:
+                    renegotiated++;
+                    SelectOutputType();
+                    UpdateOutputSize();
+                    continue;
             }
-            // MF_E_TRANSFORM_NEED_MORE_INPUT (и прочие ошибки) — на выходе пока пусто
-            if (hr.Failure) return;
 
             using var contiguous = sample.ConvertToContiguousBuffer();
             contiguous.Lock(out IntPtr ptr, out _, out int length);
@@ -146,13 +148,11 @@ public sealed class AacDecoder : IDisposable
                 Marshal.Copy(ptr, _outBuffer, 0, length);
             }
             finally { contiguous.Unlock(); }
-            pcm.AddRange(MemoryMarshal.Cast<byte, float>(_outBuffer.AsSpan(0, length - length % 4)));
+            if (length == 0 || length % (Channels * sizeof(float)) != 0)
+                throw new InvalidDataException($"Некорректная длина PCM {length}, каналов {Channels}");
+            pcm.AddRange(MemoryMarshal.Cast<byte, float>(_outBuffer.AsSpan(0, length)));
         }
     }
 
-    public void Dispose()
-    {
-        try { _transform.ProcessMessage(TMessageType.MessageNotifyEndStreaming, UIntPtr.Zero); } catch { }
-        _transform.Dispose();
-    }
+    public void Dispose() => AacTransform.EndStreaming(_transform);
 }

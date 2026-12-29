@@ -25,6 +25,31 @@ internal static class RecordingStopCheck
             var block = engineType.GetMethod("EnterTerminalCaptureBlockedLocked", Private)!;
             var fault = engineType.GetMethod("OnRecorderFaulted", Private)!;
 
+            // Не поднимаем устройства. В состоянии восстановления намерение начать
+            // запись запоминается до появления энкодера.
+            Set("_state", EngineState.Recovering);
+            var staleStart = engine.CaptureRecordingStart();
+            var stopBeforeUi = engine.RequestRecordingStop();
+            engine.StartRequestedRecording(staleStart);
+            Require(!engine.IsRecordingToFile, "Start in the UI queue outlived Stop");
+            engine.StopRequestedRecording(stopBeforeUi);
+            engine.StartRecordingToFile();
+            Require(engine.IsRecordingToFile, "Fresh start after Stop was discarded");
+            var betweenParts = engine.RequestRecordingStop();
+            int gapStops = 0;
+            void CountGapStop(bool active) { if (!active) gapStops++; }
+            engine.RecordingChanged += CountGapStop;
+            lock (lifecycle) engineType.GetMethod("ResumeRecordingLocked", Private)!.Invoke(engine, null);
+            Require(gapStops == 0 && engine.IsRecordingToFile, "Recovery attempted to start a new part after Stop");
+            engine.StopRequestedRecording(betweenParts);
+            Require(!engine.IsRecordingToFile && gapStops == 1, "Stop in the gap did not close the logical recording exactly once");
+            engine.StartRecordingToFile();
+            engine.StopRequestedRecording(betweenParts);
+            Require(engine.IsRecordingToFile && gapStops == 1, "Stale Stop closed a new recording");
+            engine.RecordingChanged -= CountGapStop;
+            engine.StopRecordingToFile();
+            Console.WriteLine("PASS: delayed Start, Stop between segments, and stale Stop after a fresh start");
+
             using (var recorder = new ManualRecorder(Path.Combine(root.FullName, "fault.mp4"),
                        _ => throw new InvalidOperationException("No frames expected"), [], 1))
             {
@@ -47,7 +72,7 @@ internal static class RecordingStopCheck
                 Set("_recorderDetached", true);
                 Set("_continuousRecordingRequested", true);
                 audioRunning.SetValue(audio, true);
-                lock (lifecycle) block.Invoke(engine, [recovery, "simulated recovery failure"]);
+                lock (lifecycle) block.Invoke(engine, [recovery.Token, "simulated recovery failure"]);
                 Require(engine.CaptureBlocked && engine.ReplayBufferAvailable && !engine.IsRecordingToFile &&
                         !(bool)audioRunning.GetValue(audio)!, "Terminal recovery did not close the detached recording and audio");
             }
@@ -58,15 +83,20 @@ internal static class RecordingStopCheck
             Set("_continuousRecordingRequested", true);
             audioRunning.SetValue(audio, true);
             int stoppedEvents = 0;
+            engine.RecordingChanged += _ => throw new InvalidOperationException("Broken recording observer");
+            engine.StateChanged += _ => throw new InvalidOperationException("Broken state observer");
+            engine.Warning += _ => throw new InvalidOperationException("Broken warning observer");
+            int stoppedStates = 0;
+            engine.StateChanged += state => { if (state == EngineState.Stopped) stoppedStates++; };
             engine.RecordingChanged += active => { if (!active) stoppedEvents++; };
             lock (lifecycle) engineType.GetMethod("ResumeRecordingLocked", Private)!.Invoke(engine, null);
-            Require(stoppedEvents == 1 && engine.State == EngineState.Stopped && !engine.IsRecordingToFile &&
+            Require(stoppedEvents == 1 && stoppedStates == 1 && engine.State == EngineState.Stopped && !engine.IsRecordingToFile &&
                     !(bool)audioRunning.GetValue(audio)!, "Failed recording resume left capture running or missed its stop event");
 
             engine.Stop();
             using var stale = new CancellationTokenSource();
             stale.Cancel();
-            lock (lifecycle) block.Invoke(engine, [stale, "stale failure"]);
+            lock (lifecycle) block.Invoke(engine, [stale.Token, "stale failure"]);
             Require(engine.State == EngineState.Stopped && engine.CaptureBlockedReason is null,
                 "A stale recovery failure overwrote a completed Stop");
             Console.WriteLine("PASS: recorder fault stops recording-only capture; terminal recovery closes audio/file and respects Stop");

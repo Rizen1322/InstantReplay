@@ -15,6 +15,8 @@
 #define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117
 #define GL_ALREADY_SIGNALED 0x911A
 #define GL_CONDITION_SATISFIED 0x911C
+#define GL_TIMEOUT_EXPIRED 0x911B
+#define GL_WAIT_FAILED 0x911D
 
 typedef struct __GLsync *GLsync;
 typedef GLsync(APIENTRY *aura_gl_fence_sync_fn)(GLenum, GLbitfield);
@@ -28,6 +30,27 @@ typedef void(APIENTRY *aura_gl_buffer_data_fn)(GLenum, ptrdiff_t, const void *, 
 typedef void *(APIENTRY *aura_gl_map_buffer_fn)(GLenum, GLenum);
 typedef GLboolean(APIENTRY *aura_gl_unmap_buffer_fn)(GLenum);
 typedef void(APIENTRY *aura_gl_bind_framebuffer_fn)(GLenum, GLuint);
+
+typedef struct aura_frame_cursor {
+    int32_t visible;
+    int32_t client_x;
+    int32_t client_y;
+    uint32_t handle;
+} aura_frame_cursor;
+
+static aura_frame_cursor sample_frame_cursor(HWND window)
+{
+    aura_frame_cursor sample = {0};
+    CURSORINFO cursor = {0};
+    cursor.cbSize = sizeof(cursor);
+    if (window == NULL || !GetCursorInfo(&cursor) || (cursor.flags & CURSOR_SHOWING) == 0 ||
+        cursor.hCursor == NULL || !ScreenToClient(window, &cursor.ptScreenPos)) return sample;
+    sample.visible = 1;
+    sample.client_x = cursor.ptScreenPos.x;
+    sample.client_y = cursor.ptScreenPos.y;
+    sample.handle = (uint32_t)(uintptr_t)cursor.hCursor;
+    return sample;
+}
 
 typedef struct aura_gl_capture_state {
     aura_gl_gen_buffers_fn gen_buffers;
@@ -45,12 +68,10 @@ typedef struct aura_gl_capture_state {
     /* Когда в PBO попросили кадр: это и есть время кадра, а не миг чтения.
        Читается PBO через два захвата, и штамп «сейчас» опаздывал на ~33 мс. */
     uint64_t issue_100ns[3];
+    aura_frame_cursor cursors[3];
     /* Готовность чтения кадра в PBO: без неё glMapBuffer на загруженной
        видеокарте останавливал поток отрисовки игры до конца копирования. */
     GLsync fences[3];
-    /* Сколько раз подряд кадр пропущен из-за неготовности: при постоянной
-       перегрузке пропускать всё подряд нельзя, иначе запись встанет вовсе. */
-    int skipped_in_row;
     int width;
     int height;
     int stride;
@@ -109,11 +130,8 @@ static int load_functions(aura_gl_capture_state *state)
     state->fence_sync = (aura_gl_fence_sync_fn)load_gl_function("glFenceSync", NULL);
     state->client_wait_sync = (aura_gl_client_wait_sync_fn)load_gl_function("glClientWaitSync", NULL);
     state->delete_sync = (aura_gl_delete_sync_fn)load_gl_function("glDeleteSync", NULL);
-    if (state->fence_sync == NULL || state->client_wait_sync == NULL || state->delete_sync == NULL) {
-        state->fence_sync = NULL;
-        state->client_wait_sync = NULL;
-        state->delete_sync = NULL;
-    }
+    // Без пробы готовности glMapBuffer может остановить поток рендеринга.
+    if (state->fence_sync == NULL || state->client_wait_sync == NULL || state->delete_sync == NULL) return 0;
     return state->gen_buffers != NULL && state->delete_buffers != NULL &&
            state->bind_buffer != NULL && state->buffer_data != NULL &&
            state->map_buffer != NULL && state->unmap_buffer != NULL;
@@ -136,7 +154,6 @@ static void flush_pipeline(aura_gl_capture_state *state)
     state->write_index = 0;
     state->read_index = 0;
     state->pending_count = 0;
-    state->skipped_in_row = 0;
     state->issued_count = 0;
     state->next_issue_100ns = 0;
 }
@@ -154,7 +171,6 @@ static void release_current_context(aura_gl_capture_state *state)
     state->write_index = 0;
     state->read_index = 0;
     state->pending_count = 0;
-    state->skipped_in_row = 0;
     state->issued_count = 0;
     state->next_issue_100ns = 0;
 }
@@ -182,7 +198,6 @@ static int initialize_ring(aura_gl_capture_state *state, int width, int height, 
         state->write_index = 0;
         state->read_index = 0;
         state->pending_count = 0;
-        state->skipped_in_row = 0;
         state->issued_count = 0;
         state->next_issue_100ns = 0;
     }
@@ -218,11 +233,17 @@ static int initialize_ring(aura_gl_capture_state *state, int width, int height, 
     return 1;
 }
 
-static int publish_frame(
+typedef struct aura_pending_publication {
+    aura_game_hook_frame_slot_header *slot;
+    LONG64 completed_lock;
+} aura_pending_publication;
+
+static int stage_frame(
     aura_hook_ipc *ipc,
     const aura_gl_capture_state *state,
     const uint8_t *pixels,
-    uint64_t timestamp_100ns)
+    unsigned index,
+    aura_pending_publication *pending)
 {
     aura_game_hook_header *header = ipc->header;
     int64_t sequence = InterlockedCompareExchange64(
@@ -244,15 +265,17 @@ static int publish_frame(
     MemoryBarrier();
 
     slot->frame_sequence = sequence;
-    slot->timestamp_100ns = (int64_t)timestamp_100ns;
+    slot->timestamp_100ns = (int64_t)state->issue_100ns[index];
     slot->route_epoch = state->route_epoch;
     slot->width = state->width;
     slot->height = state->height;
     slot->stride = state->stride;
     slot->byte_count = state->byte_count;
-    CURSORINFO cursor = {0};
-    cursor.cbSize = sizeof(cursor);
-    slot->cursor_visible = GetCursorInfo(&cursor) && (cursor.flags & CURSOR_SHOWING) != 0 ? 1 : 0;
+    aura_frame_cursor cursor = state->cursors[index];
+    slot->cursor_visible = cursor.visible;
+    slot->cursor_client_x = cursor.client_x;
+    slot->cursor_client_y = cursor.client_y;
+    slot->cursor_handle = cursor.handle;
     uint8_t *destination = mapping + payload_offset;
     for (int row = 0; row < state->height; ++row) {
         const uint8_t *source_row = pixels +
@@ -262,15 +285,28 @@ static int publish_frame(
                (size_t)state->stride);
     }
 
-    InterlockedExchange((volatile LONG *)&header->width, state->width);
-    InterlockedExchange((volatile LONG *)&header->height, state->height);
-    InterlockedExchange((volatile LONG *)&header->stride, state->stride);
+    pending->slot = slot;
+    pending->completed_lock = lock_value + 2;
+    return 1;
+}
+
+/* Читатель не должен принять пиксели до подтверждения glUnmapBuffer. */
+static void finish_frame(aura_hook_ipc *ipc, aura_pending_publication *pending, bool valid)
+{
+    aura_game_hook_frame_slot_header *slot = pending->slot;
+    if (slot == NULL) return;
+    if (!valid) slot->frame_sequence = 0;
     MemoryBarrier();
-    InterlockedExchange64((volatile LONG64 *)&slot->sequence_lock, lock_value + 2);
-    InterlockedExchange64((volatile LONG64 *)&header->newest_sequence, sequence);
+    InterlockedExchange64((volatile LONG64 *)&slot->sequence_lock, pending->completed_lock);
+    if (!valid) return;
+    aura_game_hook_header *header = ipc->header;
+    InterlockedExchange((volatile LONG *)&header->width, slot->width);
+    InterlockedExchange((volatile LONG *)&header->height, slot->height);
+    InterlockedExchange((volatile LONG *)&header->stride, slot->stride);
+    MemoryBarrier();
+    InterlockedExchange64((volatile LONG64 *)&header->newest_sequence, slot->frame_sequence);
     InterlockedIncrement64((volatile LONG64 *)&header->frames_published);
     SetEvent(ipc->frame_ready_event);
-    return 1;
 }
 
 static bool try_drain_oldest_pbo(
@@ -278,37 +314,29 @@ static bool try_drain_oldest_pbo(
     aura_gl_capture_state *state,
     aura_gl_capture_result *out_result)
 {
-    unsigned read_index = state->read_index;
-    int ready = 1;
-    if (state->fences[read_index] != NULL) {
-        GLenum wait = state->client_wait_sync(state->fences[read_index], 0, 0);
-        ready = wait == GL_ALREADY_SIGNALED || wait == GL_CONDITION_SATISFIED;
-        if (!ready && state->skipped_in_row >= 1) ready = 1;
-        if (!ready) {
-            ++state->skipped_in_row;
-            InterlockedIncrement64((volatile LONG64 *)&ipc->header->frames_dropped);
-            return false;
+    unsigned index = state->read_index;
+    GLsync fence = state->fences[index];
+    GLenum wait = fence != NULL ? state->client_wait_sync(fence, 0, 0) : GL_WAIT_FAILED;
+    if (wait == GL_TIMEOUT_EXPIRED) return false;
+
+    drop_fence(state, index);
+    bool published = false;
+    if (wait == GL_ALREADY_SIGNALED || wait == GL_CONDITION_SATISFIED) {
+        state->bind_buffer(GL_PIXEL_PACK_BUFFER, state->pbos[index]);
+        const uint8_t *pixels = (const uint8_t *)state->map_buffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
+        if (pixels != NULL) {
+            aura_pending_publication pending = {0};
+            int staged = stage_frame(ipc, state, pixels, index, &pending);
+            GLboolean unmapped = state->unmap_buffer(GL_PIXEL_PACK_BUFFER);
+            published = staged && unmapped == GL_TRUE;
+            finish_frame(ipc, &pending, published);
         }
     }
-    state->skipped_in_row = 0;
 
-    drop_fence(state, read_index);
-    state->bind_buffer(GL_PIXEL_PACK_BUFFER, state->pbos[read_index]);
-    const uint8_t *pixels = (const uint8_t *)state->map_buffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
-    if (pixels != NULL) {
-        int published = publish_frame(ipc, state, pixels, state->issue_100ns[read_index]);
-        GLboolean unmapped = state->unmap_buffer(GL_PIXEL_PACK_BUFFER);
-        if (published && unmapped == GL_TRUE) {
-            *out_result = AURA_GL_CAPTURE_PUBLISHED;
-        } else {
-            InterlockedIncrement64((volatile LONG64 *)&ipc->header->frames_dropped);
-            *out_result = AURA_GL_CAPTURE_FAILED;
-        }
-    } else {
+    if (!published)
         InterlockedIncrement64((volatile LONG64 *)&ipc->header->frames_dropped);
-    }
-
-    state->read_index = (read_index + 1) % 3;
+    *out_result = published ? AURA_GL_CAPTURE_PUBLISHED : AURA_GL_CAPTURE_FAILED;
+    state->read_index = (index + 1) % 3;
     --state->pending_count;
     return true;
 }
@@ -393,8 +421,11 @@ aura_gl_capture_result aura_gl_capture_present(aura_hook_ipc *ipc, HDC dc)
 
     // Если все 3 PBO уже в полёте, сначала освобождаем самый старый PBO, чтобы не
     // перезаписать буфер, в который GPU ещё копирует предыдущий кадр.
-    if (state->pending_count == 3) {
+    bool full = state->pending_count == 3;
+    if (full) {
         if (!try_drain_oldest_pbo(ipc, state, &result)) {
+            // Отложенный PBO остаётся в очереди. Пропущен только новый кадр.
+            InterlockedIncrement64((volatile LONG64 *)&ipc->header->frames_dropped);
             goto restore_gl;
         }
     }
@@ -404,6 +435,8 @@ aura_gl_capture_result aura_gl_capture_present(aura_hook_ipc *ipc, HDC dc)
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadBuffer(GL_BACK);
     while (glGetError() != GL_NO_ERROR) { }
+    state->cursors[write_index] = sample_frame_cursor(window);
+    state->issue_100ns[write_index] = now_100ns();
     glReadPixels(0, 0, width, height, GL_BGRA, GL_UNSIGNED_BYTE, (void *)0);
     GLenum read_error = glGetError();
     if (read_error != GL_NO_ERROR) {
@@ -411,10 +444,13 @@ aura_gl_capture_result aura_gl_capture_present(aura_hook_ipc *ipc, HDC dc)
         result = AURA_GL_CAPTURE_FAILED;
         goto restore_gl;
     }
-    state->issue_100ns[write_index] = now;
     drop_fence(state, write_index);
-    if (state->fence_sync != NULL)
-        state->fences[write_index] = state->fence_sync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    state->fences[write_index] = state->fence_sync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (state->fences[write_index] == NULL) {
+        InterlockedIncrement64((volatile LONG64 *)&ipc->header->frames_dropped);
+        result = AURA_GL_CAPTURE_FAILED;
+        goto restore_gl;
+    }
     state->write_index = (write_index + 1) % 3;
     ++state->pending_count;
     ++state->issued_count;
@@ -422,7 +458,7 @@ aura_gl_capture_result aura_gl_capture_present(aura_hook_ipc *ipc, HDC dc)
     if (result != AURA_GL_CAPTURE_PUBLISHED && result != AURA_GL_CAPTURE_FAILED)
         result = AURA_GL_CAPTURE_ISSUED;
 
-    if (state->pending_count == 3) {
+    if (!full && state->pending_count == 3) {
         (void)try_drain_oldest_pbo(ipc, state, &result);
     }
 

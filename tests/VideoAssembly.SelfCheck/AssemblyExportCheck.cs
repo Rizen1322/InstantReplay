@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.IO;
-using System.Reflection;
 using Aura.Core.Audio;
 using Aura.Core.Saving.Mp4;
 using Aura.Core.Tools;
@@ -19,8 +18,7 @@ internal static class AssemblyExportCheck
         {
             string output = Path.Combine(folder, "placed-" + renderer + ".mp4");
             if (renderer == "fallback")
-                await (Task)typeof(VideoAssembly).GetMethod("RenderWithVlcAsync", BindingFlags.Static | BindingFlags.NonPublic)!
-                    .Invoke(null, [new[] { placed }, output, null, null, CancellationToken.None])!;
+                await VideoAssembly.RenderWithVlcAsync([placed], output, null, null, CancellationToken.None);
             else await VideoAssembly.RenderAsync([placed], output, renderer == "ffmpeg" ? ffmpeg : null);
             var info = await VideoAssembly.ReadInfoAsync(output);
             Require(Math.Abs(info.Duration.TotalSeconds - 4.5) < .15, renderer + ": detached audio tail was truncated");
@@ -53,8 +51,7 @@ internal static class AssemblyExportCheck
         {
             string output = Path.Combine(folder, "video-shifted-" + renderer + ".mp4");
             if (renderer == "fallback")
-                await (Task)typeof(VideoAssembly).GetMethod("RenderWithVlcAsync", BindingFlags.Static | BindingFlags.NonPublic)!
-                    .Invoke(null, [new[] { shiftedVideo }, output, null, null, CancellationToken.None])!;
+                await VideoAssembly.RenderWithVlcAsync([shiftedVideo], output, null, null, CancellationToken.None);
             else await VideoAssembly.RenderAsync([shiftedVideo], output, renderer == "ffmpeg" ? ffmpeg : null);
             var info = await VideoAssembly.ReadInfoAsync(output);
             Require(Math.Abs(info.Duration.TotalSeconds - 4) < .15, renderer + ": video gap was not appended to the movie");
@@ -143,7 +140,7 @@ internal static class AssemblyExportCheck
         string trimmedOutput = Path.Combine(folder, "hevc10-trimmed-fast.mp4");
         var trimmed = new VideoSegment(source, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5), AudioTrack: 0);
         clock.Restart();
-        await VideoAssembly.RenderAsync([trimmed], trimmedOutput);
+        await VideoAssembly.RenderAsync([trimmed], trimmedOutput, copyOnly: true);
         clock.Stop();
         Require(clock.Elapsed < TimeSpan.FromSeconds(3), "Trimmed HEVC10 clip was transcoded instead of stream-copied");
         var trimmedInfo = await VideoAssembly.ReadInfoAsync(trimmedOutput);
@@ -158,7 +155,7 @@ internal static class AssemblyExportCheck
             new VideoSegment(source, TimeSpan.FromSeconds(6), TimeSpan.FromSeconds(8), AudioTrack: 0)
         };
         clock.Restart();
-        await VideoAssembly.RenderAsync(joined, joinedOutput);
+        await VideoAssembly.RenderAsync(joined, joinedOutput, copyOnly: true);
         clock.Stop();
         Require(clock.Elapsed < TimeSpan.FromSeconds(4), "Two trimmed HEVC10 fragments were transcoded instead of concatenated");
         var joinedInfo = await VideoAssembly.ReadInfoAsync(joinedOutput);

@@ -95,6 +95,7 @@ internal sealed class WgcCaptureSession : IScreenCapture
         lock (_sync)
         {
             StopInternal();
+            if (!StopCompleted) throw new InvalidOperationException("Предыдущий колбэк WGC не завершился");
             _monitorIndex = monitorIndex;
             _targetFps = targetFps;
             _generation = generation;
@@ -305,7 +306,7 @@ internal sealed class WgcCaptureSession : IScreenCapture
         Interlocked.Increment(ref _callbacksInFlight);
         try
         {
-            DrainFrames(sender);
+            if (_prepared) DrainFrames(sender);
         }
         catch (CaptureFrameSizeMismatchException ex)
         {
@@ -333,7 +334,8 @@ internal sealed class WgcCaptureSession : IScreenCapture
         }
         finally
         {
-            Interlocked.Decrement(ref _callbacksInFlight);
+            if (Interlocked.Decrement(ref _callbacksInFlight) == 0)
+                Volatile.Read(ref _pendingCallbacks)?.TrySetResult();
         }
     }
 
@@ -563,6 +565,8 @@ internal sealed class WgcCaptureSession : IScreenCapture
 
     private void StopInternal()
     {
+        if (!StopCompleted) return;
+        _pendingCallbacks = null;
         _prepared = false;
         _started = false;
         _borderDisablePending = false;
@@ -574,16 +578,18 @@ internal sealed class WgcCaptureSession : IScreenCapture
         // Сначала дожидаемся колбэка, и только потом закрываем пул кадров: закрытие
         // пула ждёт колбэк БЕЗ ограничения. Если колбэк завис (видеокарта или драйвер
         // встали на копии кадра), закрытие вешало весь снос конвейера под замком
-        // жизненного цикла, а с ним и приложение. Пул и сессию тогда бросаем.
+        // жизненного цикла, а с ним и приложение. До выхода колбэка держим
+        // ссылки на пул и сессию и не вызываем их Dispose.
         long deadline = Environment.TickCount64 + 2000;
         while (Volatile.Read(ref _callbacksInFlight) > 0 && Environment.TickCount64 < deadline)
             Thread.Sleep(1);
         if (Volatile.Read(ref _callbacksInFlight) > 0)
         {
             Log.Warn("Capture", $"Колбэк {_sourceName} не завершился за 2 секунды — пул кадров оставлен, чтобы не повиснуть");
-            _abandoned = true;
-            _session = null;
-            _framePool = null;
+            var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref _pendingCallbacks, pending);
+            // Последний колбэк мог выйти, пока устанавливали уведомление.
+            if (Volatile.Read(ref _callbacksInFlight) == 0) pending.TrySetResult();
             return;
         }
 
@@ -595,13 +601,14 @@ internal sealed class WgcCaptureSession : IScreenCapture
     }
 
     /// <summary>Колбэк завис, и объекты захвата брошены: устройство под ним освобождать нельзя.</summary>
-    private bool _abandoned;
-    public bool StopCompleted => !_abandoned;
+    private TaskCompletionSource? _pendingCallbacks;
+    public Task? PendingStop => _pendingCallbacks?.Task;
+    public bool StopCompleted => PendingStop?.IsCompletedSuccessfully != false;
 
     public void Dispose()
     {
         Stop();
-        if (_abandoned) return;   // висящий колбэк ещё держит устройство
+        if (!StopCompleted) return;   // висящий колбэк ещё держит устройство
         _winrtDevice.Dispose();
         D3DContext.Dispose();
         D3DDevice.Dispose();

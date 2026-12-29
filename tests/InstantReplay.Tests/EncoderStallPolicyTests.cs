@@ -6,6 +6,27 @@ namespace InstantReplay.Tests;
 public sealed class EncoderStallPolicyTests
 {
     [Fact]
+    public void Silence_before_the_first_submission_is_idle_but_not_after_it()
+    {
+        Assert.Equal(EncoderStallPolicy.NoInput, EncoderStallPolicy.Progress(0, 0, false));
+        long first = EncoderStallPolicy.Progress(1, 0, false);
+        Assert.NotEqual(EncoderStallPolicy.NoInput, first);
+        Assert.Equal(first, EncoderStallPolicy.Progress(1000, 0, false));
+        Assert.Equal(first, EncoderStallPolicy.Progress(1000, 0, true));
+    }
+
+    [Fact]
+    public void Non_keyframes_only_start_the_keyframe_timer_once()
+    {
+        long waiting = EncoderStallPolicy.Progress(10, 1, false);
+        Assert.Equal(EncoderStallPolicy.WaitingForKeyframe, waiting);
+        Assert.NotEqual(EncoderStallPolicy.Progress(10, 0, false), waiting);
+        Assert.Equal(waiting, EncoderStallPolicy.Progress(1000, 900, false));
+        Assert.Equal(901, EncoderStallPolicy.Progress(1000, 901, true));
+        Assert.Equal(902, EncoderStallPolicy.Progress(1000, 902, true));
+    }
+
+    [Fact]
     public void Sudden_silence_is_a_deadlock_after_four_seconds()
     {
         Assert.Equal(4, EncoderStallPolicy.ThresholdSeconds(0, starving: false));

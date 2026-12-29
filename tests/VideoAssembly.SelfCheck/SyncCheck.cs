@@ -36,19 +36,20 @@ internal static class SyncCheck
         return list;
     }
 
-    public static async Task Run(string? ffmpeg, string root)
+    public static async Task Run(string? ffmpeg, string root, bool useLibx264 = false)
     {
         Directory.CreateDirectory(root);
         Console.WriteLine("SyncCheck: creating fixtures in " + root);
 
         // 1) Фикстура с пустым отрезком elst для звука (+1.5 с):
         // видео 4 с (чёрное) + 2.5 с тона 440 Гц, смещённого на +1.5 с в elst.
-        string elstClip = await CreateAudioElstClipAsync(root, ffmpeg);
+        string? fixtureEncoder = useLibx264 ? null : ffmpeg;
+        string elstClip = await CreateAudioElstClipAsync(root, fixtureEncoder);
         var elstTimings = ReadTimings(elstClip);
         Require(elstTimings.Count == 2 && Math.Abs(elstTimings[1].EmptySeconds - 1.5) < 0.05,
             $"Audio elst fixture timing wrong: count={elstTimings.Count}");
 
-        string[] renderers = ffmpeg is not null ? ["ffmpeg", "windows", "fallback"] : ["windows", "fallback"];
+        string[] renderers = ffmpeg is not null ? [useLibx264 ? "libx264" : "ffmpeg", "windows", "fallback"] : ["windows", "fallback"];
         foreach (string renderer in renderers)
         {
             string outFull = Path.Combine(root, $"elst-full-{renderer}.mp4");
@@ -72,11 +73,11 @@ internal static class SyncCheck
 
         // 2) Фикстура с внутренним разрывом звука (stts-разрыв 1.0 с между t=1.0 и t=2.0):
         // тон 880 Гц лежит только ПОСЛЕ разрыва (t=2.0..4.0), до разрыва (0..1.0) — тишина.
-        string gapClip = await CreateAudioGapClipAsync(root, ffmpeg);
+        string gapClip = await CreateAudioGapClipAsync(root, fixtureEncoder);
         var gapTimings = ReadTimings(gapClip);
         Require(gapTimings.Count == 2 && gapTimings[1].HasGaps, "Audio gap fixture did not record HasGaps=true");
 
-        foreach (string renderer in ffmpeg is not null ? new[] { "ffmpeg", "windows" } : new[] { "windows" })
+        foreach (string renderer in renderers.Where(r => r != "fallback"))
         {
             string outGap = Path.Combine(root, $"gap-{renderer}.mp4");
             await RenderBy(renderer, [new VideoSegment(gapClip, TimeSpan.Zero, TimeSpan.FromSeconds(4))], outGap, ffmpeg);
@@ -90,7 +91,7 @@ internal static class SyncCheck
 
         // 3) Фикстура VFR MP4: 0..2.0 с чёрное при 30 fps (60 кадров с шагом 1/30),
         //    2.0..4.0 с белое при 60 fps (120 кадров с шагом 1/60), звук 440 Гц на 2.0..4.0 с.
-        string vfrClip = await CreateVfrClipAsync(root, ffmpeg);
+        string vfrClip = await CreateVfrClipAsync(root, fixtureEncoder);
         foreach (string renderer in renderers)
         {
             string outVfr = Path.Combine(root, $"vfr-{renderer}.mp4");
@@ -109,30 +110,32 @@ internal static class SyncCheck
 
         // 4) Проверка лимита размера через VLC fallback (bitrateScale)
         string outLimited = Path.Combine(root, "elst-limited-fallback.mp4");
-        await (Task)typeof(VideoAssembly).GetMethod("RenderWithVlcAsync", BindingFlags.Static | BindingFlags.NonPublic)!
-            .Invoke(null, [new[] { new VideoSegment(elstClip, TimeSpan.Zero, TimeSpan.FromSeconds(4)) }, outLimited, 1, null, CancellationToken.None, 0.75])!;
+        await VideoAssembly.RenderWithVlcAsync([new VideoSegment(elstClip, TimeSpan.Zero, TimeSpan.FromSeconds(4))],
+            outLimited, 1, null, CancellationToken.None, 0.75);
         Require(new FileInfo(outLimited).Length <= 1024L * 1024L, "VLC fallback size limit exceeded 1 MB");
         var pcmLim = DecodeAudioPcm(outLimited, out int limRate);
         Require(Amplitude(pcmLim, 2, limRate, 440, 0.5) < 0.01 && Amplitude(pcmLim, 2, limRate, 440, 2.5) > 0.04,
             "VLC fallback size-limited render lost elst audio sync");
         Console.WriteLine("PASS: VLC fallback size-limit compression preserves size cap and audio sync");
+        await CompressionCheck.CheckVlcAudio(root);
+        Require(!Directory.EnumerateFileSystemEntries(root, ".aura-*").Any(), "Temporary render files were left behind");
 
         // 5) Проверка UI на главной странице и в Клипах
         await CheckHomeSelectionUiAsync(elstClip, root);
         Console.WriteLine("PASS: OverviewPage hides SelectItem and ClipsPage ignores foreign ClipItem selection");
+        Console.WriteLine("PASS E-19: ending filtered selection clears hidden cards, stale anchor and menu selection");
     }
 
     internal static Task RenderBy(string renderer, VideoSegment[] segments, string output, string? ffmpeg, int? targetMegabytes = null)
     {
+        if (renderer == "libx264")
+            return EditorIntegrityCheck.RenderLibx264Async(segments, output, ffmpeg!);
         if (renderer == "ffmpeg")
-            return (Task)typeof(VideoAssembly).GetMethod("RenderFfmpegAsync", BindingFlags.Static | BindingFlags.NonPublic)!
-                .Invoke(null, [segments, output, ffmpeg!, targetMegabytes, null, CancellationToken.None, false, false, 0.90])!;
+            return VideoAssembly.RenderFfmpegAsync(segments, output, ffmpeg!, targetMegabytes, null, CancellationToken.None);
         if (renderer == "windows")
-            return (Task)typeof(VideoAssembly).GetMethod("RenderWindowsAsync", BindingFlags.Static | BindingFlags.NonPublic)!
-                .Invoke(null, [segments, output, targetMegabytes, null, CancellationToken.None, null, 0.90])!;
+            return VideoAssembly.RenderWindowsAsync(segments, output, targetMegabytes, null, CancellationToken.None);
         if (renderer == "fallback")
-            return (Task)typeof(VideoAssembly).GetMethod("RenderWithVlcAsync", BindingFlags.Static | BindingFlags.NonPublic)!
-                .Invoke(null, [segments, output, targetMegabytes, null, CancellationToken.None, 0.90])!;
+            return VideoAssembly.RenderWithVlcAsync(segments, output, targetMegabytes, null, CancellationToken.None);
         return VideoAssembly.RenderAsync(segments, output, null, targetMegabytes: targetMegabytes);
     }
 
@@ -388,6 +391,53 @@ internal static class SyncCheck
         return (byte)(sum / Math.Max(1, count));
     }
 
+    private static void CheckFilteredSelection(Aura.Views.ClipsPage page, string sample, string root)
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        var type = page.GetType();
+        T Field<T>(string name) => (T)type.GetField(name, flags)!.GetValue(page)!;
+        object? Call(string name, params object?[] args) => type.GetMethod(name, flags)!.Invoke(page, args);
+        void Filter(string query)
+        {
+            Field<TextBox>("SearchBox").Text = query;
+            Call("Render", true);
+        }
+        var first = new ClipItem(sample, root);
+        string additional = Path.Combine(root, "selectable-recording.mp4");
+        File.Copy(sample, additional);
+        var second = new ClipItem(additional, root);
+        Field<List<ClipItem>>("_all").AddRange([first, second]);
+        // The synthetic catalogue is already loaded. Activate the page through the
+        // same lifecycle as the main window, without reading any personal folders.
+        type.GetField("_loaded", flags)!.SetValue(page, true);
+        Filter("");
+        Require(Field<bool>("_renderPending") && Field<List<ClipItem>>("_shown").Count == 0,
+            "Hidden page rebuilt its catalogue");
+        page.SetActive(true);
+        Require(Field<List<ClipItem>>("_shown").Count == 2, "Activation did not apply pending results");
+        Call("ToggleSelection", second);
+        Call("ToggleSelection", first);
+        Require(ReferenceEquals(Field<ClipItem?>("_anchor"), first), "First selection did not set the anchor");
+        page.SetActive(false);
+        Filter("selectable-recording");
+        Require(ReferenceEquals(Field<ClipItem?>("_anchor"), first), "Hidden page changed the selection");
+        page.SetActive(true);
+        Require(Field<List<ClipItem>>("_shown").SequenceEqual([second]) && Field<ClipItem?>("_anchor") is null,
+            "Filter did not hide the selection anchor");
+        Call("ClearSelection"); // Shared action for Done and Escape.
+        Filter("");
+        Require(!first.IsSelected && !second.IsSelected && ((List<ClipItem>)Call("SelectedItems")!).Count == 0,
+            "A filtered selection remained in the menu after Done");
+        Call("ToggleSelection", first);
+        Filter("selectable-recording");
+        Filter("");
+        Require(!first.IsSelected && !Field<bool>("_selecting"), "Empty selection failed to exit selection mode");
+        Call("ToggleSelection", second);
+        Require(((List<ClipItem>)Call("SelectedItems")!).SequenceEqual([second]), "Old selection returned on next toggle");
+        Call("ClearSelection");
+        page.SetActive(false);
+    }
+
     private static async Task CheckHomeSelectionUiAsync(string sampleMp4, string root)
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -415,6 +465,7 @@ internal static class SyncCheck
                         // Проверяем, что ClipsPage игнорирует чужой ClipItem при событии SelectRequested
                         typeof(Aura.Views.ClipsPage).GetMethod("ToggleSelection", flags)!.Invoke(clips, [foreignClip]);
                         Require(!foreignClip.IsSelected, "ClipsPage.ToggleSelection marked a ClipItem not in _shown");
+                        CheckFilteredSelection(clips, sampleMp4, root);
 
                         // Проверяем, что OverviewPage скрывает SelectItem в контекстном меню карточки
                         var selectItem = new MenuItem { Name = "SelectItem" };

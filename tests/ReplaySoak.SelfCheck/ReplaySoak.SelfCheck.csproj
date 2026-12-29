@@ -9,12 +9,14 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="$(CoreDir)/Buffering/*.cs" />
+    <Compile Include="$(CoreDir)/Audio/AacSilence.cs" />
     <Compile Include="$(CoreDir)/Logging/Log.cs" />
     <Compile Include="$(CoreDir)/Saving/Mp4/*.cs" />
     <Compile Include="$(CoreDir)/Saving/ManualRecorder.cs" />
     <Compile Include="$(CoreDir)/Saving/ReplaySaver.cs" />
     <Compile Include="$(CoreDir)/Settings/Loc.cs" />
     <Compile Include="$(CoreDir)/Settings/AppSettings.cs" />
+    <Compile Include="$(CoreDir)/Hotkeys/HotkeyParser.cs" />
     <Compile Include="$(CoreDir)/Storage/ByteSize.cs" />
     <Compile Include="$(CoreDir)/Storage/DiskSpace.cs" />
     <Compile Include="$(CoreDir)/Storage/FileNaming.cs" />

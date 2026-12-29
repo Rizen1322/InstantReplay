@@ -33,6 +33,9 @@ public sealed class AacEncoder : IDisposable
     private readonly IMFTransform _transform;
     private readonly int _channels;
     private readonly int _outputSize;
+    private long _lastOutputEnd = long.MinValue;
+    private bool _completed;
+    internal long LastOutputEndTicks => Interlocked.Read(ref _lastOutputEnd);
     private long _anchorTicks = long.MinValue;   // время первого сэмпла после (пере)запуска
     private long _samplesIn;                      // сэмплов на канал подано с якоря
     private long _framesOut;                      // кадров выдано с якоря
@@ -52,41 +55,48 @@ public sealed class AacEncoder : IDisposable
     {
         _channels = channels;
         Bitrate = bitrate;
-        _transform = Create();
-
-        // Порядок важен: у этого энкодера сначала вход, потом выход — наоборот
-        // он отвечает MF_E_INVALIDTYPE. И значения атрибутов — строго UINT32.
-        using (var input = MediaFactory.MFCreateMediaType())
+        _transform = AacTransform.Create(ClsidAacEncoder);
+        try
         {
-            input.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Audio);
-            input.Set(MediaTypeAttributeKeys.Subtype, AudioFormatGuids.Pcm);
-            input.Set(MediaTypeAttributeKeys.AudioSamplesPerSecond, (uint)SampleRate);
-            input.Set(MediaTypeAttributeKeys.AudioNumChannels, (uint)channels);
-            input.Set(MediaTypeAttributeKeys.AudioBitsPerSample, 16u);
-            input.Set(MediaTypeAttributeKeys.AudioBlockAlignment, (uint)(channels * 2));
-            input.Set(MediaTypeAttributeKeys.AudioAvgBytesPerSecond, (uint)(SampleRate * channels * 2));
-            _transform.SetInputType(0, input, 0);
+            // Порядок важен: у этого энкодера сначала вход, потом выход — наоборот
+            // он отвечает MF_E_INVALIDTYPE. И значения атрибутов — строго UINT32.
+            using (var input = MediaFactory.MFCreateMediaType())
+            {
+                input.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Audio);
+                input.Set(MediaTypeAttributeKeys.Subtype, AudioFormatGuids.Pcm);
+                input.Set(MediaTypeAttributeKeys.AudioSamplesPerSecond, (uint)SampleRate);
+                input.Set(MediaTypeAttributeKeys.AudioNumChannels, (uint)channels);
+                input.Set(MediaTypeAttributeKeys.AudioBitsPerSample, 16u);
+                input.Set(MediaTypeAttributeKeys.AudioBlockAlignment, (uint)(channels * 2));
+                input.Set(MediaTypeAttributeKeys.AudioAvgBytesPerSecond, (uint)(SampleRate * channels * 2));
+                _transform.SetInputType(0, input, 0);
+            }
+            using (var output = MediaFactory.MFCreateMediaType())
+            {
+                output.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Audio);
+                output.Set(MediaTypeAttributeKeys.Subtype, AudioFormatGuids.Aac);
+                output.Set(MediaTypeAttributeKeys.AudioSamplesPerSecond, (uint)SampleRate);
+                output.Set(MediaTypeAttributeKeys.AudioNumChannels, (uint)channels);
+                output.Set(MediaTypeAttributeKeys.AudioBitsPerSample, 16u);
+                // Энкодер понимает ровно четыре значения: 96, 128, 160 и 192 кбит/с
+                output.Set(MediaTypeAttributeKeys.AudioAvgBytesPerSecond, (uint)(bitrate / 8));
+                output.Set(MediaTypeAttributeKeys.AacPayloadType, 0u);   // сырой AAC, без ADTS
+                _transform.SetOutputType(0, output, 0);
+            }
+
+            using (var current = _transform.GetOutputCurrentType(0))
+                AudioSpecificConfig = Saving.Mp4.Mp4AudioFormat.AscFromMfUserData(
+                    current.GetBlob(MediaTypeAttributeKeys.UserData));
+
+            _outputSize = Math.Max(_transform.GetOutputStreamInfo(0).Size, 4096);
+            _transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, UIntPtr.Zero);
+            _transform.ProcessMessage(TMessageType.MessageNotifyStartOfStream, UIntPtr.Zero);
         }
-        using (var output = MediaFactory.MFCreateMediaType())
+        catch
         {
-            output.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Audio);
-            output.Set(MediaTypeAttributeKeys.Subtype, AudioFormatGuids.Aac);
-            output.Set(MediaTypeAttributeKeys.AudioSamplesPerSecond, (uint)SampleRate);
-            output.Set(MediaTypeAttributeKeys.AudioNumChannels, (uint)channels);
-            output.Set(MediaTypeAttributeKeys.AudioBitsPerSample, 16u);
-            // Энкодер понимает ровно четыре значения: 96, 128, 160 и 192 кбит/с
-            output.Set(MediaTypeAttributeKeys.AudioAvgBytesPerSecond, (uint)(bitrate / 8));
-            output.Set(MediaTypeAttributeKeys.AacPayloadType, 0u);   // сырой AAC, без ADTS
-            _transform.SetOutputType(0, output, 0);
+            _transform.Dispose();
+            throw;
         }
-
-        using (var current = _transform.GetOutputCurrentType(0))
-            AudioSpecificConfig = Saving.Mp4.Mp4AudioFormat.AscFromMfUserData(
-                current.GetBlob(MediaTypeAttributeKeys.UserData));
-
-        _outputSize = Math.Max(_transform.GetOutputStreamInfo(0).Size, 4096);
-        _transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, UIntPtr.Zero);
-        _transform.ProcessMessage(TMessageType.MessageNotifyStartOfStream, UIntPtr.Zero);
     }
 
     /// <summary>
@@ -114,24 +124,6 @@ public sealed class AacEncoder : IDisposable
         }
     }
 
-    private static IMFTransform Create()
-    {
-        var type = Type.GetTypeFromCLSID(ClsidAacEncoder, throwOnError: true)!;
-        object instance = Activator.CreateInstance(type)!;
-        IntPtr unknown = Marshal.GetIUnknownForObject(instance);
-        try
-        {
-            Guid iid = typeof(IMFTransform).GUID;
-            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(unknown, in iid, out IntPtr transform));
-            return new IMFTransform(transform);
-        }
-        finally
-        {
-            Marshal.Release(unknown);
-            Marshal.FinalReleaseComObject(instance);
-        }
-    }
-
     /// <summary>
     /// Подать блок PCM (float, чередование каналов). <paramref name="ptsTicks"/> —
     /// время первого сэмпла. Если оно не продолжает предыдущий блок (разрыв шкалы),
@@ -139,6 +131,7 @@ public sealed class AacEncoder : IDisposable
     /// </summary>
     public void Encode(ReadOnlySpan<float> samples, int frames, long ptsTicks)
     {
+        if (_completed) throw new InvalidOperationException("Передача PCM после завершения AAC");
         long expected = _anchorTicks == long.MinValue ? long.MinValue
             : _anchorTicks + _samplesIn * 10_000_000 / SampleRate;
         if (_anchorTicks == long.MinValue || Math.Abs(ptsTicks - expected) > 10_000)
@@ -151,6 +144,7 @@ public sealed class AacEncoder : IDisposable
             _anchorTicks = ptsTicks;
             _samplesIn = 0;
             _framesOut = 0;
+            Interlocked.Exchange(ref _lastOutputEnd, long.MinValue);
         }
 
         int count = frames * _channels;
@@ -167,8 +161,8 @@ public sealed class AacEncoder : IDisposable
         using (var sample = MediaFactory.MFCreateSample())
         {
             buffer.Lock(out IntPtr ptr, out _, out _);
-            Marshal.Copy(_inBytes, 0, ptr, bytes);
-            buffer.Unlock();
+            try { Marshal.Copy(_inBytes, 0, ptr, bytes); }
+            finally { buffer.Unlock(); }
             buffer.CurrentLength = bytes;
             sample.AddBuffer(buffer);
             sample.SampleTime = ptsTicks;
@@ -176,6 +170,20 @@ public sealed class AacEncoder : IDisposable
             _transform.ProcessInput(0, sample, 0);
         }
         _samplesIn += frames;
+        Drain();
+        // По каждому кодеру независимо: движение микшера не гарантирует выдачу AAC.
+        if (_samplesIn - _framesOut * FrameSamples > SampleRate)
+            throw new InvalidDataException($"AAC не выдаёт пакеты более секунды, последний конец {LastOutputEndTicks}");
+    }
+
+    /// <summary>Завершить ввод и выдать задержанные пакеты. После этого ввод закрыт.</summary>
+    public void Complete()
+    {
+        if (_completed) return;
+        _completed = true;
+        if (_samplesIn == 0) return;
+        _transform.ProcessMessage(TMessageType.MessageNotifyEndOfStream, UIntPtr.Zero);
+        _transform.ProcessMessage(TMessageType.MessageCommandDrain, UIntPtr.Zero);
         Drain();
     }
 
@@ -189,7 +197,7 @@ public sealed class AacEncoder : IDisposable
             var output = new OutputDataBuffer { StreamID = 0, Sample = sample };
             var hr = _transform.ProcessOutput(ProcessOutputFlags.None, 1, ref output, out _);
             output.Events?.Dispose();
-            if (hr.Failure) return; // MF_E_TRANSFORM_NEED_MORE_INPUT — кадр ещё не набрался
+            if (AacTransform.CheckOutput(hr.Code, LastOutputEndTicks) == AacOutput.NeedInput) return;
 
             using var contiguous = sample.ConvertToContiguousBuffer();
             contiguous.Lock(out IntPtr ptr, out _, out int length);
@@ -202,13 +210,11 @@ public sealed class AacEncoder : IDisposable
 
             long pts = _anchorTicks + _framesOut * FrameSamples * 10_000_000 / SampleRate;
             _framesOut++;
-            if (length > 0) FrameReady?.Invoke(_outBuffer.AsSpan(0, length), pts);
+            if (length == 0) throw new InvalidDataException("Пустой пакет при успешном выводе AAC");
+            FrameReady?.Invoke(_outBuffer.AsSpan(0, length), pts);
+            Interlocked.Exchange(ref _lastOutputEnd, _anchorTicks + _framesOut * FrameSamples * 10_000_000 / SampleRate);
         }
     }
 
-    public void Dispose()
-    {
-        try { _transform.ProcessMessage(TMessageType.MessageNotifyEndStreaming, UIntPtr.Zero); } catch { }
-        _transform.Dispose();
-    }
+    public void Dispose() => AacTransform.EndStreaming(_transform);
 }

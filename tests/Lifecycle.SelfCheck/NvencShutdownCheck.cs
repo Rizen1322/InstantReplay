@@ -16,10 +16,16 @@ public static class NvencShutdownCheck
         try
         {
             CheckCleanShutdown();
+            CheckInvalidBufferState(releaseFailed: true);
+            CheckInvalidBufferState(releaseFailed: false);
             CheckInitRollback(blockDestroy: false);
             CheckInitRollback(blockDestroy: true);
             foreach (string phase in new[] { "EndOfStream", "TryGet", "Dispose" })
+            {
                 CheckTimedOutShutdown(phase);
+                CheckTimedOutShutdown(phase, abandonEarly: true);
+            }
+            Console.WriteLine("PASS: owner abandonment stops further NVENC calls before the worker deadline");
         }
         finally { VideoEncoder.DirectNvencDisabled = oldDisabled; }
         Console.WriteLine("PASS: NVENC shutdown preserves clean tail output and abandons blocked EOS/drain/destroy; init rollback skips draining and rejects unsafe fallback");
@@ -40,7 +46,19 @@ public static class NvencShutdownCheck
             "Tail packets must be copied and delivered in order on the shutdown caller");
     }
 
-    private static void CheckTimedOutShutdown(string phase)
+    private static void CheckInvalidBufferState(bool releaseFailed)
+    {
+        var encoder = CreateEncoder(out var session);
+        session.ReleaseFailed = releaseFailed;
+        session.LastSkipFatal = !releaseFailed;
+        int callbacks = 0;
+        encoder.FrameEncoded += _ => callbacks++;
+        encoder.Dispose();
+        Require(callbacks == 0 && session.DrainCalls == 1 && session.DestroyCalls == 1,
+            "A failed release or fatal skip must prevent further reads during shutdown.");
+    }
+
+    private static void CheckTimedOutShutdown(string phase, bool abandonEarly = false)
     {
         VideoEncoder.DirectNvencDisabled = false;
         var encoder = CreateEncoder(out var session);
@@ -55,6 +73,11 @@ public static class NvencShutdownCheck
         try
         {
             Require(session.Entered.Wait(TimeSpan.FromSeconds(8)), $"Did not reach NVENC {phase}");
+            if (abandonEarly)
+            {
+                Abandoned.SetValue(encoder, true);
+                session.Resume.Set();
+            }
             Require(stop.Wait(TimeSpan.FromSeconds(8)), $"NVENC {phase} wedged Dispose");
             Require(IsAbandoned(encoder) && VideoEncoder.DirectNvencDisabled,
                 $"Timed-out NVENC {phase} must abandon resources and disable direct NVENC");
@@ -69,6 +92,8 @@ public static class NvencShutdownCheck
         }
         Require(Volatile.Read(ref callbacks) == 0, $"Timed-out NVENC {phase} published a callback");
         Require(session.DestroyCalls == (phase == "Dispose" ? 1 : 0), $"Retried or continued into destroy after {phase} timed out");
+        Require(session.DrainCalls == (phase == "EndOfStream" ? 1 : phase == "TryGet" ? 2 : 3),
+            $"Continued draining after {phase} timed out");
     }
 
     private static void CheckInitRollback(bool blockDestroy)
@@ -138,6 +163,7 @@ public static class NvencShutdownCheck
         public Thread? BlockedThread;
         public int DestroyCalls;
         public int DrainCalls;
+        public bool ReleaseFailed, LastSkipFatal;
         private int _outputCount;
         private readonly byte[] _reusedBuffer = new byte[1];
 
@@ -155,6 +181,8 @@ public static class NvencShutdownCheck
             switch (name)
             {
                 case "EndOfStream": return null;
+                case "get_ReleaseFailed": return ReleaseFailed;
+                case "get_LastSkipFatal": return LastSkipFatal;
                 case "get_PendingCount": return 2 - _outputCount;
                 case "TryGet":
                     _reusedBuffer[0] = (byte)++_outputCount;

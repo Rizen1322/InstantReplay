@@ -140,35 +140,40 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
         for (int attempt = 0; attempt < 8; attempt++)
         {
             long sequence = Volatile.Read(ref _diagnosticsSequence);
-            if ((sequence & 1) != 0)
-            {
-                Thread.SpinWait(2);
-                continue;
-            }
-
-            var read = new CaptureDiagnosticsSnapshot(
-                "DesktopDuplication",
-                (DdaCapturePhase)Volatile.Read(ref _publishedPhase),
-                Volatile.Read(ref _publishedPhaseSinceQpc),
-                Volatile.Read(ref _publishedLastLoopProgressQpc),
-                Volatile.Read(ref _publishedLoopSequence),
-                Volatile.Read(ref _publishedFramesReceived),
-                Volatile.Read(ref _publishedFramesAccepted),
-                Volatile.Read(ref _publishedLastHResult),
-                Volatile.Read(ref _publishedManagedThreadId),
-                Volatile.Read(ref _publishedNativeThreadId),
-                Volatile.Read(ref _publishedGeneration),
-                Volatile.Read(ref _publishedMonitorDeviceId) ?? "",
-                Volatile.Read(ref _publishedAtQpc));
-
-            Interlocked.MemoryBarrier();
-            if (Volatile.Read(ref _diagnosticsSequence) != sequence) continue;
-            snapshot = read;
-            return read.HasData;
+            if (TryReadPublishedDiagnostics(sequence, out snapshot)) return snapshot.HasData;
+            Thread.SpinWait(2);
         }
 
         snapshot = CaptureDiagnosticsSnapshot.Empty;
         return false;
+    }
+
+    // Нечётный номер означает запись, изменившийся — что поля взяты из разных
+    // публикаций. Ни один из этих снимков нельзя использовать даже для имени выхода.
+    internal bool TryReadPublishedDiagnostics(long sequence, out CaptureDiagnosticsSnapshot snapshot)
+    {
+        snapshot = CaptureDiagnosticsSnapshot.Empty;
+        if ((sequence & 1) != 0) return false;
+
+        var read = new CaptureDiagnosticsSnapshot(
+            "DesktopDuplication",
+            (DdaCapturePhase)Volatile.Read(ref _publishedPhase),
+            Volatile.Read(ref _publishedPhaseSinceQpc),
+            Volatile.Read(ref _publishedLastLoopProgressQpc),
+            Volatile.Read(ref _publishedLoopSequence),
+            Volatile.Read(ref _publishedFramesReceived),
+            Volatile.Read(ref _publishedFramesAccepted),
+            Volatile.Read(ref _publishedLastHResult),
+            Volatile.Read(ref _publishedManagedThreadId),
+            Volatile.Read(ref _publishedNativeThreadId),
+            Volatile.Read(ref _publishedGeneration),
+            Volatile.Read(ref _publishedMonitorDeviceId) ?? "",
+            Volatile.Read(ref _publishedAtQpc));
+
+        Interlocked.MemoryBarrier();
+        if (Volatile.Read(ref _diagnosticsSequence) != sequence) return false;
+        snapshot = read;
+        return true;
     }
 
     /// <summary>Строка для лога; пустая, если поток ещё ничего не публиковал.</summary>
@@ -184,13 +189,13 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
     /// </summary>
     internal void MarkOutputHeld(string reason)
     {
-        TryGetDiagnostics(out CaptureDiagnosticsSnapshot snapshot);
-        string identity = !string.IsNullOrEmpty(snapshot.MonitorDeviceId)
+        bool available = TryGetDiagnostics(out CaptureDiagnosticsSnapshot snapshot);
+        string identity = available && !string.IsNullOrEmpty(snapshot.MonitorDeviceId)
             ? snapshot.MonitorDeviceId
             : _monitorIdentity ?? "";
-        long generation = snapshot.HasData ? snapshot.Generation : Interlocked.Read(ref _generation);
+        long generation = available ? snapshot.Generation : Interlocked.Read(ref _generation);
         HeldCaptureOutputs.TryHold(identity, generation, reason,
-            snapshot.HasData ? snapshot.Describe(QpcNow(), System.Diagnostics.Stopwatch.Frequency) : null);
+            available ? snapshot.Describe(QpcNow(), System.Diagnostics.Stopwatch.Frequency) : null);
     }
 
     private void SetPhase(DdaCapturePhase phase, int lastHResult = 0)
@@ -319,7 +324,13 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
             // два потока на одной дупликации — гарантированный крах.
             var token = new RunToken();
             _run = token;
-            _thread = new Thread(() => CaptureLoop(token))
+            var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _threadFinished = finished.Task;
+            _thread = new Thread(() =>
+            {
+                try { CaptureLoop(token); }
+                finally { finished.TrySetResult(); }
+            })
             {
                 IsBackground = true,
                 Name = "DesktopDuplication",
@@ -346,153 +357,145 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
             throw new CaptureOutputHeldException(heldOutput);
 
         using IDXGIFactory1 factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+        for (uint a = 0; ; a++)
+        {
+            var nextAdapter = factory.EnumAdapters1(a, out IDXGIAdapter1 adapter);
+            if (nextAdapter == Vortice.DXGI.ResultCode.NotFound) break;
+            nextAdapter.CheckError();
+            using (adapter)
+            {
+                for (uint o = 0; ; o++)
+                {
+                    var nextOutput = adapter.EnumOutputs(o, out IDXGIOutput output);
+                    if (nextOutput == Vortice.DXGI.ResultCode.NotFound) break;
+                    nextOutput.CheckError();
+                    using (output)
+                    {
+                        var desc = output.Description;
+                        if (!string.Equals(MonitorLayout.DeviceId(desc.DeviceName), _monitorIdentity,
+                                StringComparison.OrdinalIgnoreCase)) continue;
 
-        // Ищем адаптер+выход по сквозному индексу монитора (тот же порядок, что у WGC-пути)
-        IDXGIAdapter1? targetAdapter = null;
-        IDXGIOutput? targetOutput = null;
+                        long luid = adapter.Description.Luid;
+                        EnsureCaptureDevice(adapter, luid);
+                        var bounds = desc.DesktopCoordinates;
+                        InstallDuplication(output, desc.DeviceName, luid,
+                            bounds.Right - bounds.Left, bounds.Bottom - bounds.Top);
+                        return;
+                    }
+                }
+            }
+        }
+        throw new InvalidOperationException("Выбранный монитор отключён");
+    }
+
+    private void EnsureCaptureDevice(IDXGIAdapter1 adapter, long luid)
+    {
+        if (_device is not null)
+        {
+            if (_deviceAdapterLuid == luid) return;
+            // Живая сессия делит устройство с энкодером и брокером кадров.
+            // Смена адаптера требует пересборки всего конвейера.
+            if (_thread is { IsAlive: true })
+                throw new InvalidOperationException(
+                    $"Устройство захвата создано на другом адаптере (LUID 0x{_deviceAdapterLuid:X16}, " +
+                    $"нужен 0x{luid:X16}) — выход {_monitorIdentity} недоступен на этом устройстве");
+            Log.Warn("Capture", $"Устройство захвата пересоздаю под адаптер выхода: " +
+                                $"LUID 0x{_deviceAdapterLuid:X16} → 0x{luid:X16}");
+        }
+
+        SetPhase(DdaCapturePhase.CreateDevice);
+        var flags = DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport;
+        FeatureLevel[] levels = [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0];
+        D3D11.D3D11CreateDevice(adapter, DriverType.Unknown, flags, levels,
+            out ID3D11Device device, out _, out ID3D11DeviceContext context).CheckError();
         try
         {
-            for (uint a = 0; factory.EnumAdapters1(a, out IDXGIAdapter1 adapter).Success; a++)
-            {
-                bool used = false;
-                for (uint o = 0; adapter.EnumOutputs(o, out IDXGIOutput output).Success; o++)
-                {
-                    if (string.Equals(MonitorLayout.DeviceId(output.Description.DeviceName), _monitorIdentity,
-                        StringComparison.OrdinalIgnoreCase)) { targetAdapter = adapter; targetOutput = output; used = true; break; }
-                    output.Dispose();
-                }
-                if (used) break;
-                adapter.Dispose();
-            }
-
-            if (targetAdapter is null || targetOutput is null)
-                throw new InvalidOperationException("Выбранный монитор отключён");
-
-            var desc = targetOutput.Description;
-            Width = desc.DesktopCoordinates.Right - desc.DesktopCoordinates.Left;
-            Height = desc.DesktopCoordinates.Bottom - desc.DesktopCoordinates.Top;
-
-            long adapterLuid = targetAdapter.Description.Luid;
-            if (_device is not null && _deviceAdapterLuid != adapterLuid)
-            {
-                // Устройство живёт на другом адаптере: DuplicateOutput на таком
-                // устройстве — частая причина E_INVALIDARG. Пока поток захвата
-                // стоит, устройство можно пересоздать; под живым потоком — нельзя,
-                // им пользуется и обработчик кадров движка.
-                if (_thread is { IsAlive: true })
-                    throw new InvalidOperationException(
-                        $"Устройство захвата создано на другом адаптере (LUID 0x{_deviceAdapterLuid:X16}, " +
-                        $"нужен 0x{adapterLuid:X16}) — выход {_monitorIdentity} недоступен на этом устройстве");
-                Log.Warn("Capture", $"Устройство захвата пересоздаю под адаптер выхода: " +
-                                    $"LUID 0x{_deviceAdapterLuid:X16} → 0x{adapterLuid:X16}");
-                _rotator?.Dispose(); _rotator = null;
-                _context?.Dispose(); _context = null;
-                _device?.Dispose(); _device = null;
-                _deviceAdapterLuid = null;
-            }
-
-            if (_device is null)
-            {
-                SetPhase(DdaCapturePhase.CreateDevice);
-                var flags = DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport;
-                FeatureLevel[] levels = [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0];
-                D3D11.D3D11CreateDevice(targetAdapter, DriverType.Unknown, flags, levels,
-                    out ID3D11Device device, out _, out ID3D11DeviceContext context).CheckError();
-                _device = Aura.Core.Diagnostics.GpuResourceLedger.Track(device, "захват DDA");
-                _context = context;
-                _deviceAdapterLuid = adapterLuid;
-
-                // Кодировщик и захват работают в разных потоках
-                using var mt = _device.QueryInterface<ID3D11Multithread>();
-                mt.SetMultithreadProtected(true);
-
-                GpuPriority.TryRaise(_device);
-            }
-
-            // Публикуем новые COM-объекты в поля только после успешного
-            // DuplicateOutput: при ошибке временные ссылки освободятся здесь же.
-            IDXGIOutput1? newOutput = null;
-            IDXGIOutputDuplication? newDuplication = null;
-            try
-            {
-                newOutput = targetOutput.QueryInterface<IDXGIOutput1>();
-                int duplicate1Code = 0;
-                Exception? duplicate1Error = null;
-                SetPhase(DdaCapturePhase.DuplicateOutput1);
-                try
-                {
-                    using IDXGIOutput5 output5 = targetOutput.QueryInterface<IDXGIOutput5>();
-                    newDuplication = output5.DuplicateOutput1(
-                        _device!, [Format.B8G8R8A8_UNorm]);
-                    Log.Info("Capture", "DDA DuplicateOutput1: BGRA8, " +
-                        $"режим {newDuplication.Description.ModeDescription.Format}");
-                }
-                catch (Exception ex) when (DdaDuplicationPolicy.ShouldFallBackToLegacy(
-                                               DuplicationHResult(ex)))
-                {
-                    duplicate1Code = DuplicationHResult(ex);
-                    duplicate1Error = ex;
-                    Log.Info("Capture", $"DuplicateOutput1 недоступен " +
-                                        $"(0x{unchecked((uint)duplicate1Code):X8}) — использую DuplicateOutput");
-                }
-
-                if (newDuplication is null)
-                {
-                    SetPhase(DdaCapturePhase.DuplicateOutput);
-                    try
-                    {
-                        newDuplication = newOutput.DuplicateOutput(_device!);
-                    }
-                    catch (Exception legacyError)
-                    {
-                        // E_INVALIDARG — не доказательство занятого выхода: им же
-                        // отвечает неверное устройство/адаптер/фабрика. Логируем
-                        // оба HRESULT и данные, по которым это можно различить.
-                        LogDuplicateOutputFailure(duplicate1Code, duplicate1Error,
-                            DuplicationHResult(legacyError), legacyError,
-                            targetAdapter, targetOutput);
-                        throw;
-                    }
-                }
-
-                // Размер кадров — у самой дупликации, а не у выхода, прочитанного до
-                // неё: посреди смены режима экрана между двумя вызовами режим успевал
-                // смениться, и конвейер собирался под кадры другого размера.
-                var duplicationDescription = newDuplication.Description;
-                var mode = duplicationDescription.ModeDescription;
-                var rotation = duplicationDescription.Rotation;
-                var (frameWidth, frameHeight) = DdaFrameRotator.OutputSize((int)mode.Width, (int)mode.Height, rotation);
-                if (mode.Width > 0 && mode.Height > 0 &&
-                    (frameWidth != Width || frameHeight != Height))
-                {
-                    Log.Info("Capture", $"Выход сообщил {Width}x{Height}, дупликация отдаёт " +
-                                        $"{mode.Width}x{mode.Height} — беру размер дупликации");
-                    Width = frameWidth;
-                    Height = frameHeight;
-                }
-
-                var rotator = rotation is ModeRotation.Rotate90 or ModeRotation.Rotate180 or ModeRotation.Rotate270
-                    ? new DdaFrameRotator(_device!, _context!, (int)mode.Width, (int)mode.Height, rotation) : null;
-                _rotator?.Dispose();
-                _rotator = rotator;
-                if (rotator is not null) Log.Info("Capture", $"DDA: поворот {rotation}, поверхность {mode.Width}x{mode.Height} → {Width}x{Height}");
-
-                _output = newOutput;
-                newOutput = null; // владение перешло в поле
-                _duplication = newDuplication;
-                newDuplication = null;
-            }
-            finally
-            {
-                newDuplication?.Dispose();
-                newOutput?.Dispose();
-            }
+            using var mt = device.QueryInterface<ID3D11Multithread>();
+            mt.SetMultithreadProtected(true);
+            GpuPriority.TryRaise(device);
+            Aura.Core.Diagnostics.GpuResourceLedger.Track(device, "захват DDA");
         }
-        finally
+        catch
         {
-            targetOutput?.Dispose();
-            targetAdapter?.Dispose();
+            context.Dispose();
+            device.Dispose();
+            throw;
         }
+
+        var old = (Rotator: _rotator, Context: _context, Device: _device);
+        _rotator = null;
+        _context = context;
+        _device = device;
+        _deviceAdapterLuid = luid;
+        old.Rotator?.Dispose();
+        old.Context?.Dispose();
+        old.Device?.Dispose();
+    }
+
+    private IDXGIOutputDuplication DuplicateOutput(IDXGIOutput1 output, string outputName, long adapterLuid)
+    {
+        SetPhase(DdaCapturePhase.DuplicateOutput1);
+        Exception duplicate1Error;
+        try
+        {
+            using var output5 = output.QueryInterface<IDXGIOutput5>();
+            return output5.DuplicateOutput1(_device!, [Format.B8G8R8A8_UNorm]);
+        }
+        catch (Exception ex) when (DdaDuplicationPolicy.ShouldFallBackToLegacy(DuplicationHResult(ex)))
+        {
+            duplicate1Error = ex;
+            Log.Info("Capture", $"DuplicateOutput1 недоступен " +
+                                $"(0x{DuplicationHResult(ex):X8}) — использую DuplicateOutput");
+        }
+
+        SetPhase(DdaCapturePhase.DuplicateOutput);
+        try { return output.DuplicateOutput(_device!); }
+        catch (Exception legacyError)
+        {
+            LogDuplicateOutputFailure(DuplicationHResult(duplicate1Error), duplicate1Error,
+                DuplicationHResult(legacyError), legacyError, adapterLuid, outputName);
+            throw;
+        }
+    }
+
+    private void InstallDuplication(IDXGIOutput output, string outputName, long luid, int width, int height)
+    {
+        // До готовности поворота все новые COM-объекты принадлежат этой попытке.
+        var nextOutput = output.QueryInterface<IDXGIOutput1>();
+        IDXGIOutputDuplication? nextDuplication = null;
+        DdaFrameRotator? nextRotator = null;
+        try
+        {
+            nextDuplication = DuplicateOutput(nextOutput, outputName, luid);
+            var description = nextDuplication.Description;
+            var mode = description.ModeDescription;
+            var rotation = description.Rotation;
+            var (frameWidth, frameHeight) = DdaFrameRotator.OutputSize((int)mode.Width, (int)mode.Height, rotation);
+            if (mode.Width > 0 && mode.Height > 0 && (frameWidth != width || frameHeight != height))
+            {
+                Log.Info("Capture", $"Выход сообщил {width}x{height}, дупликация отдаёт " +
+                                    $"{mode.Width}x{mode.Height} — беру размер дупликации");
+                (width, height) = (frameWidth, frameHeight);
+            }
+            if (rotation is ModeRotation.Rotate90 or ModeRotation.Rotate180 or ModeRotation.Rotate270)
+                nextRotator = new DdaFrameRotator(_device!, _context!, (int)mode.Width, (int)mode.Height, rotation);
+            Log.Info("Capture", $"DDA: {mode.Format}, поворот {rotation}, поверхность {mode.Width}x{mode.Height} → {width}x{height}");
+        }
+        catch
+        {
+            nextRotator?.Dispose();
+            nextDuplication?.Dispose();
+            nextOutput.Dispose();
+            throw;
+        }
+
+        var previousRotator = _rotator;
+        _output = nextOutput;
+        _duplication = nextDuplication;
+        _rotator = nextRotator;
+        Width = width;
+        Height = height;
+        previousRotator?.Dispose();
     }
 
     /// <summary>
@@ -505,11 +508,9 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
         Exception? duplicate1Error,
         int legacyCode,
         Exception legacyError,
-        IDXGIAdapter1 targetAdapter,
-        IDXGIOutput targetOutput)
+        long adapterLuid,
+        string outputName)
     {
-        string outputName = targetOutput.Description.DeviceName ?? "?";
-        long adapterLuid = targetAdapter.Description.Luid;
         string hint = "";
         if (HeldCaptureOutputs.IsHeld(_monitorIdentity, out HeldCaptureOutput held))
         {
@@ -570,7 +571,8 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
         {
             SharpGen.Runtime.Result result =
                 duplication.AcquireNextFrame(PrimeTimeoutMs, out var info, out resource);
-            if (result.Failure) return;                    // таймаут — отдавать было нечего
+            if (result == Vortice.DXGI.ResultCode.WaitTimeout) return;
+            result.CheckError();
             acquired = true;
 
             // После Alt-Tab форма указателя может прийти только с этой поверхностью.
@@ -579,7 +581,7 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
             if (info.AccumulatedFrames == 0)
                 Log.Info("Capture", "DDA: первый кадр дупликации без обновлений — пропущен как устаревший");
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!DeviceLoss.IsDeviceLost(ex))
         {
             Log.Info("Capture", $"DDA: затравочный кадр не взят ({ex.Message})");
         }
@@ -589,7 +591,11 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
             // Отпускаем только то, что взяли: ReleaseFrame без кадра — это
             // DXGI_ERROR_INVALID_CALL, а на нём цикл захвата пересоздаёт сессию.
             if (acquired)
-                try { duplication.ReleaseFrame(); } catch { }
+                try { duplication.ReleaseFrame().CheckError(); }
+                catch (Exception ex) when (!DeviceLoss.IsDeviceLost(ex))
+                {
+                    Log.Warn("Capture", $"DDA не освободил начальный кадр: {ex.Message}");
+                }
         }
     }
 
@@ -599,10 +605,44 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
 
     private void CaptureLoop(RunToken token)
     {
-        // Свой высокоточный таймер на поток захвата: ожидание слота сетки кадров
-        // должно быть точнее системных 15.6 мс, а глобального timeBeginPeriod больше нет.
-        using var timer = new Interop.PreciseTimer();
-        using var mmcss = Interop.Mmcss.Join(Interop.Mmcss.Capture, "DDA");
+        try
+        {
+            using var timer = new Interop.PreciseTimer();
+            using var mmcss = Interop.Mmcss.Join(Interop.Mmcss.Capture, "DDA");
+            InitializeLoopDiagnostics();
+            while (token.Running)
+            {
+                try { CaptureNextFrame(token, timer); }
+                // WAIT_TIMEOUT на статичном рабочем столе тоже означает,
+                // что поток вернулся из драйвера и продолжает работу.
+                finally { MarkLoopProgress(); }
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!token.Running) return;
+            token.Running = false;
+            var (kind, message) = ex switch
+            {
+                CaptureFrameSizeMismatchException =>
+                    (CaptureFailureKind.CaptureFormatChanged, "DDA: изменился размер поверхности поворота"),
+                _ when DeviceLoss.IsDeviceLost(ex) =>
+                    (CaptureFailureKind.DeviceLost, "DDA: потеряно GPU-устройство"),
+                _ => (CaptureFailureKind.BackendUnavailable, "DDA: ошибка получения кадра")
+            };
+            Log.Error("Capture", $"{message}: {ex}");
+            NotifyFailure(new CaptureFailure(kind, ex, message, _generation));
+        }
+    }
+
+    private void NotifyFailure(CaptureFailure failure)
+    {
+        try { Failed?.Invoke(failure); }
+        catch (Exception ex) { Log.Error("Capture", $"Ошибка обработчика отказа DDA: {ex}"); }
+    }
+
+    private void InitializeLoopDiagnostics()
+    {
         lock (_diagnosticsSync)
         {
             // Идентичность потока и стартовый отсчёт прогресса: сторожу нужно
@@ -617,208 +657,176 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
             _diagLastHResult = 0;
             PublishDiagnosticsLocked(now);
         }
-        while (token.Running)
+    }
+
+    private void CaptureNextFrame(RunToken token, Interop.PreciseTimer timer)
+    {
+        if (_duplication is not { } duplication)
         {
-            IDXGIResource? resource = null;
-            bool frameHeld = false;
-            IDXGIOutputDuplication? dupHeld = null;
-            try
+            RecreateDuplication(token);
+            return;
+        }
+
+        // DXGI накапливает обновления. Ждём допустимый слот до обращения к
+        // драйверу, чтобы не занимать общий D3D-контекст ожиданием кадра.
+        WaitForCaptureInterval(timer);
+        if (!token.Running) return;
+        SetPhase(DdaCapturePhase.Acquire);
+        IDXGIResource? resource = null;
+        bool acquired = false, processed = false;
+        try
+        {
+            var result = duplication.AcquireNextFrame(0, out var info, out resource);
+            if (!AcceptAcquireResult(result, token, timer)) return;
+            acquired = true;
+            if (resource is not null && token.Running) PublishDesktopFrame(duplication, resource, info);
+            processed = true;
+        }
+        finally
+        {
+            // Отдельные обязательства DXGI. Ссылку на ресурс и блокировку
+            // дупликации нужно вернуть даже при исключении в FrameArrived.
+            try { resource?.Dispose(); }
+            finally { if (acquired) ReleaseFrameOrRecover(token, duplication, processed); }
+        }
+    }
+
+    private void WaitForCaptureInterval(Interop.PreciseTimer timer)
+    {
+        if (!Encoding.CaptureGate.WantsUnlimitedDelivery && _minFrameIntervalTicks > 0 && _lastAcceptedTicks > 0)
+        {
+            // Тот же предел, что в отборе ниже: ближе к прошлому кадр всё
+            // равно лишний (см. EncoderCfrPolicy.CaptureMinIntervalTicks)
+            long waitTicks = _lastAcceptedTicks +
+                             Encoding.EncoderCfrPolicy.CaptureMinIntervalTicks(_targetFps) - 10_000 -
+                             QpcToTicks(System.Diagnostics.Stopwatch.GetTimestamp());
+            if (waitTicks > 5_000)
             {
-                var dup = _duplication;
-                if (dup is null)
-                {
-                    // Предыдущая попытка могла попасть в короткое окно E_ACCESSDENIED
-                    // при смене режима/secure desktop. Не остаёмся навсегда с null:
-                    // повторяем создание, пока доступ не вернётся или нас не остановят.
-                    RecreateDuplication(token);
-                    continue;
-                }
-                dupHeld = dup;
-
-                // Ритм захвата: ждём слот сетки ДО обращения к системе.
-                // Иначе на 240-Гц мониторе мы забираем ~200 кадров/с вместо 60 —
-                // каждый захват синхронизируется с GPU и отбирает ресурсы у энкодера
-                // (в тестах: 1000 дропнутых кадров в минуту против нуля).
-                // Desktop Duplication накапливает обновления и отдаёт самый свежий кадр,
-                // так что ожидание ничего не теряет.
-                //
-                // В экспериментальном режиме (AURA_CAPTURE_GATE=1) ждать нечего: отбор
-                // идёт по сетке слотов, и ждать до фиксированного интервала значило бы
-                // отдавать пейсеру меньше кандидатов, чем он может взять.
-                if (!Encoding.CaptureGate.WantsUnlimitedDelivery && _minFrameIntervalTicks > 0 && _lastAcceptedTicks > 0)
-                {
-                    // Тот же предел, что в отборе ниже: ближе к прошлому кадр всё
-                    // равно лишний (см. EncoderCfrPolicy.CaptureMinIntervalTicks)
-                    long waitTicks = _lastAcceptedTicks +
-                                     Encoding.EncoderCfrPolicy.CaptureMinIntervalTicks(_targetFps) - 10_000 -
-                                     QpcToTicks(System.Diagnostics.Stopwatch.GetTimestamp());
-                    if (waitTicks > 5_000)
-                    {
-                        // Idle-сон ограничения FPS — не зависание: сторож смотрит
-                        // на продвижение цикла, а не на наличие кадров.
-                        SetPhase(DdaCapturePhase.Idle);
-                        timer.Wait(waitTicks);
-                    }
-                }
-
-                // БЕЗ ожидания внутри системы. AcquireNextFrame с таймаутом ждёт новый
-                // кадр рабочего стола, ДЕРЖА замок устройства D3D11 (устройство общее и
-                // защищено для многопоточности). На статичном экране это 100 мс из
-                // каждых 100: энкодер, пейсер и копии кадров не могли взять устройство,
-                // и кодировалось 0-2 кадра в секунду вместо 60 (снято стеками: поток
-                // подачи NVENC ждёт замок, поток захвата сидит в AcquireKeyedMutex).
-                // Поэтому спрашиваем без ожидания, а ждём сами — уже без замка.
-                SetPhase(DdaCapturePhase.Acquire);
-                SharpGen.Runtime.Result result = dup.AcquireNextFrame(0, out var frameInfo, out resource);
-
-                if (result == Vortice.DXGI.ResultCode.WaitTimeout)
-                {
-                    // Статичный экран — норма, ровный CFR добивает пейсер дубликатами
-                    SetPhase(DdaCapturePhase.Idle, result.Code);
-                    timer.Wait(20_000); // 2 мс
-                    continue;
-                }
-                if (DdaDuplicationPolicy.ShouldRecreateFrameSession(result.Code))
-                {
-                    SetPhase(DdaCapturePhase.Acquire, result.Code);
-                    // ACCESS_LOST — штатная смена fullscreen/desktop mode.
-                    // INVALID_CALL означает, что предыдущий ReleaseFrame сорвался;
-                    // повтор на той же duplication-сессии будет вечным циклом ошибок.
-                    string cause = result == Vortice.DXGI.ResultCode.InvalidCall
-                        ? "нарушен жизненный цикл кадра"
-                        : "смена режима";
-                    DdaLifecycleState lifecycle = _lifecycle.RecordInvalidation(LifecycleNow());
-                    if (lifecycle == DdaLifecycleState.Storm) HoldTransitionStorm(token, cause);
-                    if (_lifecycle.InvalidationsInWindow == 1)
-                        Log.Warn("Capture", $"Дупликация повреждена ({cause}, {DeviceHealth()}) — пересоздаю");
-                    RecreateDuplication(token);
-                    continue;
-                }
-                result.CheckError();
-                frameHeld = true;
-
-                if (resource is null) continue;
-                // Кадры после пересоздания идут в запись сразу. Раньше после каждой
-                // потери дупликации они две секунды выбрасывались «до стабилизации»:
-                // у друга в TF2 и L4D2 это давало стоп-кадры ровно по 2 с на каждом
-                // Alt+Tab и оверлее. Устаревший первый кадр и так отсекает
-                // DiscardStaleFirstFrame, а окно в 2 с нужно только для счёта шторма.
-                if (!DdaLifecycleMonitor.PublishesFrames(_lifecycle.ObserveUsefulFrame(LifecycleNow())))
-                    continue;
-                // AccumulatedFrames == 0 — обновился только курсор, картинка та же.
-                // Но ПЕРВЫЙ кадр после старта отдаём всегда: на статичном экране
-                // (типичная ситуация при скриншоте) система иначе не присылает ни
-                // одного кадра, и одноразовый захват отваливался по таймауту.
-                // Позицию и форму курсора забираем ДО отбора кадров: система присылает
-                // их и в кадрах, где картинка не менялась, а второй раз их не повторит.
-                // Всё, что не уедет с этим кадром, трекер оставит до следующего.
-                SetPhase(DdaCapturePhase.Cursor);
-                CaptureCursorUpdate cursorUpdate = ReadCursorUpdate(dup, frameInfo);
-                bool cursorChanged = _cursorTracker.Track(cursorUpdate);
-                if (!DesktopFramePolicy.ShouldCapture(
-                        frameInfo.AccumulatedFrames, _firstFrameSinceStart, cursorChanged))
-                    continue;
-                _firstFrameSinceStart = false;
-
-                Interlocked.Increment(ref _framesReceived);
-
-                long ticks = frameInfo.LastPresentTime > 0
-                    ? QpcToTicks(frameInfo.LastPresentTime)
-                    : QpcToTicks(System.Diagnostics.Stopwatch.GetTimestamp());
-
-                // Слот сетки выбирает энкодер, здесь только предел в два кадра на слот.
-                // Кадры «только курсор» и настоящие кадры считаются РАЗДЕЛЬНО: иначе
-                // событие мыши, принятое за пару миллисекунд до кадра игры, отменяло
-                // сам кадр — и в запись уходил повтор вместо нового изображения.
-                bool hasNewImage = frameInfo.AccumulatedFrames > 0;
-                long gateTicks = hasNewImage ? _lastImageTicks : _lastAcceptedTicks;
-                bool admitted = _slotGate is { } slotGate
-                    ? slotGate.Admit(ticks)
-                    : !Encoding.EncoderCfrPolicy.CaptureTooSoon(ticks, gateTicks, _targetFps);
-                if (!admitted) continue;
-
-                if (hasNewImage) _lastImageTicks = ticks;
-                _lastAcceptedTicks = ticks;
-
-                Interlocked.Increment(ref _framesAccepted);
-
-                using var texture = resource.QueryInterface<ID3D11Texture2D>();
-                ID3D11Texture2D surface;
-                if (_rotator is { } rotator)
-                {
-                    // Поворот на GPU — отдельная стадия: зависание внутри неё
-                    // должно быть видно сторожу отдельно от Acquire и обработчика.
-                    SetPhase(DdaCapturePhase.Rotate);
-                    surface = rotator.Rotate(texture);
-                }
-                else
-                {
-                    surface = texture;
-                }
-
-                SetPhase(DdaCapturePhase.FrameArrived);
-                FrameArrived?.Invoke(new CapturedSurface(
-                    surface,
-                    ticks,
-                    _generation,
-                    _cursorTracker.Capture,
-                    CaptureSurfaceScope.Monitor,
-                    TargetRevision: 0));
-                _cursorTracker.Delivered();
-            }
-            catch (CaptureFrameSizeMismatchException ex)
-            {
-                token.Running = false;
-                Failed?.Invoke(new CaptureFailure(CaptureFailureKind.CaptureFormatChanged, ex,
-                    "DDA: изменился размер поверхности поворота", _generation));
-                break;
-            }
-            catch (Exception ex)
-            {
-                if (!token.Running) break;
-                // Потеря устройства неисправима на месте: и дупликация, и текстуры, и
-                // само устройство мертвы. Раньше цикл продолжал крутиться, писал в лог
-                // одну и ту же ошибку и запись не возвращалась до перезапуска приложения.
-                if (DeviceLoss.IsDeviceLost(ex))
-                {
-                    token.Running = false;
-                    Log.Warn("Capture", $"DDA: потеряно устройство ({ex.Message}) — прошу пересобрать конвейер");
-                    Failed?.Invoke(new CaptureFailure(
-                        CaptureFailureKind.DeviceLost, ex,
-                        "DDA: потеряно GPU-устройство", _generation));
-                    break;
-                }
-                token.Running = false;
-                Log.Error("Capture", ex);
-                Failed?.Invoke(new CaptureFailure(CaptureFailureKind.BackendUnavailable, ex,
-                    "DDA: ошибка получения кадра", _generation));
-                break;
-            }
-            finally
-            {
-                resource?.Dispose();
-                if (frameHeld && dupHeld is not null)
-                    ReleaseFrameOrRecover(token, dupHeld);
-                // Итерация цикла завершилась — в том числе с WAIT_TIMEOUT или
-                // через continue. Именно это и есть «поток жив»: кадров на
-                // статичном экране нет, а возвраты из API есть.
-                MarkLoopProgress();
+                // Idle-сон ограничения FPS — не зависание: сторож смотрит
+                // на продвижение цикла, а не на наличие кадров.
+                SetPhase(DdaCapturePhase.Idle);
+                timer.Wait(waitTicks);
             }
         }
     }
 
-    private void ReleaseFrameOrRecover(RunToken token, IDXGIOutputDuplication duplication)
+    private bool AcceptAcquireResult(SharpGen.Runtime.Result result, RunToken token, Interop.PreciseTimer timer)
+    {
+        if (result == Vortice.DXGI.ResultCode.WaitTimeout)
+        {
+            // Статичный экран — норма, ровный CFR добивает пейсер дубликатами
+            SetPhase(DdaCapturePhase.Idle, result.Code);
+            timer.Wait(20_000); // 2 мс
+            return false;
+        }
+        if (DdaDuplicationPolicy.ShouldRecreateFrameSession(result.Code))
+        {
+            SetPhase(DdaCapturePhase.Acquire, result.Code);
+            // ACCESS_LOST — штатная смена fullscreen/desktop mode.
+            // INVALID_CALL означает, что предыдущий ReleaseFrame сорвался;
+            // повтор на той же duplication-сессии будет вечным циклом ошибок.
+            string cause = result == Vortice.DXGI.ResultCode.InvalidCall
+                ? "нарушен жизненный цикл кадра"
+                : "смена режима";
+            DdaLifecycleState lifecycle = _lifecycle.RecordInvalidation(LifecycleNow());
+            if (lifecycle == DdaLifecycleState.Storm) HoldTransitionStorm(token, cause);
+            if (_lifecycle.InvalidationsInWindow == 1)
+                Log.Warn("Capture", $"Дупликация повреждена ({cause}, {DeviceHealth()}) — пересоздаю");
+            RecreateDuplication(token);
+            return false;
+        }
+        result.CheckError();
+        return true;
+    }
+
+    private void PublishDesktopFrame(IDXGIOutputDuplication dup, IDXGIResource resource, in OutduplFrameInfo frameInfo)
+    {
+        // Кадры после пересоздания идут в запись сразу. Раньше после каждой
+        // потери дупликации они две секунды выбрасывались «до стабилизации»:
+        // у друга в TF2 и L4D2 это давало стоп-кадры ровно по 2 с на каждом
+        // Alt+Tab и оверлее. Устаревший первый кадр и так отсекает
+        // DiscardStaleFirstFrame, а окно в 2 с нужно только для счёта шторма.
+        if (!DdaLifecycleMonitor.PublishesFrames(_lifecycle.ObserveUsefulFrame(LifecycleNow())))
+            return;
+        // AccumulatedFrames == 0 — обновился только курсор, картинка та же.
+        // Но ПЕРВЫЙ кадр после старта отдаём всегда: на статичном экране
+        // (типичная ситуация при скриншоте) система иначе не присылает ни
+        // одного кадра, и одноразовый захват отваливался по таймауту.
+        // Позицию и форму курсора забираем ДО отбора кадров: система присылает
+        // их и в кадрах, где картинка не менялась, а второй раз их не повторит.
+        // Всё, что не уедет с этим кадром, трекер оставит до следующего.
+        SetPhase(DdaCapturePhase.Cursor);
+        CaptureCursorUpdate cursorUpdate = ReadCursorUpdate(dup, frameInfo);
+        bool cursorChanged = _cursorTracker.Track(cursorUpdate);
+        if (!DesktopFramePolicy.ShouldCapture(
+                frameInfo.AccumulatedFrames, _firstFrameSinceStart, cursorChanged))
+            return;
+        _firstFrameSinceStart = false;
+
+        Interlocked.Increment(ref _framesReceived);
+
+        long ticks = frameInfo.LastPresentTime > 0
+            ? QpcToTicks(frameInfo.LastPresentTime)
+            : QpcToTicks(System.Diagnostics.Stopwatch.GetTimestamp());
+
+        // Кадры «только курсор» и настоящие кадры считаются РАЗДЕЛЬНО: иначе
+        // событие мыши, принятое за пару миллисекунд до кадра игры, отменяло
+        // сам кадр — и в запись уходил повтор вместо нового изображения.
+        bool hasNewImage = frameInfo.AccumulatedFrames > 0;
+        long gateTicks = hasNewImage ? _lastImageTicks : _lastAcceptedTicks;
+        bool admitted = _slotGate is { } slotGate
+            ? slotGate.AdmitDesktopUpdate(ticks, hasNewImage)
+            : !Encoding.EncoderCfrPolicy.CaptureTooSoon(ticks, gateTicks, _targetFps);
+        if (!admitted) return;
+
+        if (hasNewImage) _lastImageTicks = ticks;
+        _lastAcceptedTicks = ticks;
+
+        Interlocked.Increment(ref _framesAccepted);
+
+        using var texture = resource.QueryInterface<ID3D11Texture2D>();
+        ID3D11Texture2D surface;
+        if (_rotator is { } rotator)
+        {
+            // Поворот на GPU — отдельная стадия: зависание внутри неё
+            // должно быть видно сторожу отдельно от Acquire и обработчика.
+            SetPhase(DdaCapturePhase.Rotate);
+            surface = rotator.Rotate(texture);
+        }
+        else
+        {
+            surface = texture;
+        }
+
+        SetPhase(DdaCapturePhase.FrameArrived);
+        FrameArrived?.Invoke(new CapturedSurface(
+            surface,
+            ticks,
+            _generation,
+            _cursorTracker.Capture,
+            CaptureSurfaceScope.Monitor,
+            TargetRevision: 0));
+        _cursorTracker.Delivered();
+    }
+
+    private void ReleaseFrameOrRecover(RunToken token, IDXGIOutputDuplication duplication, bool processed)
     {
         try
         {
             SetPhase(DdaCapturePhase.ReleaseFrame);
-            duplication.ReleaseFrame();
+            duplication.ReleaseFrame().CheckError();
             SetPhase(DdaCapturePhase.Idle);
         }
         catch (Exception ex)
         {
             SetPhase(DdaCapturePhase.ReleaseFrame, DuplicationHResult(ex));
             if (!token.Running) return;
+            if (!processed)
+            {
+                Log.Warn("Capture", $"DDA не освободил кадр после ошибки его обработки: {ex.Message}");
+                return; // Пересборкой займётся обработчик исходной ошибки.
+            }
+            if (DeviceLoss.IsDeviceLost(ex)) throw;
 
             // После неуспешного ReleaseFrame следующий AcquireNextFrame возвращает
             // INVALID_CALL. Эталонный DDA sample Microsoft завершает текущую сессию;
@@ -1011,7 +1019,7 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
                 var formatError = new InvalidOperationException(
                     $"Размер экрана изменился: {previousWidth}x{previousHeight} → {Width}x{Height}");
                 Log.Warn("Capture", $"DDA: {formatError.Message} — пересобираю видеоконвейер");
-                Failed?.Invoke(new CaptureFailure(
+                NotifyFailure(new CaptureFailure(
                     CaptureFailureKind.CaptureFormatChanged, formatError,
                     "DDA: сменился режим монитора", _generation));
                 return;
@@ -1037,7 +1045,7 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
             var kind = DeviceLoss.IsDeviceLost(error)
                 ? CaptureFailureKind.DeviceLost
                 : CaptureFailureKind.BackendUnavailable;
-            Failed?.Invoke(new CaptureFailure(kind, error,
+            NotifyFailure(new CaptureFailure(kind, error,
                 result.Status == DuplicationRecoveryStatus.TimedOut
                     ? "DDA: доступ не вернулся за 5 секунд"
                     : "DDA: дупликация недоступна",
@@ -1071,7 +1079,8 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
 
     private void StopInternal()
     {
-        if (_threadStuck) return;
+        if (!StopCompleted) return;
+        _threadStuck = false;
         SetPhase(DdaCapturePhase.Stopping);
         _prepared = false;
         if (_run is not null) _run.Running = false;
@@ -1083,7 +1092,8 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
         // Ждём дольше прежних 1.5 секунды: пересоздание дупликации само по себе
         // занимает 200 мс сна плюс перебор адаптеров и создание устройства, и под
         // нагрузкой это укладывалось не всегда.
-        if (thread is not null && !thread.Join(5000))
+        if (thread is not null && (thread.ThreadState & System.Threading.ThreadState.Unstarted) == 0 &&
+            !thread.Join(5000))
         {
             // Поток не вышел. Освобождать дупликацию и выход НЕЛЬЗЯ: он прямо сейчас
             // ими пользуется, а обращение к освобождённому COM-объекту роняет процесс
@@ -1099,17 +1109,22 @@ internal sealed class DesktopDuplicationSource : IScreenCapture, ICaptureDiagnos
             // есть ещё ОС, сборка, адаптер и путь кодирования); самому источнику
             // второй дамп не нужен — ограничение частоты одно на процесс.
             string diagnostics = DescribeDiagnostics();
-            Log.Warn("Capture", $"{reason} — объекты дупликации сохранены до выхода из процесса; {diagnostics}");
+            Log.Warn("Capture", $"{reason} — объекты дупликации сохранены до завершения потока; {diagnostics}");
             return;
         }
 
         _duplication?.Dispose(); _duplication = null;
         _output?.Dispose(); _output = null;
+        if (_threadFinished?.IsCompletedSuccessfully == true)
+            HeldCaptureOutputs.ReleaseAfterStop(_monitorIdentity, _generation);
+        _threadFinished = null;
     }
 
     /// <summary>Поток захвата не вышел — им ещё пользуются устройство и контекст.</summary>
     private volatile bool _threadStuck;
-    public bool StopCompleted => !_threadStuck;
+    private Task? _threadFinished;
+    public Task? PendingStop => _threadStuck ? _threadFinished : null;
+    public bool StopCompleted => !_threadStuck || _threadFinished?.IsCompletedSuccessfully == true;
 
     public void Dispose()
     {

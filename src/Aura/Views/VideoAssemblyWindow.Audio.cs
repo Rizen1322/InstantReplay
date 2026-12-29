@@ -22,6 +22,7 @@ public partial class VideoAssemblyWindow
     private readonly HashSet<LibVLCSharp.Shared.MediaPlayer> _activePlacedAudio = [];
     private readonly HashSet<LibVLCSharp.Shared.MediaPlayer> _continuousPlacedAudio = [];
     private bool _openingPlacedAudio;
+    private readonly Dictionary<(int Owner, int Event), long> _placedAudioRetryAfter = [];
     private readonly HashSet<LibVLCSharp.Shared.MediaPlayer> _restartingAudio = [];
     private readonly Dictionary<LibVLCSharp.Shared.MediaPlayer, double> _audioRestartPositions = [];
     private bool _changingAudioHeaders;
@@ -37,7 +38,7 @@ public partial class VideoAssemblyWindow
         (!part.AudioLinked && (Timeline.SelectedAudioEvent < 0 || Timeline.SelectedAudioEvent < part.AudioEvents.Count &&
             part.AudioEvents[Timeline.SelectedAudioEvent].Track == Timeline.SelectedAudioTrack) ||
          Timeline.SelectedAudioEvent >= 0 && Timeline.SelectedAudioEvent < part.AudioEvents.Count &&
-            part.AudioEvents[Timeline.SelectedAudioEvent].SourcePath is string path && path != part.Path);
+         !AssemblyAudio.BelongsTo(part, part.AudioEvents[Timeline.SelectedAudioEvent]));
     private AssemblyAudioTrack AudioTrackState(int track) => track < _audioTracks.Count ? _audioTracks[track] : new();
     private int SourceAudioTracks(string path) => _sourceInfo.TryGetValue(path, out var info) ? info.AudioTracks : 0;
     private static string Decibels(double volume) => volume <= .001 ? "−∞ dB" : $"{20 * Math.Log10(volume):0.#} dB";
@@ -170,7 +171,8 @@ public partial class VideoAssemblyWindow
         InvalidatePlacedAudio();
         int index = Segments.SelectedIndex;
         _changingAssembly = true;
-        _segments[index] = linked ? part with { AudioLinked = true } : AssemblyAudio.Unlink(part, VideoTimeline.Offset(_segments, index), SourceAudioTracks(part.Path));
+        double offset = VideoTimeline.Offset(_segments, index);
+        _segments[index] = linked ? AssemblyAudio.Relink(part, offset) : AssemblyAudio.Unlink(part, offset, SourceAudioTracks(part.Path));
         Segments.SelectedIndex = index; _changingAssembly = false;
         if (!linked)
         {
@@ -208,47 +210,71 @@ public partial class VideoAssemblyWindow
             finally { _waveformGate.Release(); }
             if (!_lifetime.IsCancellationRequested) Timeline.InvalidateVisual();
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { return; }
         catch (Exception ex) { Log.Info("Editor", $"Волна {Path.GetFileName(path)} недоступна: {ex.Message}"); }
     }
 
-    private async Task StopPreviewAudioAsync(bool keepPlaced = false)
+    private (LibVLCSharp.Shared.MediaPlayer Player, Media Media, int Track)[] DetachPreviewAudio(
+        bool keepPlaced = false, bool placedOnly = false)
     {
-        var players = _audioPlayers.Where(a => !keepPlaced || !_placedAudioPlayers.ContainsKey(a.Player)).ToArray();
+        var players = _audioPlayers.Where(a => (!keepPlaced || !_placedAudioPlayers.ContainsKey(a.Player)) &&
+            (!placedOnly || _placedAudioPlayers.ContainsKey(a.Player))).ToArray();
         foreach (var audio in players)
         {
-            _audioPlayers.Remove(audio); _placedAudioPlayers.Remove(audio.Player); _activePlacedAudio.Remove(audio.Player);
-            _continuousPlacedAudio.Remove(audio.Player); _audioRestartPositions.Remove(audio.Player);
+            PreviewCleanup.Mute(audio.Player);
+            ForgetPreviewAudio(audio);
         }
-        if (keepPlaced) foreach (var player in _placedAudioPlayers.Keys) if (_activePlacedAudio.Contains(player)) _continuousPlacedAudio.Add(player);
-        await Task.Run(() =>
-        {
-            foreach (var audio in players) { audio.Player.Stop(); audio.Player.Dispose(); audio.Media.Dispose(); }
-        });
+        if (keepPlaced)
+            foreach (var player in _placedAudioPlayers.Keys)
+                if (_activePlacedAudio.Contains(player)) _continuousPlacedAudio.Add(player);
+        return players;
+    }
+
+    private void ForgetPreviewAudio((LibVLCSharp.Shared.MediaPlayer Player, Media Media, int Track) audio)
+    {
+        _audioPlayers.Remove(audio);
+        _placedAudioPlayers.Remove(audio.Player);
+        _activePlacedAudio.Remove(audio.Player);
+        _continuousPlacedAudio.Remove(audio.Player);
+        _audioRestartPositions.Remove(audio.Player);
+    }
+
+    private static void ReleasePreviewAudio((LibVLCSharp.Shared.MediaPlayer Player, Media Media, int Track)[] players)
+    {
+        foreach (var audio in players)
+            PreviewCleanup.ReleaseMedia(audio.Player, audio.Media, disposePlayer: true);
+    }
+
+    // LoadAssemblyClip уже владеет _assemblyPlayback, остальные остановки
+    // последовательно ждут завершения любых Play и Restart под тем же семафором.
+    private Task StopPreviewAudioAsync(bool keepPlaced = false)
+    {
+        var players = DetachPreviewAudio(keepPlaced);
+        return players.Length == 0 ? Task.CompletedTask : Task.Run(() => ReleasePreviewAudio(players));
+    }
+
+    private async Task QueuePreviewCleanupAsync(Action cleanup)
+    {
+        await _assemblyPlayback.WaitAsync().ConfigureAwait(false);
+        try { await Task.Run(cleanup).ConfigureAwait(false); }
+        catch (Exception ex) { Log.Error("Editor", ex); }
+        finally { _assemblyPlayback.Release(); }
     }
 
     private void InvalidatePlacedAudio()
     {
-        var placed = _audioPlayers.Where(a => _placedAudioPlayers.ContainsKey(a.Player)).ToArray();
-        foreach (var audio in placed)
-        {
-            audio.Player.Mute = true;
-            _audioPlayers.Remove(audio);
-            _placedAudioPlayers.Remove(audio.Player);
-            _activePlacedAudio.Remove(audio.Player);
-            _continuousPlacedAudio.Remove(audio.Player);
-            _audioRestartPositions.Remove(audio.Player);
-        }
-        if (placed.Length > 0)
-            _ = Task.Run(() => { foreach (var a in placed) { a.Player.Stop(); a.Player.Dispose(); a.Media.Dispose(); } });
+        _placedAudioRetryAfter.Clear();
+        var players = DetachPreviewAudio(placedOnly: true);
+        if (players.Length > 0) _ = QueuePreviewCleanupAsync(() => ReleasePreviewAudio(players));
     }
+
     private async Task OpenPreviewAudioAsync(VideoSegment part, double start, int revision, int index)
     {
         for (int track = 0; !part.AudioDetached && track < SourceAudioTracks(part.Path); track++)
         {
             await OpenAudioPlayerAsync(part.Path, track, start, revision, null);
         }
+        if (revision != _assemblyLoadRevision || _lifetime.IsCancellationRequested || index >= _segments.Count) return;
         double global = _gapPosition ?? _tailPosition ?? VideoTimeline.Offset(_segments, index) + start - part.Start.TotalSeconds;
         foreach (var sound in PlacedSoundsNear(global))
             if (!_placedAudioPlayers.Values.Any(p => p.Owner == sound.Owner && p.Event == sound.Event))
@@ -259,48 +285,57 @@ public partial class VideoAssemblyWindow
 
     private async Task OpenAudioPlayerAsync(string path, int track, double start, int revision, AssemblySound? sound)
     {
-            if (_lifetime.IsCancellationRequested || revision != _assemblyLoadRevision || _assemblyVlc is not { } vlc) return;
-            var media = new Media(vlc, new Uri(path));
+        if (_lifetime.IsCancellationRequested || revision != _assemblyLoadRevision || _assemblyVlc is not { } vlc) return;
+        var media = new Media(vlc, new Uri(path));
+        LibVLCSharp.Shared.MediaPlayer? player = null;
+        bool keep = false;
+        try
+        {
             media.AddOption(":no-video");
             media.AddOption(":start-paused");
             media.AddOption($":audio-track={track}");
             media.AddOption(":start-time=" + start.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture));
-            var player = new LibVLCSharp.Shared.MediaPlayer(vlc);
+            player = new LibVLCSharp.Shared.MediaPlayer(vlc);
             // MMDevice volume/mute controls the shared process session, not an individual track.
-            if (!player.SetAudioOutput("directsound")) { player.Dispose(); media.Dispose(); throw new InvalidOperationException(Loc.Text("Не удалось открыть независимый вывод звука.", "Could not open a separate audio output.")); }
+            if (!player.SetAudioOutput("directsound"))
+                throw new InvalidOperationException(Loc.Text("Не удалось открыть независимый вывод звука.", "Could not open a separate audio output."));
             player.Mute = true;
-            bool keep = false;
-            try
+            if (!await Task.Run(() => player.Play(media))) throw new InvalidOperationException(Loc.Text("Не удалось открыть звуковую дорожку.", "Could not open audio track."));
+            for (int attempt = 0; attempt < 100 && player.State is not (VLCState.Paused or VLCState.Error or VLCState.Ended); attempt++)
             {
-                if (!await Task.Run(() => player.Play(media))) throw new InvalidOperationException(Loc.Text("Не удалось открыть звуковую дорожку.", "Could not open audio track."));
-                for (int attempt = 0; attempt < 100 && player.State is not (VLCState.Paused or VLCState.Error or VLCState.Ended); attempt++)
-                {
-                    await Task.Delay(20, _lifetime.Token);
-                    if (revision != _assemblyLoadRevision) return;
-                }
-                player.SetPause(true);
-                // Resolve the actual stream ID once after VLC has discovered the tracks.
-                var tracks = player.AudioTrackDescription.Where(t => t.Id >= 0).ToArray();
-                for (int wait = 0; wait < 10 && tracks.Length == 0; wait++)
-                {
-                    await Task.Delay(20, _lifetime.Token);
-                    if (revision != _assemblyLoadRevision) return;
-                    tracks = player.AudioTrackDescription.Where(t => t.Id >= 0).ToArray();
-                }
-                if (track >= tracks.Length) throw new InvalidOperationException(Loc.Text("Звуковая дорожка недоступна для предпросмотра.", "Audio track unavailable for preview."));
-                if (player.AudioTrack != tracks[track].Id) player.SetAudioTrack(tracks[track].Id);
-                if (_lifetime.IsCancellationRequested || revision != _assemblyLoadRevision) return;
-                _audioPlayers.Add((player, media, track)); keep = true;
-                if (sound is not null) _placedAudioPlayers[player] = sound;
-                player.SetRate((float)_forwardPreviewRate);
+                await Task.Delay(20, _lifetime.Token);
+                if (revision != _assemblyLoadRevision) return;
             }
-            finally { if (!keep) await Task.Run(() => { player.Stop(); player.Dispose(); media.Dispose(); }); }
+            player.SetPause(true);
+            // Resolve the actual stream ID once after VLC has discovered the tracks.
+            var tracks = player.AudioTrackDescription.Where(t => t.Id >= 0).ToArray();
+            for (int wait = 0; wait < 10 && tracks.Length == 0; wait++)
+            {
+                await Task.Delay(20, _lifetime.Token);
+                if (revision != _assemblyLoadRevision) return;
+                tracks = player.AudioTrackDescription.Where(t => t.Id >= 0).ToArray();
+            }
+            if (track < 0 || track >= tracks.Length || (player.AudioTrack != tracks[track].Id && !player.SetAudioTrack(tracks[track].Id)))
+                throw new InvalidOperationException(Loc.Text("Звуковая дорожка недоступна для предпросмотра.", "Audio track unavailable for preview."));
+            if (_lifetime.IsCancellationRequested || revision != _assemblyLoadRevision) return;
+            player.SetRate((float)_forwardPreviewRate);
+            _audioPlayers.Add((player, media, track));
+            keep = true;
+            if (sound is not null) _placedAudioPlayers[player] = sound;
+        }
+        finally
+        {
+            if (!keep) await Task.Run(() => PreviewCleanup.ReleaseMedia(player, media, disposePlayer: true));
+        }
     }
     private async Task EnsurePlacedAudioAsync(double global)
     {
         if (_openingPlacedAudio || _lifetime.IsCancellationRequested) return;
         var required = PlacedSoundsNear(global).ToArray();
-        if (required.Length == _placedAudioPlayers.Count && required.All(s => _placedAudioPlayers.Values.Any(p => p.Owner == s.Owner && p.Event == s.Event))) return;
+        bool ReadyOrWaiting(AssemblySound sound) =>
+            _placedAudioPlayers.Values.Any(p => p.Owner == sound.Owner && p.Event == sound.Event) ||
+            (_placedAudioRetryAfter.TryGetValue((sound.Owner, sound.Event), out long after) && Environment.TickCount64 < after);
+        if (required.All(ReadyOrWaiting) && _placedAudioPlayers.Values.All(p => required.Any(s => s.Owner == p.Owner && s.Event == p.Event))) return;
         _openingPlacedAudio = true;
         int revision = _assemblyLoadRevision;
         try
@@ -312,19 +347,31 @@ public partial class VideoAssemblyWindow
                 var removed = _audioPlayers.Where(p => _placedAudioPlayers.TryGetValue(p.Player, out var sound) && !required.Any(s => s.Owner == sound.Owner && s.Event == sound.Event)).ToArray();
                 foreach (var audio in removed)
                 {
-                    _audioPlayers.Remove(audio); _placedAudioPlayers.Remove(audio.Player); _activePlacedAudio.Remove(audio.Player);
-                    _audioRestartPositions.Remove(audio.Player);
-                    await Task.Run(() => { audio.Player.Stop(); audio.Player.Dispose(); audio.Media.Dispose(); });
+                    ForgetPreviewAudio(audio);
+                    await Task.Run(() => PreviewCleanup.ReleaseMedia(audio.Player, audio.Media, disposePlayer: true));
                 }
                 foreach (var sound in required)
-                    if (!_placedAudioPlayers.Values.Any(p => p.Owner == sound.Owner && p.Event == sound.Event))
+                {
+                    if (revision != _assemblyLoadRevision || _lifetime.IsCancellationRequested) return;
+                    if (ReadyOrWaiting(sound)) continue;
+                    try
+                    {
                         await OpenAudioPlayerAsync(sound.Path, sound.Track, sound.Start.TotalSeconds + Math.Max(0, global - sound.Position.TotalSeconds), revision, sound);
+                        _placedAudioRetryAfter.Remove((sound.Owner, sound.Event));
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        if (revision != _assemblyLoadRevision || _lifetime.IsCancellationRequested) return;
+                        // Не переоткрываем повреждённую дорожку на каждом тике и не блокируем остальные.
+                        _placedAudioRetryAfter[(sound.Owner, sound.Event)] = Environment.TickCount64 + 5000;
+                        ReportPreviewFailure(Loc.Text("Отдельный звук", "Placed audio"), ex);
+                    }
+                }
             }
             finally { _assemblyPlayback.Release(); }
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
-        catch (Exception ex) { if (!_lifetime.IsCancellationRequested) Log.Warn("Editor", "Отдельный звук: " + ex.Message); }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { return; }
+        catch (Exception ex) { ReportPreviewFailure(Loc.Text("Отдельный звук", "Placed audio"), ex); }
         finally { _openingPlacedAudio = false; }
     }
     private void SyncPreviewAudio(double source, bool seek = false)
@@ -348,7 +395,8 @@ public partial class VideoAssemblyWindow
                 {
                     if (placed.Owner >= _segments.Count || placed.Event >= _segments[placed.Owner].AudioEvents.Count) { audio.Player.Mute = true; continue; }
                     var edit = _segments[placed.Owner].AudioEvents[placed.Event];
-                    double at = edit.Position!.Value.TotalSeconds;
+                    double at = AssemblyAudio.PositionAt(_segments[placed.Owner], edit,
+                        TimeSpan.FromSeconds(VideoTimeline.Offset(_segments, placed.Owner))).TotalSeconds;
                     audioSource = edit.Start.TotalSeconds + global - at; end = edit.End.TotalSeconds;
                     bool active = global >= at && audioSource < end;
                     gain = active ? edit.Gain : 0;
@@ -378,8 +426,21 @@ public partial class VideoAssemblyWindow
                     audio.Player.Time = (long)(Math.Max(0, audioSource) * 1000);
                 audio.Player.SetPause(audioPause);
             }
-            catch (ObjectDisposedException) { }
+            catch (ObjectDisposedException ex)
+            {
+                ForgetPreviewAudio(audio);
+                _ = QueuePreviewCleanupAsync(() => PreviewCleanup.ReleaseMedia(null, audio.Media, disposePlayer: false));
+                ReportPreviewFailure(Loc.Text("Звук предпросмотра", "Preview audio"), ex);
+            }
         }
+    }
+
+    private void ReportPreviewFailure(string operation, Exception error)
+    {
+        if (_lifetime.IsCancellationRequested) return;
+        string message = $"{operation}: {error.Message}";
+        Log.Warn("Editor", message);
+        if (_export is null) Status.Text = message;
     }
 
     private async Task RestartPreviewAudioAsync((LibVLCSharp.Shared.MediaPlayer Player, Media Media, int Track) audio, double source)
@@ -392,15 +453,19 @@ public partial class VideoAssemblyWindow
             {
                 if (_lifetime.IsCancellationRequested || !_audioPlayers.Contains(audio)) return;
                 audio.Player.Mute = true;
-                if (!await Task.Run(() => audio.Player.Play(audio.Media))) return;
+                if (!await Task.Run(() => audio.Player.Play(audio.Media)))
+                    throw new InvalidOperationException(Loc.Text("Не удалось открыть звуковую дорожку.", "Could not open audio track."));
+                if (_lifetime.IsCancellationRequested || !_audioPlayers.Contains(audio)) return;
                 audio.Player.Time = (long)(source * 1000);
                 audio.Player.SetPause(true);
             }
             finally { _assemblyPlayback.Release(); }
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
-        catch (Exception ex) { if (!_lifetime.IsCancellationRequested) Log.Warn("Editor", "Возврат к звуку: " + ex.Message); }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { return; }
+        catch (Exception ex)
+        {
+            if (_audioPlayers.Contains(audio)) ReportPreviewFailure(Loc.Text("Возврат к звуку", "Restart audio"), ex);
+        }
         finally { _restartingAudio.Remove(audio.Player); }
     }
 

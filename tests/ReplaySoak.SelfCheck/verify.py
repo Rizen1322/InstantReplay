@@ -138,7 +138,7 @@ def verify_clip(path, reference, start, count):
           [s["start_time"] for s in streams])
 
 
-def check(out, expected, minutes):
+def check(out, expected, minutes, decode_each=False):
     with (out / "metrics.csv").open(encoding="utf-8-sig") as file:
         rows = [{k: float(v) for k, v in r.items()} for r in csv.DictReader(file)]
     seconds = len(rows)
@@ -146,6 +146,9 @@ def check(out, expected, minutes):
     require(seconds >= 12 and (seconds % 60 == 0 or seconds % 60 >= 12), "Incomplete minute of operations")
     require(all(r["frames"] == (i + 1) * 60 and r["drops"] == 0 for i, r in enumerate(rows)),
             "Missing metrics or dropped video")
+    if "disk" in rows[0]:
+        require(all(r["disk"] == rows[0]["disk"] and r["flush_errors"] == r["unlock_errors"] == 0
+                    for r in rows), "Replay storage changed or reported errors")
     clips = {}
     for minute in range((seconds + 59) // 60):
         start = minute * 3600
@@ -157,11 +160,12 @@ def check(out, expected, minutes):
     verified = set()
     for path, (start, count) in clips.items():
         key = (hashlib.sha256(path.read_bytes()).digest(), start % 480, count)
-        if key in verified:
+        if not decode_each and key in verified:
             continue
         verify_clip(path, reference, start, count)
         verified.add(key)
-    print(f"PASS: {len(clips)} files, {len(verified)} distinct file/phase combinations decoded")
+    decoded = len(clips) if decode_each else len(verified)
+    print(f"PASS: {len(clips)} files, {decoded} decoded, {len(verified)} distinct file/phase combinations")
     summarize(rows)
     if minutes:
         minute_samples(rows, minutes)
@@ -198,7 +202,11 @@ def summarize(rows):
     live = [r["after_gc_bytes"] for r in rows if r.get("after_gc_bytes", 0) > 0]
     if live:
         print("Accelerated test only, bytes after full GC every ten media minutes", live)
-    for key in ["rss_bytes", "handles", "managed_bytes", "ring_bytes", "audio_bytes"]:
+    counters = ["rss_bytes", "handles", "managed_bytes", "ring_bytes", "audio_bytes"]
+    if "disk" in first:
+        print("Storage:", "disk" if first["disk"] else "RAM")
+        counters += ["arena_resident_bytes", "arena_reserved_bytes", "flush_backlog", "max_wake_late_ms"]
+    for key in counters:
         values = [r[key] for r in data]
         n = min(300, len(data) // 2)
         print(key, f"first/last {n}s median", statistics.median(values[:n]), statistics.median(values[-n:]),
@@ -224,14 +232,15 @@ if __name__ == "__main__":
     mode.add_argument("--recovery", metavar="NEW_DIR", type=Path)
     parser.add_argument("--seconds", type=int, help="Require this many media seconds when checking")
     parser.add_argument("--minutes", type=Path, help="Write a new per-minute CSV when checking")
+    parser.add_argument("--decode-each", action="store_true", help="Decode every MP4 including duplicate files")
     args = parser.parse_args()
-    if not args.check and (args.seconds is not None or args.minutes):
-        parser.error("--seconds and --minutes require --check")
+    if not args.check and (args.seconds is not None or args.minutes or args.decode_each):
+        parser.error("--seconds, --minutes and --decode-each require --check")
     if args.make:
         make(args.make)
     elif args.recovery:
         recovery(args.recovery)
     elif args.check:
-        check(args.check, args.seconds, args.minutes)
+        check(args.check, args.seconds, args.minutes, args.decode_each)
     else:
         impulses()

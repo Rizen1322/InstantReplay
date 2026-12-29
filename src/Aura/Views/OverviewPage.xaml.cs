@@ -23,7 +23,7 @@ public partial class OverviewPage : PageBase
 {
     private readonly DispatcherTimer _tick = new() { Interval = TimeSpan.FromMilliseconds(250) };
     private readonly DispatcherTimer _frameTick = new() { Interval = TimeSpan.FromSeconds(2) };
-    private bool _loadedClips;
+    private int _recentScheduled;
     private int _recentLoadVersion;
     private bool _grabbing;
     private double _gameDb = LevelMeter.FloorDb, _micDb = LevelMeter.FloorDb;
@@ -32,6 +32,8 @@ public partial class OverviewPage : PageBase
     /// <summary>Выделение на ленте: доля от левого края, с которой оно начинается (1 — нет выделения).</summary>
     private double _pickStart = 1;
     private bool _picking;
+    private long _stripGeneration = long.MinValue;
+    private ReplayFilmstrip.Frame?[] _stripSlots = [];
 
     public override string Title => Loc.Text("Повтор", "Replay");
 
@@ -43,28 +45,6 @@ public partial class OverviewPage : PageBase
 
         _tick.Tick += (_, _) => Refresh();
         _frameTick.Tick += async (_, _) => await GrabFrameAsync();
-        Action onLibraryChanged = () => Dispatcher.BeginInvoke(() => _ = LoadRecentAsync());
-        Action<string> onClipAdded = path => Dispatcher.BeginInvoke(() => { _ = path; _ = LoadRecentAsync(); });
-        Action onFilmstripChanged = () => Dispatcher.BeginInvoke(BuildStrip);
-        ClipCommands.LibraryChanged += onLibraryChanged;
-        ClipCommands.ClipAdded += onClipAdded;
-        ReplayFilmstrip.Changed += onFilmstripChanged;
-
-        bool hookedWindowClose = false;
-        Loaded += (_, _) =>
-        {
-            if (hookedWindowClose || Window.GetWindow(this) is not { } window) return;
-            hookedWindowClose = true;
-            window.Closed += (_, _) =>
-            {
-                _tick.Stop();
-                _frameTick.Stop();
-                ClipCommands.LibraryChanged -= onLibraryChanged;
-                ClipCommands.ClipAdded -= onClipAdded;
-                ReplayFilmstrip.Changed -= onFilmstripChanged;
-            };
-        };
-
         SizeChanged += (_, _) => Relayout();
 
         // Клик по карточке в «Последних» открывает файл, как в «Клипах»
@@ -72,22 +52,50 @@ public partial class OverviewPage : PageBase
         Recent.AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler(Card_ContextMenuOpening));
     }
 
-    public override void OnLanguageChanged() => _loadedClips = false;
+    public override void OnLanguageChanged() { if (IsPageActive) ReloadRecent(); }
 
     public override void OnShown()
     {
+        ClipCommands.LibraryChanged += ReloadRecent;
+        ClipCommands.ClipAdded += OnClipAdded;
+        ReplayFilmstrip.Changed += OnFilmstripChanged;
         Refresh();
         BuildStrip();
         _tick.Start();
         _frameTick.Start();
         _ = GrabFrameAsync();
-        if (!_loadedClips) _ = LoadRecentAsync();
+        ReloadRecent();
     }
 
     public override void OnHidden()
     {
         _tick.Stop();
         _frameTick.Stop();
+        ClipCommands.LibraryChanged -= ReloadRecent;
+        ClipCommands.ClipAdded -= OnClipAdded;
+        ReplayFilmstrip.Changed -= OnFilmstripChanged;
+        ++_recentLoadVersion;
+        FrameImage.Background = null;
+        FrameIdle.Visibility = Visibility.Visible;
+        StripFrames.Children.Clear();
+        StripEmpty.Visibility = Visibility.Visible;
+        _stripSlots = [];
+    }
+
+    private void OnClipAdded(string _) => ReloadRecent();
+    private void OnFilmstripChanged() =>
+        Dispatcher.BeginInvoke(() => { if (IsPageActive) BuildStrip(); });
+
+    public void ReloadRecent()
+    {
+        // События ClipAdded и LibraryChanged иногда относятся к одной записи.
+        // При повторном показе берём свежую версию один раз, уже после раскладки.
+        if (Interlocked.Exchange(ref _recentScheduled, 1) != 0) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            Interlocked.Exchange(ref _recentScheduled, 0);
+            if (IsPageActive) _ = LoadRecentAsync();
+        }, DispatcherPriority.Background);
     }
 
     /// <summary>Узкое окно: панель управления уже, клипов в ряду меньше.</summary>
@@ -98,7 +106,7 @@ public partial class OverviewPage : PageBase
         int columns = width < 700 ? 3 : width < 940 ? 4 : 5;
         if (columns == _recentColumns) return;
         _recentColumns = columns;
-        _ = LoadRecentAsync();
+        if (IsPageActive) ReloadRecent();
     }
 
     // ---------------- Состояние ----------------
@@ -120,14 +128,15 @@ public partial class OverviewPage : PageBase
                 ? (Loc.English ? $"You can still save the replay. Restart Aura to continue. Reason — {reason}" : $"Накопленный повтор можно сохранить. Для продолжения перезапустите Aura. Причина: {reason}")
                 : Loc.Text("Накопленный повтор можно сохранить. Для продолжения перезапустите Aura.", "You can still save the replay. Restart Aura to continue."))
             : "";
-        var buffered = engine.BufferedDuration;
+        var timeline = engine.ReplayTimeline;
+        var buffered = TimeSpan.FromTicks(Math.Max(0, timeline.DurationTicks));
+        RefreshStrip(timeline);
         // Запись в файл без повтора: крупное время — сколько идёт запись, без
         // «из 3:00». Предел повтора к записи отношения не имеет и только путал.
         bool recordingOnly = engine.IsRecordingToFile && !on;
         if (recordingOnly)
         {
-            var since = engine.RecordingStartedUtc ?? DateTime.UtcNow;
-            BufferTime.Text = Format(DateTime.UtcNow - since);
+            BufferTime.Text = MainWindow.RecordingTime(engine.RecordingStartedUtc, engine.RecordingElapsed, DateTime.UtcNow);
             BufferOf.Text = Loc.Text("запись в файл", "recording to file");
             BufferTime.Foreground = (Brush)FindResource("TxBrush");
         }
@@ -188,8 +197,8 @@ public partial class OverviewPage : PageBase
 
     private void ShowLevels(bool on, Core.Settings.AppSettings s)
     {
-        GameMeterRow.Visibility = s.CaptureGameAudio ? Visibility.Visible : Visibility.Collapsed;
-        MicMeterRow.Visibility = s.CaptureMicrophone ? Visibility.Visible : Visibility.Collapsed;
+        GameMeterRow.Visibility = s.Audio.IncludesGame ? Visibility.Visible : Visibility.Collapsed;
+        MicMeterRow.Visibility = s.Audio.IncludesMic ? Visibility.Visible : Visibility.Collapsed;
         var (game, mic) = on ? Services.Engine.AudioLevels : (0f, 0f);
         _gameDb = Smooth(_gameDb, LevelMeter.ToDb(game));
         _micDb = Smooth(_micDb, LevelMeter.ToDb(mic));
@@ -214,29 +223,33 @@ public partial class OverviewPage : PageBase
         _grabbing = true;
         try
         {
-            var image = await LivePreview.GrabAsync(960);
-            if (image is null) return;
+            var image = await LivePreview.GrabAsync(Core.Capture.PreviewReadback.OverviewWidth);
+            if (image is null || !_frameTick.IsEnabled || Services.Engine.State is EngineState.Stopped or EngineState.CaptureBlocked) return;
             FrameImage.Background = new ImageBrush(image) { Stretch = Stretch.UniformToFill };
             FrameIdle.Visibility = Visibility.Collapsed;
         }
         finally { _grabbing = false; }
     }
 
-    private void BuildStrip()
+    private void BuildStrip() => RefreshStrip(Services.Engine.ReplayTimeline);
+
+    private void RefreshStrip((long Generation, long LatestDts, long DurationTicks) window)
     {
-        var frames = ReplayFilmstrip.Snapshot();
-        // Не больше восьми: на ленте шириной 600 px кадр уже меньше спички
-        if (frames.Count > 8) frames = frames.Skip(frames.Count - 8).ToList();
+        bool reset = _stripGeneration != window.Generation;
+        if (reset) { _pickStart = 1; _stripGeneration = window.Generation; }
+        var frames = ReplayFilmstrip.Slots(window);
+        if (!reset && _stripSlots.SequenceEqual(frames)) return;
+        _stripSlots = frames;
         StripFrames.Children.Clear();
-        StripFrames.Columns = Math.Max(1, frames.Count);
+        StripFrames.Columns = Math.Max(1, frames.Length);
         foreach (var frame in frames)
             StripFrames.Children.Add(new Border
             {
                 Margin = new Thickness(0, 0, 2, 0),
                 Opacity = 0.6,
-                Background = new ImageBrush(frame.Image) { Stretch = Stretch.UniformToFill }
+                Background = frame is null ? null : new ImageBrush(frame.Image) { Stretch = Stretch.UniformToFill }
             });
-        StripEmpty.Visibility = frames.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        StripEmpty.Visibility = frames.All(f => f is null) ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void Strip_Down(object sender, MouseButtonEventArgs e)
@@ -267,8 +280,9 @@ public partial class OverviewPage : PageBase
     /// <summary>Сколько секунд выделено на ленте (от начала выделения до «сейчас»).</summary>
     private int PickSeconds()
     {
-        double total = Services.Engine.BufferedDuration.TotalSeconds;
-        return (int)Math.Round(total * (1 - _pickStart));
+        var timeline = Services.Engine.ReplayTimeline;
+        return timeline.Generation == _stripGeneration && Services.Engine.ReplayBufferAvailable
+            ? ReplayFilmstrip.SelectionSeconds(timeline.DurationTicks, _pickStart) : 0;
     }
 
     private void UpdatePick()
@@ -287,7 +301,7 @@ public partial class OverviewPage : PageBase
     {
         int seconds = PickSeconds();
         if (seconds < 2) return;
-        Services.Engine.SaveReplay(seconds);
+        App.SaveReplay(seconds);
         _pickStart = 1;
         UpdatePick();
     }
@@ -300,11 +314,12 @@ public partial class OverviewPage : PageBase
         var s = Services.Settings.Current;
         string root = s.SaveRootPath, shots = s.ScreenshotFolder;
         int take = _recentColumns;
-        var all = await Task.Run(() => ClipLibrary.ScanAll(root, shots));
-        if (version != _recentLoadVersion) return;
+        List<ClipItem> all;
+        try { all = await Task.Run(() => ClipLibrary.ScanAll(root, shots)); }
+        catch (Exception ex) { Core.Logging.Log.Warn("Library", $"Последние клипы: {ex.Message}"); return; }
+        if (!IsPageActive || version != _recentLoadVersion) return;
         var items = all.Take(take).ToList();
 
-        _loadedClips = true;
         Recent.ItemsSource = items;
         if (Recent.ItemsPanel is not null)
             _ = Dispatcher.BeginInvoke(() =>
@@ -329,9 +344,6 @@ public partial class OverviewPage : PageBase
         return null;
     }
 
-    /// <summary>Перечитать список после сохранения нового клипа.</summary>
-    public void ReloadRecent() => _ = LoadRecentAsync();
-
     // ---------------- Действия ----------------
 
     private void Master_Click(object sender, RoutedEventArgs e)
@@ -340,9 +352,9 @@ public partial class OverviewPage : PageBase
         Refresh();
     }
 
-    private void SaveReplay_Click(object sender, RoutedEventArgs e) => Services.Engine.SaveReplay();
+    private void SaveReplay_Click(object sender, RoutedEventArgs e) => App.SaveReplay();
 
-    private void Save30_Click(object sender, RoutedEventArgs e) => Services.Engine.SaveReplay(30);
+    private void Save30_Click(object sender, RoutedEventArgs e) => App.SaveReplay(30);
 
     private void Record_Click(object sender, RoutedEventArgs e)
     {
@@ -404,11 +416,17 @@ public partial class OverviewPage : PageBase
         if (e.OriginalSource is not FrameworkElement { DataContext: ClipItem clip }) return;
         try
         {
-            System.Diagnostics.Process.Start(
+            if (!File.Exists(clip.FullPath))
+                throw new FileNotFoundException(Loc.Text("Файл перемещён или удалён.", "The file was moved or deleted."));
+            using var explorer = System.Diagnostics.Process.Start(
                 new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{clip.FullPath}\"")
                 { UseShellExecute = true });
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Core.Logging.Log.Warn("Library", $"Открытие последнего клипа: {ex.Message}");
+            Dialogs.Say(Loc.Text("Не удалось открыть клип", "Could not open clip"), ex.Message);
+        }
     }
 
     // ---------------- Текст ----------------
@@ -416,9 +434,9 @@ public partial class OverviewPage : PageBase
     private static string Resolution(int height) => height >= 2160 ? "4K" : $"{height}p";
 
     private static string Sound(Core.Settings.AppSettings s) =>
-        s.CaptureGameAudio && s.CaptureMicrophone ? Loc.Text("Игра и микрофон", "Game and mic")
-        : s.CaptureGameAudio ? Loc.Text("Только игра", "Game only")
-        : s.CaptureMicrophone ? Loc.Text("Только микрофон", "Mic only") : Loc.Text("Без звука", "Muted");
+        s.Audio.IncludesGame && s.Audio.IncludesMic ? Loc.Text("Игра и микрофон", "Game and mic")
+        : s.Audio.IncludesGame ? Loc.Text("Только игра", "Game only")
+        : s.Audio.IncludesMic ? Loc.Text("Только микрофон", "Mic only") : Loc.Text("Без звука", "Muted");
 
     private static string LengthWords(int seconds) =>
         seconds < 60 ? (Loc.English ? $"{seconds} sec" : $"{seconds} с") : seconds % 60 == 0 ? (Loc.English ? $"{seconds / 60} min" : $"{seconds / 60} мин") : (Loc.English ? $"{seconds / 60} min {seconds % 60} sec" : $"{seconds / 60} мин {seconds % 60} с");

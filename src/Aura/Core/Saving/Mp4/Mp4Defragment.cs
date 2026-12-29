@@ -16,19 +16,26 @@ namespace Aura.Core.Saving.Mp4;
 /// moov пишется раньше переименований: упади на середине — у файла останутся оба
 /// оглавления, и фрагментированное по-прежнему читается.
 /// </summary>
-public static class Mp4Defragment
+public static partial class Mp4Defragment
 {
     /// <summary>Сэмплы одной дорожки для обычного оглавления.</summary>
     internal sealed class TrackIndex(bool recordVideoTables = true)
     {
-        public readonly List<int> Sizes = [];
-        public readonly List<uint> Durations = [];
-        public readonly List<int> Cts = [];
+        public readonly SampleColumn<int> Sizes = new();
+        public readonly SampleColumn<uint> Durations = new();
+        public readonly SampleColumn<int> Cts = new();
         public readonly List<int> Sync = [];                     // номера ключевых, с 1
         public readonly List<(long Offset, int Count)> Chunks = [];
         public long FirstDts = -1;
         public long MediaDuration;
         public long PresentationEnd;
+
+        // Верхняя оценка только для строк таблиц. На кусок достаточно одной
+        // записи stsc (12 байт) и одного 64-битного смещения co64.
+        internal long TableBytesUpperBound =>
+            (Sizes.IsConstant ? 0 : 4L * Sizes.Count) + 8L * Durations.RunCount +
+            (Cts.Count == 0 || Cts.IsConstant && Cts[0] == 0 ? 0 : 8L * Cts.RunCount) +
+            (Sync.Count == Sizes.Count ? 0 : 4L * Sync.Count) + 20L * Chunks.Count;
 
         public void Add(int size, uint duration, int cts, bool key)
         {
@@ -56,10 +63,14 @@ public static class Mp4Defragment
 
     internal sealed record Track(int Id, bool Audio, int Timescale, int Width, int Height, string Name,
                                  byte[] Stsd, long MediaStart, TrackIndex Index,
-                                 long EmptyMovie = 0, long EditMovie = -1, IReadOnlyList<Edit>? Edits = null);
+                                 long EmptyMovie = 0, long EditMovie = -1, IReadOnlyList<Edit>? Edits = null,
+                                 byte[]? Display = null);
 
     /// <summary>Обычный moov по готовым индексам дорожек.</summary>
-    internal static byte[] BuildMoov(IReadOnlyList<Track> tracks, bool co64)
+    internal static byte[] BuildMoov(IReadOnlyList<Track> tracks, bool co64) =>
+        WriteMoov(tracks, co64).ToArray();
+
+    internal static BoxWriter WriteMoov(IReadOnlyList<Track> tracks, bool co64)
     {
         var w = new BoxWriter();
         w.Begin("moov");
@@ -69,7 +80,7 @@ public static class Mp4Defragment
         Mp4Boxes.Mvhd(w, (ulong)movie, tracks.Count == 0 ? 1 : tracks.Max(t => t.Id) + 1);
         foreach (var t in tracks) WriteTrak(w, t, co64);
         w.End();
-        return w.ToArray();
+        return w;
     }
 
     private static long MovieDuration(Track t)
@@ -86,7 +97,7 @@ public static class Mp4Defragment
     private static (long Delay, long Start, ulong Duration) SingleEdit(Track t)
     {
         bool explicitEdit = t.EditMovie >= 0;
-        long mediaEnd = t.Audio || explicitEdit ? t.Index.MediaDuration : t.Index.PresentationEnd;
+        long mediaEnd = t.Audio ? t.Index.MediaDuration : t.Index.PresentationEnd;
         long mediaStart = Math.Clamp(t.MediaStart, 0, Math.Max(0, mediaEnd - 1));
         return explicitEdit
             ? (t.EmptyMovie, mediaStart, (ulong)t.EditMovie)
@@ -101,7 +112,7 @@ public static class Mp4Defragment
         long totalMovie = manyEdits ? t.Edits!.Sum(e => e.EmptyMovie + (long)e.Duration) : (long)(mediaMovie + (ulong)delay);
 
         w.Begin("trak");
-        Mp4Boxes.Tkhd(w, t.Id, (ulong)Math.Max(0, totalMovie), t.Audio, t.Width, t.Height);
+        Mp4Boxes.Tkhd(w, t.Id, (ulong)Math.Max(0, totalMovie), t.Audio, t.Width, t.Height, t.Display);
         if (manyEdits) Mp4Boxes.Edts(w, t.Edits!, always: true);
         else Mp4Boxes.Edts(w, delay, mediaMovie, mediaStart,
                            always: t.EditMovie >= 0 || (!t.Audio && index.PresentationEnd != index.MediaDuration));
@@ -113,30 +124,9 @@ public static class Mp4Defragment
         w.Begin("stbl");
         w.Bytes(t.Stsd);
 
-        var stts = new List<(uint Count, uint Delta)>();
-        foreach (uint d in index.Durations)
-        {
-            if (stts.Count > 0 && stts[^1].Delta == d) stts[^1] = (stts[^1].Count + 1, d);
-            else stts.Add((1, d));
-        }
-        w.BeginFull("stts", 0, 0);
-        w.U32((uint)stts.Count);
-        foreach (var (count, delta) in stts) { w.U32(count); w.U32(delta); }
-        w.End();
-
-        if (!t.Audio && index.Cts.Any(c => c != 0))
-        {
-            var ctts = new List<(uint Count, int Offset)>();
-            foreach (int o in index.Cts)
-            {
-                if (ctts.Count > 0 && ctts[^1].Offset == o) ctts[^1] = (ctts[^1].Count + 1, o);
-                else ctts.Add((1, o));
-            }
-            w.BeginFull("ctts", 1, 0);
-            w.U32((uint)ctts.Count);
-            foreach (var (count, off) in ctts) { w.U32(count); w.I32(off); }
-            w.End();
-        }
+        Mp4SampleTables.Timing(w, "stts", 0, index.Durations, w.U32);
+        if (!t.Audio && index.Cts.Count > 0 && (!index.Cts.IsConstant || index.Cts[0] != 0))
+            Mp4SampleTables.Timing(w, "ctts", 1, index.Cts, w.I32);
 
         if (!t.Audio && index.Sync.Count < index.Sizes.Count)
         {
@@ -146,22 +136,8 @@ public static class Mp4Defragment
             w.End();
         }
 
-        var stsc = new List<(uint FirstChunk, uint PerChunk)>();
-        for (int c = 0; c < index.Chunks.Count; c++)
-        {
-            uint per = (uint)index.Chunks[c].Count;
-            if (stsc.Count == 0 || stsc[^1].PerChunk != per) stsc.Add(((uint)c + 1, per));
-        }
-        w.BeginFull("stsc", 0, 0);
-        w.U32((uint)stsc.Count);
-        foreach (var (first, per) in stsc) { w.U32(first); w.U32(per); w.U32(1); }
-        w.End();
-
-        w.BeginFull("stsz", 0, 0);
-        w.U32(0);
-        w.U32((uint)index.Sizes.Count);
-        foreach (int s in index.Sizes) w.U32((uint)s);
-        w.End();
+        Mp4SampleTables.Chunks(w, index.Chunks);
+        Mp4SampleTables.Sizes(w, index.Sizes);
 
         w.BeginFull(co64 ? "co64" : "stco", 0, 0);
         w.U32((uint)index.Chunks.Count);
@@ -227,9 +203,9 @@ public static class Mp4Defragment
                                      IEnumerable<long> moofOffsets, long mfraOffset, long placeholderOffset, long end)
     {
         bool co64 = end > uint.MaxValue - (1L << 26);
-        byte[] moov = BuildMoov(tracks, co64);
+        var moov = WriteMoov(tracks, co64);
         file.Position = end;
-        file.Write(moov);
+        file.Write(moov.Span);
         file.Flush();
 
         // Только после того как новое оглавление целиком на диске. Упади здесь —
@@ -300,7 +276,10 @@ public static class Mp4Defragment
                 return FindChild(file, box.Offset + box.Header, box.Offset + box.Size, "mvex") >= 0;
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Logging.Log.Info("Editor", $"Не определён формат {Path.GetFileName(path)}: {ex.Message}");
+        }
         return false;
     }
 
@@ -312,35 +291,138 @@ public static class Mp4Defragment
     /// </summary>
     public static bool NeedsVegasFix(string path) => IsFragmented(path);
 
-    /// <summary>
-    /// Превратить готовый фрагментированный файл в обычный. false — файл уже обычный
-    /// или разобрать его не удалось (тогда он не тронут).
-    /// </summary>
+    /// <summary>Каждый сэмпл должен целиком помещаться в данных одного mdat.</summary>
+    internal sealed class MediaRanges
+    {
+        private readonly long[] _starts;
+        private readonly long[] _ends;
+        private int _current = -1;
+
+        internal MediaRanges(Stream file)
+        {
+            var media = TopLevel(file).Where(b => b.Type == "mdat" && b.Size <= file.Length - b.Offset).ToArray();
+            _starts = media.Select(b => b.Offset + b.Header).ToArray();
+            _ends = media.Select(b => b.Offset + b.Size).ToArray();
+        }
+
+        internal void Check(int trackId, int index, long offset, int size)
+        {
+            if (_current < 0 || offset < _starts[_current] || offset >= _ends[_current])
+            {
+                _current = Array.BinarySearch(_starts, offset);
+                if (_current < 0) _current = ~_current - 1;
+            }
+            if (_current < 0 || size <= 0 || offset > _ends[_current] - size)
+                throw new InvalidDataException($"Сэмпл {index + 1} дорожки {trackId} выходит за границы mdat.");
+        }
+    }
+
+    /// <summary>Заменить файл только после успешной проверки отдельной копии.</summary>
     public static bool ConvertFile(string path)
     {
-        using var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
-        // Файл мог оборваться посреди фрагмента (кончилось место, пропало питание).
-        // Новое оглавление, дописанное в конец такого файла, легло бы внутрь
-        // объявленного, но недописанного mdat, и его никто бы не нашёл. Сначала
-        // обрезаем по последнему целому фрагменту.
-        var (validEnd, fragments) = CompletePrefix(file);
-        if (fragments == 0) return false;
-        if (validEnd < file.Length) file.SetLength(validEnd);
+        using var source = File.OpenRead(path);
+        return ConvertCopy(source, path, replace: true);
+    }
+
+    /// <summary>Создать обычный MP4 рядом с исходником. Существующий файл не заменяется.</summary>
+    public static bool ConvertCopy(string path, string target)
+    {
+        using var source = File.OpenRead(path);
+        return ConvertCopy(source, target, replace: false);
+    }
+
+    private static bool ConvertCopy(FileStream source, string target, bool replace, bool progressive = false)
+    {
+        var (end, fragments) = progressive ? (source.Length, 0) : CompletePrefix(source);
+        if (!progressive && fragments == 0) return false;
+        string work = Path.Combine(Path.GetDirectoryName(target) ?? "", $".aura-{Guid.NewGuid():N}.converting");
+        bool created = false;
+        try
+        {
+            using (var file = new FileStream(work, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            {
+                created = true;
+                source.Position = 0;
+                var buffer = new byte[128 * 1024];
+                for (long left = end; left > 0;)
+                {
+                    int n = (int)Math.Min(left, buffer.Length);
+                    source.ReadExactly(buffer, 0, n);
+                    file.Write(buffer, 0, n);
+                    left -= n;
+                }
+                if (!progressive && !ConvertWorkingFile(file)) return false;
+                file.Flush(flushToDisk: true);
+            }
+            if (progressive && !IsCompleteProgressive(work)) return false;
+            Mp4Trim.Verify(work);
+            if (replace) source.Dispose(); // Windows не заменяет открытый файл.
+            File.Move(work, target, overwrite: replace);
+            created = false;
+            return true;
+        }
+        finally
+        {
+            if (created)
+            {
+                try { File.Delete(work); }
+                catch (Exception ex) { Aura.Core.Logging.Log.Warn("Recorder", $"Не удалена временная копия: {ex.Message}"); }
+            }
+        }
+    }
+
+    private static bool ConvertWorkingFile(FileStream file)
+    {
         var boxes = TopLevel(file).ToList();
-        var moovBox = boxes.FirstOrDefault(b => b.Type == "moov");
-        if (moovBox.Type is null) return false;
+        if (boxes.Count(b => b.Type == "moov") != 1) return false;
+        var moovBox = boxes.First(b => b.Type == "moov");
         if (FindChild(file, moovBox.Offset + moovBox.Header, moovBox.Offset + moovBox.Size, "mvex") < 0) return false;
-        if (boxes.Count(b => b.Type == "moov") > 1) return false;
 
         var moofs = new List<long>();
         if (FragmentTracks(file, boxes, moovBox, moofs) is not { } tracks) return false;
+        // Проверяем до объединения mdat, пока видны границы отдельных фрагментов.
+        var media = new MediaRanges(file);
+        foreach (var track in Mp4Trim.FragmentSamples(tracks))
+        {
+            int sample = 0;
+            foreach (var s in track.Samples) media.Check(track.Header.Id, sample++, s.Offset, s.Size);
+        }
         long mfra = boxes.FirstOrDefault(b => b.Type == "mfra") is { Type: not null } m ? m.Offset : -1;
-        // Заглушка гибридного MP4 (записи с 2.0.14): «free» на 16 байт прямо перед moov
         long placeholder = boxes.FirstOrDefault(b => b.Type == "free" && b.Size == 16 &&
                                                      b.Offset + b.Size == moovBox.Offset) is { Type: not null } f
             ? f.Offset : -1;
         Finalize(file, tracks, moovBox.Offset, moofs, mfra, placeholder);
+        VerifyConversion(file, tracks);
         return true;
+    }
+
+    private static void VerifyConversion(Stream file, IReadOnlyList<Track> expected)
+    {
+        var moov = Mp4Keyframes.ReadTopLevel(file, "moov") ?? throw new InvalidDataException("Нет нового оглавления MP4.");
+        var actual = Mp4Trim.ProgressiveSamples(moov).ToList();
+        if (actual.Count != expected.Count) throw new InvalidDataException("Изменилось число дорожек MP4.");
+        for (int i = 0; i < actual.Count; i++)
+        {
+            var a = actual[i].Header;
+            var e = expected[i];
+            if (a.Id != e.Id || a.Audio != e.Audio || a.Timescale != e.Timescale || a.MediaStart != e.MediaStart ||
+                Math.Abs(a.EmptySeconds * Mp4Boxes.MovieTimescale - DelayMovie(e)) > 1e-6 ||
+                !a.Stsd.SequenceEqual(e.Stsd) || !a.Display.AsSpan().SequenceEqual(e.Display) ||
+                actual[i].Count != e.Index.Sizes.Count)
+                throw new InvalidDataException("Изменилась дорожка MP4.");
+            using var samples = actual[i].Samples.GetEnumerator();
+            var original = Mp4Trim.FragmentSamples([e]).Single();
+            foreach (var source in original.Samples)
+            {
+                if (!samples.MoveNext()) throw new InvalidDataException("Неполный индекс MP4.");
+                var copy = samples.Current;
+                // Отложенный старт звука в целевом MP4 перенесён из DTS в список правок.
+                if (copy.Key != source.Key || copy.Offset != source.Offset || copy.Size != source.Size ||
+                    copy.Duration != source.Duration || copy.Cts != source.Cts)
+                    throw new InvalidDataException("Новый индекс MP4 изменил положение или время сэмпла.");
+            }
+            if (samples.MoveNext()) throw new InvalidDataException("Лишние сэмплы в индексе MP4.");
+        }
     }
 
     /// <summary>
@@ -348,85 +430,19 @@ public static class Mp4Defragment
     /// для вырезки фрагмента (<see cref="Mp4Trim"/>). null — файл не фрагментированный
     /// или разобрать его не удалось.
     /// </summary>
-    internal static List<Track>? ReadFragmented(Stream file)
+    internal static List<Track>? ReadFragmented(Stream file, CancellationToken ct = default, bool audioOnly = false)
     {
-        var boxes = TopLevel(file).Where(b => b.Offset + b.Size <= file.Length).ToList();
+        ct.ThrowIfCancellationRequested();
+        var boxes = new List<Box>();
+        foreach (var box in TopLevel(file))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (box.Size <= file.Length - box.Offset) boxes.Add(box);
+        }
         var moovBox = boxes.FirstOrDefault(b => b.Type == "moov");
         if (moovBox.Type is null ||
             FindChild(file, moovBox.Offset + moovBox.Header, moovBox.Offset + moovBox.Size, "mvex") < 0) return null;
-        return FragmentTracks(file, boxes, moovBox, []);
-    }
-
-    /// <summary>Описание дорожек из заголовка и сэмплы из всех moof.</summary>
-    private static List<Track>? FragmentTracks(Stream file, List<Box> boxes, Box moovBox, List<long> moofs)
-    {
-        // Описание дорожек из заголовка
-        var infos = new Dictionary<int, (bool Audio, int Timescale, int Width, int Height, string Name, byte[] Stsd, long MediaStart)>();
-        foreach (var trak in Children(file, moovBox.Offset + moovBox.Header, moovBox.Offset + moovBox.Size).Where(c => c.Type == "trak"))
-        {
-            byte[] trakBytes = Read(file, trak.Offset, (int)trak.Size);
-            var tkhd = Find(trakBytes, "tkhd");
-            var mdhd = Find(trakBytes, "mdia/mdhd");
-            var hdlr = Find(trakBytes, "mdia/hdlr");
-            var stsd = Find(trakBytes, "mdia/minf/stbl/stsd");
-            var elst = Find(trakBytes, "edts/elst");
-            if (tkhd.Offset < 0 || mdhd.Offset < 0 || hdlr.Offset < 0 || stsd.Offset < 0) return null;
-
-            bool v1 = trakBytes[tkhd.Offset + 8] == 1;
-            int id = (int)BinaryPrimitives.ReadUInt32BigEndian(trakBytes.AsSpan(tkhd.Offset + 12 + (v1 ? 16 : 8)));
-            int width = (int)(BinaryPrimitives.ReadUInt32BigEndian(trakBytes.AsSpan(tkhd.Offset + tkhd.Size - 8)) >> 16);
-            int height = (int)(BinaryPrimitives.ReadUInt32BigEndian(trakBytes.AsSpan(tkhd.Offset + tkhd.Size - 4)) >> 16);
-            bool mv1 = trakBytes[mdhd.Offset + 8] == 1;
-            int timescale = (int)BinaryPrimitives.ReadUInt32BigEndian(trakBytes.AsSpan(mdhd.Offset + 12 + (mv1 ? 16 : 8)));
-            string handler = TextEncoding.ASCII.GetString(trakBytes, hdlr.Offset + 16, 4);
-            int nameStart = hdlr.Offset + 32;
-            int nameEnd = Array.IndexOf(trakBytes, (byte)0, nameStart, hdlr.Offset + hdlr.Size - nameStart);
-            string name = TextEncoding.UTF8.GetString(trakBytes, nameStart, (nameEnd < 0 ? hdlr.Offset + hdlr.Size : nameEnd) - nameStart);
-            long mediaStart = 0;
-            if (elst.Offset >= 0 && elst.Offset + 16 <= trakBytes.Length)
-            {
-                bool ev1 = trakBytes[elst.Offset + 8] == 1;
-                uint entryCount = BinaryPrimitives.ReadUInt32BigEndian(trakBytes.AsSpan(elst.Offset + 12));
-                int entry = elst.Offset + 16;
-                int entrySize = ev1 ? 20 : 12;
-                int elstEnd = Math.Min(trakBytes.Length, elst.Offset + elst.Size);
-                for (uint i = 0; i < entryCount && entry + entrySize <= elstEnd; i++, entry += entrySize)
-                {
-                    long mt = ev1
-                        ? BinaryPrimitives.ReadInt64BigEndian(trakBytes.AsSpan(entry + 8))
-                        : BinaryPrimitives.ReadInt32BigEndian(trakBytes.AsSpan(entry + 4));
-                    if (mt == -1) continue; // пустой отрезок перед началом медиа
-                    if (mt >= 0) mediaStart = mt;
-                    break;
-                }
-            }
-            infos[id] = (handler == "soun", timescale, width, height, name,
-                         trakBytes.AsSpan(stsd.Offset, stsd.Size).ToArray(), mediaStart);
-        }
-
-        // Сэмплы из фрагментов
-        var indexes = infos.Keys.ToDictionary(id => id, _ => new TrackIndex());
-        foreach (var moof in boxes.Where(b => b.Type == "moof"))
-        {
-            moofs.Add(moof.Offset);
-            byte[] data = Read(file, moof.Offset, (int)moof.Size);
-            int pos = 8;
-            while (pos + 8 <= data.Length)
-            {
-                int size = (int)BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(pos));
-                if (size < 8 || pos + size > data.Length) break;
-                if (TextEncoding.ASCII.GetString(data, pos + 4, 4) == "traf")
-                    if (!ReadTraf(data, pos, size, moof.Offset, infos, indexes)) return null;
-                pos += size;
-            }
-        }
-        if (indexes.Values.All(i => i.Sizes.Count == 0)) return null;
-
-        return infos.OrderBy(kv => kv.Key)
-            .Where(kv => indexes[kv.Key].Sizes.Count > 0)
-            .Select(kv => new Track(kv.Key, kv.Value.Audio, kv.Value.Timescale, kv.Value.Width, kv.Value.Height,
-                                    kv.Value.Name, kv.Value.Stsd, kv.Value.Audio ? 0 : kv.Value.MediaStart, indexes[kv.Key]))
-            .ToList();
+        return FragmentTracks(file, boxes, moovBox, null, ct, audioOnly);
     }
 
     /// <summary>
@@ -486,16 +502,65 @@ public static class Mp4Defragment
             file.ReadExactly(head);
             return BinaryPrimitives.ReadUInt32BigEndian(head) == 16 && head[4..].SequenceEqual("free"u8);
         }
-        catch { return false; }
+        catch (EndOfStreamException) { return false; } // Оборван заголовок.
+        catch (Exception ex)
+        {
+            Logging.Log.Info("Editor", $"Не прочитан заголовок {Path.GetFileName(path)}: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>Признаки писателя Aura нужны только для подсказки, не для удаления исходника.</summary>
+    internal static bool LooksLikeRecording(Stream file)
+    {
+        if (file.Length < 48) return false;
+        var header = Read(file, 0, 48);
+        int ftyp = (int)BinaryPrimitives.ReadUInt32BigEndian(header);
+        if (ftyp is not (32 or 40) || !header.AsSpan(4, 20).SequenceEqual("ftypisom\0\0\u0002\0isomiso2"u8)) return false;
+        if (ftyp == 40 && !header.AsSpan(24, 8).SequenceEqual("iso5iso6"u8) &&
+            !header.AsSpan(24, 8).SequenceEqual("mp42mp41"u8)) return false;
+        var codec = header.AsSpan(ftyp - 8, 4);
+        if (!codec.SequenceEqual("avc1"u8) && !codec.SequenceEqual("hvc1"u8) && !codec.SequenceEqual("av01"u8)) return false;
+        if (!header.AsSpan(ftyp - 4, 4).SequenceEqual("mp41"u8)) return false;
+        if (header.AsSpan(ftyp, 8).SequenceEqual("\0\0\0\u0010free"u8)) return true;
+        // На стадии публикации free уже заменён. Читаем только заголовок
+        // mvhd, без разворачивания потенциально очень большого индекса.
+        foreach (var box in TopLevel(file))
+        {
+            if (box.Size > file.Length - box.Offset) return false;
+            if (box.Type != "moov") continue;
+            if (box.Size < box.Header + 32) return false;
+            var mvhd = Read(file, box.Offset + box.Header, 32);
+            return mvhd.AsSpan(4, 4).SequenceEqual("mvhd"u8) && mvhd[8] == 1 &&
+                mvhd.AsSpan(9, 19).IndexOfAnyExcept((byte)0) < 0 &&
+                BinaryPrimitives.ReadUInt32BigEndian(mvhd.AsSpan(28)) == Mp4Boxes.MovieTimescale;
+        }
+        return false;
+    }
+
+    internal static string? RecoverCopy(string partPath, long expectedBytes, DateTime expectedUpdatedUtc)
+    {
+        if (!partPath.EndsWith(".mp4.part", StringComparison.OrdinalIgnoreCase)) return null;
+        using var source = File.Open(partPath, FileMode.Open, FileAccess.Read, FileShare.None);
+        if (source.Length != expectedBytes || File.GetLastWriteTimeUtc(partPath) != expectedUpdatedUtc)
+            throw new IOException("Файл изменился. Проверьте незавершённые записи ещё раз.");
+        var moov = TopLevel(source).FirstOrDefault(box => box.Type == "moov");
+        if (moov.Size == 0 || moov.Size > source.Length - moov.Offset) return null;
+        bool progressive = FindChild(source, moov.Offset + moov.Header, moov.Offset + moov.Size, "mvex") < 0;
+        string target = RecoveryName(partPath);
+        return ConvertCopy(source, target, replace: false, progressive: progressive) ? target : null;
+    }
+
+    private static string RecoveryName(string partPath)
+    {
+        string final = partPath[..^".part".Length];
+        return Storage.FileNaming.NextAvailablePath(Path.ChangeExtension(final, ".mp4"), suffix: " (восстановлено)");
     }
 
     public static string? RecoverPart(string partPath)
     {
         if (!partPath.EndsWith(".part", StringComparison.OrdinalIgnoreCase)) return null;
-        string final = partPath[..^".part".Length];
-        string stem = Path.Combine(Path.GetDirectoryName(final)!, Path.GetFileNameWithoutExtension(final) + " (восстановлено)");
-        string target = stem + ".mp4";
-        for (int n = 2; File.Exists(target); n++) target = $"{stem} {n}.mp4";
+        string target = RecoveryName(partPath);
         if (!IsFragmented(partPath))
         {
             if (!IsCompleteProgressive(partPath)) return null;
@@ -506,39 +571,13 @@ public static class Mp4Defragment
 
         // Ремонт не должен изменять единственную уцелевшую копию. Держим
         // исходник недоступным для записи до проверки и публикации результата.
-        string work = target + "." + Guid.NewGuid().ToString("N") + ".recovering";
-        bool created = false;
-        try
+        using (var original = File.Open(partPath, FileMode.Open, FileAccess.Read, FileShare.None))
         {
-            using (var original = File.Open(partPath, FileMode.Open, FileAccess.Read, FileShare.None))
-            {
-                var (end, fragments) = CompletePrefix(original);
-                if (fragments == 0) return null;
-                original.Position = 0;
-                using (var copy = new FileStream(work, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    created = true;
-                    byte[] buffer = new byte[128 * 1024];
-                    for (long left = end; left > 0;)
-                    {
-                        int n = (int)Math.Min(left, buffer.Length);
-                        original.ReadExactly(buffer, 0, n);
-                        copy.Write(buffer, 0, n);
-                        left -= n;
-                    }
-                    copy.Flush(flushToDisk: true);
-                }
-                try { ConvertFile(work); }
-                catch (Exception ex) { Aura.Core.Logging.Log.Warn("Recorder", $"Оставлены фрагменты: {ex.Message}"); }
-                Mp4Trim.Verify(work);
-                File.Move(work, target);
-                created = false;
-            }
-            try { File.Delete(partPath); }
-            catch (Exception ex) { Aura.Core.Logging.Log.Warn("Recorder", $"Оригинал сохранён: {ex.Message}"); }
-            return target;
+            if (!ConvertCopy(original, target, replace: false)) return null;
         }
-        finally { if (created) try { File.Delete(work); } catch (IOException) { } }
+        try { File.Delete(partPath); }
+        catch (Exception ex) { Aura.Core.Logging.Log.Warn("Recorder", $"Оригинал сохранён: {ex.Message}"); }
+        return target;
     }
 
     /// <summary>
@@ -577,81 +616,6 @@ public static class Mp4Defragment
         return !IsCompleteProgressive(path);
     }
 
-    private static bool ReadTraf(byte[] data, int start, int size,
-                                 long moofOffset,
-                                 Dictionary<int, (bool Audio, int Timescale, int Width, int Height, string Name, byte[] Stsd, long MediaStart)> infos,
-                                 Dictionary<int, TrackIndex> indexes)
-    {
-        int end = start + size;
-        int pos = start + 8;
-        int trackId = -1;
-        long baseOffset = moofOffset;
-        uint defDuration = 0, defSize = 0, defFlags = 0;
-        long dts = -1;
-        TrackIndex? index = null;
-        while (pos + 8 <= end)
-        {
-            int boxSize = (int)BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(pos));
-            if (boxSize < 12 || pos + boxSize > end) return false;
-            int boxEnd = pos + boxSize;
-            string type = TextEncoding.ASCII.GetString(data, pos + 4, 4);
-            uint flags = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(pos + 8)) & 0xFFFFFF;
-            byte version = data[pos + 8];
-            int p = pos + 12;
-            if (type == "tfhd")
-            {
-                if (p + 4 > boxEnd) return false;
-                trackId = (int)BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(p)); p += 4;
-                if (!indexes.TryGetValue(trackId, out index)) return false;
-                if ((flags & 0x1) != 0) { if (p + 8 > boxEnd) return false; baseOffset = (long)BinaryPrimitives.ReadUInt64BigEndian(data.AsSpan(p)); p += 8; }
-                if ((flags & 0x2) != 0) { if (p + 4 > boxEnd) return false; p += 4; }
-                if ((flags & 0x8) != 0) { if (p + 4 > boxEnd) return false; defDuration = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(p)); p += 4; }
-                if ((flags & 0x10) != 0) { if (p + 4 > boxEnd) return false; defSize = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(p)); p += 4; }
-                if ((flags & 0x20) != 0) { if (p + 4 > boxEnd) return false; defFlags = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(p)); }
-            }
-            else if (type == "tfdt" && index is not null)
-            {
-                if (p + (version == 1 ? 8 : 4) > boxEnd) return false;
-                dts = version == 1 ? (long)BinaryPrimitives.ReadUInt64BigEndian(data.AsSpan(p))
-                                   : BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(p));
-                if (index.FirstDts < 0) index.FirstDts = dts;
-            }
-            else if (type == "trun" && index is not null)
-            {
-                bool audio = infos[trackId].Audio;
-                if (p + 4 > boxEnd) return false;
-                int count = (int)BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(p)); p += 4;
-                if (count < 0) return false;
-                long offset = baseOffset;
-                if ((flags & 0x1) != 0) { if (p + 4 > boxEnd) return false; offset += BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(p)); p += 4; }
-                uint firstFlags = defFlags;
-                bool hasFirstFlags = (flags & 0x4) != 0;
-                if (hasFirstFlags) { if (p + 4 > boxEnd) return false; firstFlags = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(p)); p += 4; }
-                int perSampleBytes = (((flags & 0x100) != 0) ? 4 : 0) +
-                                     (((flags & 0x200) != 0) ? 4 : 0) +
-                                     (((flags & 0x400) != 0) ? 4 : 0) +
-                                     (((flags & 0x800) != 0) ? 4 : 0);
-                if ((long)p + (long)count * perSampleBytes > boxEnd) return false;
-                index.Chunks.Add((offset, count));
-                if (index.FirstDts < 0) index.FirstDts = Math.Max(0, dts);
-                for (int i = 0; i < count; i++)
-                {
-                    uint duration = defDuration, sampleSize = defSize, sampleFlags = i == 0 && hasFirstFlags ? firstFlags : defFlags;
-                    int cts = 0;
-                    if ((flags & 0x100) != 0) { duration = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(p)); p += 4; }
-                    if ((flags & 0x200) != 0) { sampleSize = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(p)); p += 4; }
-                    if ((flags & 0x400) != 0) { sampleFlags = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(p)); p += 4; }
-                    if ((flags & 0x800) != 0) { cts = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(p)); p += 4; }
-                    // sample_is_non_sync_sample — бит 16 флагов
-                    bool key = audio || (sampleFlags & 0x00010000) == 0;
-                    index.Add((int)sampleSize, Math.Max(1, duration), cts, key);
-                }
-            }
-            pos += boxSize;
-        }
-        return true;
-    }
-
     private readonly record struct Box(string Type, long Offset, long Size, int Header);
 
     private static IEnumerable<Box> TopLevel(Stream file) => Children(file, 0, file.Length);
@@ -676,6 +640,7 @@ public static class Mp4Defragment
             else if (size == 0) size = end - pos;
             if (size < headerSize) yield break;
             yield return new Box(type, pos, size, headerSize);
+            if (size > end - pos) yield break;
             pos += size;
         }
     }
@@ -691,26 +656,4 @@ public static class Mp4Defragment
         return buffer;
     }
 
-    /// <summary>Вложенный блок по пути внутри готового блока (путь от его детей).</summary>
-    private static (int Offset, int Size) Find(byte[] box, string path)
-    {
-        int start = 8, end = box.Length;
-        (int Offset, int Size) found = (-1, 0);
-        foreach (string part in path.Split('/'))
-        {
-            found = (-1, 0);
-            int pos = start;
-            while (pos + 8 <= end)
-            {
-                int size = (int)BinaryPrimitives.ReadUInt32BigEndian(box.AsSpan(pos));
-                if (size < 8 || pos + size > end) break;
-                if (TextEncoding.ASCII.GetString(box, pos + 4, 4) == part) { found = (pos, size); break; }
-                pos += size;
-            }
-            if (found.Offset < 0) return found;
-            start = found.Offset + 8;
-            end = found.Offset + found.Size;
-        }
-        return found;
-    }
 }

@@ -23,11 +23,26 @@ public sealed class VideoSnapshot : IReadOnlyList<BufferedFrame>, IDisposable
 
     private ArenaStorage? _storage;
     private readonly BufferedFrame[] _frames;
+    private readonly int _firstChunk, _chunks, _wrap;
 
     internal VideoSnapshot(ArenaStorage? storage, BufferedFrame[] frames)
     {
         _storage = storage;
         _frames = frames;
+        if (storage != null)
+        {
+            storage.AddRef();
+            if (storage is NativeArenaStorage native && frames.Length > 0)
+            {
+                long first = frames[0].Data - native.Base;
+                long last = frames[^1].Data - native.Base + frames[^1].Length - 1;
+                _wrap = native.ChunkCount;
+                if (last < first) last += native.Capacity;
+                _firstChunk = (int)(first / ArenaStorage.ChunkBytes);
+                _chunks = Math.Min(_wrap, (int)(last / ArenaStorage.ChunkBytes) - _firstChunk + 1);
+                native.Pin(_firstChunk, _chunks, _wrap);
+            }
+        }
         foreach (var frame in frames) TotalBytes += frame.Length;
     }
 
@@ -40,7 +55,23 @@ public sealed class VideoSnapshot : IReadOnlyList<BufferedFrame>, IDisposable
     /// <summary>Сумма байт всех кадров.</summary>
     public long TotalBytes { get; }
 
-    public void Dispose() => Interlocked.Exchange(ref _storage, null)?.Release();
+    internal VideoSnapshot Slice(long from, long throughDts)
+    {
+        int end = Count;
+        while (end > 0 && _frames[end - 1].DtsTicks > throughDts) end--;
+        if (end == 0) return Empty;
+        int first = 0;
+        for (int i = 1; i < end; i++)
+            if (_frames[i].IsKeyframe && _frames[i].PtsTicks <= from) first = i;
+        return new VideoSnapshot(_storage, _frames[first..end]);
+    }
+
+    public void Dispose()
+    {
+        var storage = Interlocked.Exchange(ref _storage, null);
+        if (storage is NativeArenaStorage native) native.Unpin(_firstChunk, _chunks, _wrap);
+        storage?.Release();
+    }
 
     public IEnumerator<BufferedFrame> GetEnumerator() => ((IEnumerable<BufferedFrame>)_frames).GetEnumerator();
 
@@ -73,7 +104,7 @@ public sealed class ReplayVideoBuffer
     private readonly Func<long, string?, ArenaStorage> _createStorage;
 
     public ReplayVideoBuffer() : this(static (capacity, directory) => directory is null
-        ? new NativeArenaStorage(capacity)
+        ? new NativeArenaStorage(capacity, MaximumCapacityBytes)
         : new FileArenaStorage(directory, capacity)) { }
 
     internal ReplayVideoBuffer(Func<long, string?, ArenaStorage> createStorage) => _createStorage = createStorage;
@@ -92,7 +123,8 @@ public sealed class ReplayVideoBuffer
     private static long ComputeRamCap()
     {
         long physical = 0;
-        try { physical = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes; } catch { }
+        try { physical = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes; }
+        catch (Exception ex) { Log.Warn("Buffer", $"Не удалось определить доступную память, применён запасной лимит: {ex.Message}"); }
         if (physical <= 0) return 4L << 30;
         long cap = (long)(physical * 0.4);
         cap = Math.Clamp(cap, 2L << 30, 32L << 30);
@@ -135,6 +167,7 @@ public sealed class ReplayVideoBuffer
     private int _ringCount;
 
     private ArenaStorage? _storage;
+    private ArenaStorage? _migrating;
     private long _capacity;
     private long _tail;   // позиция записи внутри арены, [0, _capacity)
     private long _used;   // занято байт, включая довески на стыке кольца
@@ -146,9 +179,28 @@ public sealed class ReplayVideoBuffer
     private long _reservedToken;
     // Перекрывающиеся клипы делят байты одной арены. До возврата последнего
     // токена не вытесняем голову; новая арена не наследует старые токены.
-    private readonly Dictionary<long, long> _sharedTokens = []; // токен → последний DTS снимка
-    private long _retiredBytes; // вне шкалы, но ещё нужны параллельным сохранениям
-    public long? LatestDts { get { lock (_sync) return _ringCount > 0 ? At(_ringCount - 1).DtsTicks : null; } }
+    private readonly Dictionary<long, (long First, long Last)> _sharedTokens = [];
+    private long _firstPinnedDts = long.MaxValue;
+    private long _generation;
+    private long _latestDts = long.MinValue;
+    public long? LatestDts
+    {
+        get
+        {
+            long latest = Volatile.Read(ref _latestDts);
+            return latest == long.MinValue ? null : latest;
+        }
+    }
+
+    public (long Generation, long LatestDts, long DurationTicks) Timeline
+    {
+        get { lock (_sync) return (_generation, _latestDts, BufferedDurationTicks); }
+    }
+
+    private void PublishEnd()
+    {
+        Volatile.Write(ref _latestDts, _ringCount == 0 ? long.MinValue : At(_ringCount - 1).DtsTicks);
+    }
     private long _nextToken = 1;
 
     /// <summary>
@@ -165,8 +217,9 @@ public sealed class ReplayVideoBuffer
     private int _lastTailChunk = -1;
     private int _preparing;
 
-    private bool _warnedNoKeyframes, _warnedHugeFrame, _warnedNoRoom;
-    private long _droppedFrames;
+    private bool _warnedNoKeyframes, _warnedInvalidFrame, _warnedNoRoom;
+    private long _droppedFrames, _overflowEvents, _waitingFrames, _warmupFrames, _lostDuration;
+    private bool _lossInProgress;
 
     /// <summary>
     /// Просьба энкодеру выдать ключевой кадр. Вызывается после выхода из замка буфера.
@@ -182,7 +235,15 @@ public sealed class ReplayVideoBuffer
     public long CapacityBytes { get { lock (_sync) return _capacity; } }
 
     /// <summary>Сколько физической памяти сейчас занимает арена.</summary>
-    public long ResidentBytes { get { lock (_sync) return (long)(_storage?.ResidentChunks ?? 0) * ChunkBytes; } }
+    public long ResidentBytes
+    {
+        get
+        {
+            lock (_sync)
+                if (_storage is not FileArenaStorage) return (long)(_storage?.ResidentChunks ?? 0) * ChunkBytes;
+            return GetMemoryStats().ResidentBytes;
+        }
+    }
 
     /// <summary>Буфер лежит в файле на диске.</summary>
     public bool OnDisk { get { lock (_sync) return _storage?.OnDisk == true; } }
@@ -197,13 +258,16 @@ public sealed class ReplayVideoBuffer
     /// </summary>
     public readonly record struct MemoryStats(
         long PayloadBytes, long UsedBytes, long NeededBytes, long ResidentBytes, long ReservedAddressBytes,
-        long SnapshotBytes, int Packets, int Keyframes, int RingSlots, int ResidentChunks, bool OnDisk);
+        long SnapshotBytes, int Packets, int Keyframes, int RingSlots, int ResidentChunks, bool OnDisk,
+        int FlushBacklog = 0, long FlushErrors = 0, long UnlockErrors = 0);
 
     public MemoryStats GetMemoryStats()
     {
+        FileArenaStorage? file;
+        MemoryStats stats;
         lock (_sync)
         {
-            long payload = 0, needed = 0;
+            long payload = 0, needed = 0, pinned = _reserved;
             int keyframes = 0;
             long newest = _ringCount > 0 ? At(_ringCount - 1).DtsTicks : 0;
             long from = MaxDurationTicks > 0 ? newest - MaxDurationTicks : long.MinValue;
@@ -211,18 +275,45 @@ public sealed class ReplayVideoBuffer
             {
                 ref Entry e = ref At(i);
                 payload += e.Length;
+                if (e.DtsTicks >= _firstPinnedDts)
+                    foreach (var range in _sharedTokens.Values)
+                        if (range.First <= e.DtsTicks && e.DtsTicks <= range.Last)
+                        {
+                            pinned += e.Length;
+                            break;
+                        }
                 if (e.IsKeyframe) keyframes++;
                 if (e.DtsTicks >= from) needed += e.Length;
             }
-            int chunks = _storage?.ResidentChunks ?? 0;
-            return new MemoryStats(payload, _used, needed, (long)chunks * ChunkBytes, _capacity,
-                                   _reserved, _ringCount, keyframes, _ring.Length, chunks,
-                                   _storage?.OnDisk == true);
+            file = _storage as FileArenaStorage;
+            int chunks = file == null ? _storage?.ResidentChunks ?? 0 : 0;
+            stats = new MemoryStats(payload, _used, needed, (long)chunks * ChunkBytes,
+                _storage?.ReservedAddressBytes ?? 0, pinned, _ringCount, keyframes, _ring.Length,
+                chunks, _storage?.OnDisk == true);
+            if (file is null) return stats;
+            file.AddRef();
         }
+        try
+        {
+            long? ws = file.EstimateWorkingSetBytes();
+            return stats with
+            {
+                ResidentBytes = ws ?? -1,
+                ResidentChunks = ws.HasValue ? (int)((ws.Value + ChunkBytes - 1) / ChunkBytes) : -1,
+                FlushBacklog = file.FlushBacklog,
+                FlushErrors = file.FlushErrors,
+                UnlockErrors = file.UnlockErrors
+            };
+        }
+        finally { file.Release(); }
     }
 
     /// <summary>Сколько кадров отброшено из-за нехватки места (для диагностики).</summary>
     public long DroppedFrames => Interlocked.Read(ref _droppedFrames);
+    public long OverflowEvents => Interlocked.Read(ref _overflowEvents);
+    public long WaitingForKeyframeFrames => Interlocked.Read(ref _waitingFrames);
+    public long WarmupFrames => Interlocked.Read(ref _warmupFrames);
+    public long LostDurationTicks => Interlocked.Read(ref _lostDuration);
 
     private ref Entry At(int i) => ref _ring[(_ringHead + i) & (_ring.Length - 1)];
 
@@ -278,7 +369,7 @@ public sealed class ReplayVideoBuffer
             _capacity = capacity;
             ResetLocked();
         }
-        old?.Release();
+        Retire(old);
         PrepareAhead(0);
 
         Log.Info("Buffer", $"Арена буфера: {capacity / (1024 * 1024)} МБ " +
@@ -311,100 +402,149 @@ public sealed class ReplayVideoBuffer
         return ((capped + ChunkBytes - 1) / ChunkBytes) * ChunkBytes;
     }
 
-    public static int MaximumDurationSeconds(long bitrateBps, bool onDisk = false)
+    public static int MaximumDurationSeconds(long bitrateBps, bool onDisk = false) =>
+        MaximumDurationSeconds(bitrateBps, onDisk ? MaximumDiskCapacityBytes : MaximumCapacityBytes);
+
+    private static int MaximumDurationSeconds(long bitrateBps, long cap)
     {
-        long cap = onDisk ? MaximumDiskCapacityBytes : MaximumCapacityBytes;
         double usable = Math.Max(0, cap - SaveHeadroomBytes(bitrateBps));
         double seconds = usable * 8 / Math.Max(1, bitrateBps) / PeakFactor - SlackSeconds;
         return Math.Max(5, (int)Math.Floor(seconds));
     }
 
     /// <summary>
-    /// Сменить размер арены (другая длина повтора, битрейт или место хранения),
-    /// СОХРАНИВ накопленные кадры: они переписываются в новую арену подряд.
-    ///
-    /// Раньше любая правка настроек записи пересобирала конвейер с нуля, и повтор
-    /// пропадал — поменял длину с двух минут на три и потерял последние две.
-    /// Если новая арена меньше накопленного, отбрасываются самые старые кадры, а
-    /// начало подрезается до ключевого кадра. Во время записи файла (снимок держит
-    /// часть арены) размер не меняется: вызывающий обязан дождаться сохранения.
+    /// Изменение размера в пределах резерва не перемещает линейное кольцо.
+    /// При переносе запрещено только вытеснение исходных кадров. Энкодер
+    /// продолжает писать в хвост, под замком читаются только записи индекса.
     /// </summary>
-    public bool Resize(long bitrateBps, int seconds, string? diskDirectory)
+    public bool Resize(long bitrateBps, int seconds, string? diskDirectory) =>
+        Resize(bitrateBps, seconds, diskDirectory, keepReaders: false);
+
+    internal bool Resize(long bitrateBps, int seconds, string? diskDirectory, bool keepReaders)
     {
+        bool IncompatibleReaders() => _reservedToken != 0 || !keepReaders && _sharedTokens.Count > 0;
         bool onDisk = diskDirectory is not null;
         long capacity = AllocatedCapacityBytes(bitrateBps, seconds, onDisk);
+        ArenaStorage source;
         lock (_sync)
         {
-            if (_storage is null || _reserved > 0) return false;
+            if (_storage is null || _migrating is not null) return false;
             if (capacity == _capacity && _storage.OnDisk == onDisk) return true;
+            if (!onDisk && _storage is NativeArenaStorage native && _used <= _tail &&
+                _tail < capacity && native.TryResize(capacity))
+            {
+                _capacity = capacity;
+                _lastHeadChunk = _lastTailChunk = -1;
+                return true;
+            }
+            if (IncompatibleReaders()) return false;
+            source = _storage;
         }
 
         var candidate = _createStorage(capacity, diskDirectory);
-        ArenaStorage? old = null;
-        try { old = TryReplaceStorage(candidate, bitrateBps); }
+        bool applied = false;
+        try
+        {
+            lock (_sync)
+            {
+                if (_storage != source || IncompatibleReaders() || _migrating is not null) return false;
+                source.AddRef();
+                if (source is NativeArenaStorage ram) ram.Pin(0, source.ChunkCount, source.ChunkCount);
+                _migrating = source;
+            }
+            try { applied = TransferHistory(source, candidate, bitrateBps); }
+            finally
+            {
+                lock (_sync) _migrating = null;
+                if (source is NativeArenaStorage ram) ram.Unpin(0, source.ChunkCount, source.ChunkCount);
+                source.Release();
+            }
+        }
         finally
         {
-            // До завершения копирования буфер владеет старой ареной. При отказе
-            // EnsureChunk или появлении снимка освобождаем только новую.
-            (old ?? candidate).Release();
+            if (applied) Retire(source);
+            else candidate.Release();
         }
-        if (old is null) return false;
-        Log.Info("Buffer", $"Арена буфера пересоздана: {capacity / (1024 * 1024)} МБ " +
-                           $"{(onDisk ? "на диске" : "в памяти")}, повтор сохранён ({TotalBytes / (1024 * 1024)} МБ)");
-        return true;
+        if (applied)
+            Log.Info("Buffer", $"Арена перенесена: {capacity >> 20} МБ {(onDisk ? "на диске" : "в памяти")}, " +
+                $"история {TotalBytes >> 20} МБ");
+        return applied;
     }
 
-    private ArenaStorage? TryReplaceStorage(ArenaStorage storage, long bitrateBps)
+    private bool TransferHistory(ArenaStorage source, ArenaStorage target, long bitrateBps)
     {
+        long headroom = SaveHeadroomBytes(bitrateBps);
+        long limit = target.Capacity - headroom;
+        if (!target.OnDisk)
+            limit = Math.Min(limit, MaximumCapacityBytes - NativeArenaStorage.AllBytes - headroom);
+        int next, count = 0, expected;
         lock (_sync)
         {
-            if (_storage is null || _reserved > 0) return null;
-            long capacity = storage.Capacity;
-
-            // Сколько самых свежих кадров помещается, начиная с ключевого
+            if (_storage != source) return false;
             long total = 0;
-            int first = _ringCount;
-            for (int i = _ringCount - 1; i >= 0; i--)
-            {
-                total += At(i).Length;
-                if (total > capacity - SaveHeadroomBytes(bitrateBps)) break;
-                first = i;
-            }
-            while (first < _ringCount && !At(first).IsKeyframe) first++;
-
-            var entries = new Entry[Math.Max(1024, NextPow2(_ringCount - first))];
-            long offset = 0;
-            int count = 0;
-            unsafe
-            {
-                byte* from = (byte*)_storage.Base;
-                byte* to = (byte*)storage.Base;
-                for (int i = first; i < _ringCount; i++)
-                {
-                    ref Entry e = ref At(i);
-                    for (int c = (int)(offset / ChunkBytes); c <= (int)((offset + e.Length - 1) / ChunkBytes); c++)
-                        storage.EnsureChunk(c);
-                    Buffer.MemoryCopy(from + e.Offset, to + offset, e.Length, e.Length);
-                    entries[count++] = e with { Offset = offset, Total = e.Length };
-                    offset += e.Length;
-                }
-            }
-
-            var old = _storage;
-            _storage = storage;
-            _capacity = capacity;
-            _ring = entries;
-            _ringHead = 0;
-            _ringCount = count;
-            _tail = offset % capacity;
-            _used = offset;
-            _reserved = 0;
-            _reservedToken = 0;
-            _lastHeadChunk = -1;
-            _lastTailChunk = -1;
-            _awaitKeyframe = count == 0;
-            return old;
+            next = _ringCount;
+            while (next > 0 && total + At(next - 1).Length <= limit)
+                total += At(--next).Length;
+            while (next < _ringCount && !At(next).IsKeyframe) next++;
+            expected = _ringCount - next;
+            if (expected == 0 && _ringCount != 0) return false;
         }
+
+        var entries = new Entry[Math.Max(1024, NextPow2(expected + 256))];
+        long offset = 0;
+        while (true)
+        {
+            int batch;
+            if (count == entries.Length) Array.Resize(ref entries, checked(count * 2));
+            lock (_sync)
+            {
+                if (_storage != source) return false;
+                if (next == _ringCount)
+                {
+                    InstallTransferred(target, entries, count, offset);
+                    return true;
+                }
+                batch = Math.Min(1024, Math.Min(_ringCount - next, entries.Length - count));
+                for (int i = 0; i < batch; i++) entries[count + i] = At(next + i);
+            }
+            for (int i = 0; i < batch; i++)
+            {
+                ref var frame = ref entries[count++];
+                if (offset + frame.Length > target.Capacity ||
+                    !target.OnDisk && offset + frame.Length > limit + headroom) return false;
+                CopyPacket(source, target, ref frame, offset);
+                offset += frame.Length;
+            }
+            next += batch;
+        }
+    }
+
+    private static unsafe void CopyPacket(ArenaStorage source, ArenaStorage target, ref Entry frame, long offset)
+    {
+        int first = (int)(offset / ChunkBytes);
+        int last = (int)((offset + frame.Length - 1) / ChunkBytes);
+        for (int c = first; c <= last; c++) target.EnsureChunk(c);
+        Buffer.MemoryCopy((byte*)source.Base + frame.Offset, (byte*)target.Base + offset,
+            frame.Length, frame.Length);
+        if ((offset + frame.Length) / ChunkBytes > first) target.Seal(first);
+        frame = frame with { Offset = offset, Total = frame.Length };
+    }
+
+    private void InstallTransferred(ArenaStorage target, Entry[] entries, int count, long bytes)
+    {
+        _storage = target;
+        _capacity = target.Capacity;
+        _ring = entries;
+        _ringHead = 0;
+        _ringCount = count;
+        _tail = bytes % _capacity;
+        _used = bytes;
+        _reserved = _reservedStart = _reservedToken = 0;
+        _sharedTokens.Clear();
+        _firstPinnedDts = long.MaxValue;
+        _lastHeadChunk = _lastTailChunk = -1;
+        if (count == 0) _generation++;
+        PublishEnd();
     }
 
     private static int NextPow2(int value)
@@ -427,126 +567,130 @@ public sealed class ReplayVideoBuffer
 
     public void Add(EncodedFrame frame)
     {
-        bool needKeyframe = false;
+        bool request;
         lock (_sync)
         {
-            if (_capacity == 0 || _storage is null) return;              // арена ещё не задана
-            if (!frame.IsKeyframe)
-            {
-                if (_ringCount == 0 && !_awaitKeyframe)
-                {
-                    // После запуска или сохранения первый пакет может прийти
-                    // с произвольным DTS. Начинаем отсчёт с него.
-                    _awaitKeyframe = true;
-                    _lastKeyframeOrRequestDts = frame.Dts;
-                    return;
-                }
-                // Если обычные IDR пропали, просим новый ещё до того, как
-                // страховка вытеснит последний пригодный для сохранения GOP.
-                needKeyframe = frame.Dts - _lastKeyframeOrRequestDts >= KeyframeSafetyTicks;
-                if (_awaitKeyframe) goto done;
-            }
-            if (frame.Length > ChunkBytes || frame.Length > _capacity / 4)
-            {
-                if (!_warnedHugeFrame)
-                {
-                    _warnedHugeFrame = true;
-                    Log.Warn("Buffer", $"Кадр {frame.Length / (1024 * 1024)} МБ не влезает в арену — пропущен");
-                }
-                needKeyframe = DropLocked();
-                goto done;
-            }
-
-            // Кадр не переходит через конец арены: если до конца не хватает, остаток
-            // пропускаем и считаем довеском к этому кадру.
-            int pad = _tail + frame.Length <= _capacity ? 0 : (int)(_capacity - _tail);
-            int need = pad + frame.Length;
-
-            // Пока снимок не отпущен, вытеснять НЕЛЬЗЯ: его кадры лежат в голове
-            // кольца, и освобождение места за ними дало бы хвосту записи затереть
-            // клип, который в этот момент пишется в файл.
-            bool freedSpace = false;
-            while (_reserved == 0 && _used + need > _capacity && _ringCount > 0)
-            {
-                EvictFirst();
-                freedSpace = true;
-            }
-            // Голова могла остаться посреди GOP — доснимаем до ближайшего keyframe,
-            // но не опустошаем буфер целиком (случай сломанного GOP).
-            bool noKeyframesLeft = false;
-            if (freedSpace)
-            {
-                while (_ringCount > 1 && !At(0).IsKeyframe) EvictFirst();
-                noKeyframesLeft = _ringCount > 0 && !At(0).IsKeyframe;
-            }
-            if (noKeyframesLeft)
-            {
-                // Вытеснение съело ВСЕ ключевые кадры: голова кольца — P-кадр, и
-                // такой буфер не декодируется. Начинаем заново: бросаем остаток,
-                // сбрасываем хвост записи в 0 (_reserved == 0 — иначе вытеснение не
-                // запускалось, так что сброс корректен) и ждём следующий ключевой.
-                // Входящий кадр теряем — как в DropLocked.
-                while (_ringCount > 0) EvictFirst();   // _used уходит в 0 вместе с последним
-                _tail = 0;
-                _awaitKeyframe = true;
-                if (!_warnedNoKeyframes)
-                {
-                    _warnedNoKeyframes = true;
-                    Log.Warn("Buffer", "Вытеснение убрало из арены все ключевые кадры — повтор начнётся со следующего");
-                }
-                needKeyframe = DropLocked();
-                // Хвост записи сброшен, поэтому пересчитываем живые блоки арены:
-                // головы в ней нет, все блоки, кроме хвостового и следующего, свободны.
-                _lastHeadChunk = -1;
-                AfterMove();
-                goto done;
-            }
-            if (_used + need > _capacity)
-            {
-                // Место не освободилось: почти вся арена занята снимком, который
-                // пишется в файл. Кадр теряем — и дальше ждём ключевой (см. _awaitKeyframe).
-                if (!_warnedNoRoom)
-                {
-                    _warnedNoRoom = true;
-                    Log.Warn("Buffer", "В арене нет места под кадр — не хватило запаса на время сохранения");
-                }
-                needKeyframe = DropLocked();
-                goto done;
-            }
-
-            long start = (_tail + pad) % _capacity;
-            EnsureChunks(start, frame.Length);
-            unsafe
-            {
-                frame.Data.AsSpan(frame.Offset, frame.Length)
-                     .CopyTo(new Span<byte>((byte*)_storage.Base + start, frame.Length));
-            }
-
-            _tail = (start + frame.Length) % _capacity;
-            _used += need;
-            Push(new Entry(start, frame.Length, need, frame.PtsTicks, frame.Dts, frame.DurationTicks, frame.IsKeyframe));
-            if (frame.IsKeyframe)
-            {
-                _awaitKeyframe = false;
-                _lastKeyframeOrRequestDts = frame.Dts;
-            }
-
-            EvictByTime(frame.Dts);
-            AfterMove();
-        done:
-            if (needKeyframe) _lastKeyframeOrRequestDts = frame.Dts;
+            if (_capacity == 0 || _storage is null) return;
+            request = AppendLocked(frame, _storage);
+            PublishEnd();
+            if (request) _lastKeyframeOrRequestDts = frame.Dts;
         }
-        if (needKeyframe) KeyframeNeeded?.Invoke();
+        if (request) RequestKeyframe();
     }
 
-    /// <summary>Кадр потерян: дальше до ключевого не принимаем. true — надо попросить ключевой.</summary>
-    private bool DropLocked()
+    // Возвращает необходимость запросить ключевой кадр после выхода из _sync.
+    private bool AppendLocked(EncodedFrame frame, ArenaStorage storage)
+    {
+        bool request = false;
+        if (!frame.IsKeyframe)
+        {
+            if (_ringCount == 0 && !_awaitKeyframe)
+            {
+                _awaitKeyframe = true;
+                _lastKeyframeOrRequestDts = frame.Dts;
+            }
+            request = frame.Dts - _lastKeyframeOrRequestDts >= KeyframeSafetyTicks;
+            if (_awaitKeyframe)
+            {
+                if (_lossInProgress) CountLostFrame(frame.DurationTicks, waiting: true);
+                else Interlocked.Increment(ref _warmupFrames);
+                return request;
+            }
+        }
+        if (frame.Length <= 0 || frame.Length > ChunkBytes || frame.Length > _capacity / 4 ||
+            frame.Data is null || frame.Offset < 0 || frame.Offset > frame.Data.Length - frame.Length)
+        {
+            if (!_warnedInvalidFrame)
+            {
+                _warnedInvalidFrame = true;
+                Log.Warn("Buffer", $"Недопустимый диапазон видеопакета: смещение {frame.Offset}, размер {frame.Length}");
+            }
+            return DropLocked(frame.DurationTicks);
+        }
+
+        // Пакет не пересекает границу арены. Неиспользованный хвост числится за новой записью.
+        int pad = _tail + frame.Length <= _capacity ? 0 : (int)(_capacity - _tail);
+        int need = pad + frame.Length;
+        if (_used + need > _capacity && EvictForSpace(need))
+        {
+            pad = 0;
+            need = frame.Length;
+            if (!frame.IsKeyframe) return DropLocked(frame.DurationTicks);
+        }
+        if (_used + need > _capacity)
+        {
+            if (!_warnedNoRoom)
+            {
+                _warnedNoRoom = true;
+                Log.Warn("Buffer", "В арене нет места под кадр — не хватило запаса на время сохранения");
+            }
+            return DropLocked(frame.DurationTicks);
+        }
+
+        long start = (_tail + pad) % _capacity;
+        EnsureChunks(start, frame.Length);
+        unsafe
+        {
+            frame.Data.AsSpan(frame.Offset, frame.Length)
+                .CopyTo(new Span<byte>((byte*)storage.Base + start, frame.Length));
+        }
+        _tail = (start + frame.Length) % _capacity;
+        _used += need;
+        Push(new Entry(start, frame.Length, need, frame.PtsTicks, frame.Dts, frame.DurationTicks, frame.IsKeyframe));
+        if (frame.IsKeyframe)
+        {
+            _awaitKeyframe = _lossInProgress = false;
+            _lastKeyframeOrRequestDts = frame.Dts;
+        }
+        EvictByTime(frame.Dts);
+        AfterMove();
+        return request;
+    }
+
+    // Можно выталкивать только целые GOP до самого раннего снимка.
+    // true — все GOP вытеснены, запись начнётся с нулевого смещения и нового IDR.
+    private bool EvictForSpace(int need)
+    {
+        if (_reserved != 0 || _storage == _migrating) return false;
+        while (_ringCount > 0 && At(0).DtsTicks < _firstPinnedDts &&
+               (_used + need > _capacity || !At(0).IsKeyframe))
+            EvictFirst();
+        if (_ringCount != 0) return false;
+
+        _tail = 0;
+        if (!_warnedNoKeyframes)
+        {
+            _warnedNoKeyframes = true;
+            Log.Warn("Buffer", "Вытеснение убрало из арены все ключевые кадры — повтор начнётся со следующего");
+        }
+        _lastHeadChunk = -1;
+        AfterMove();
+        return true;
+    }
+
+    private void RequestKeyframe()
+    {
+        foreach (var request in Delegate.EnumerateInvocationList(KeyframeNeeded))
+        {
+            try { request(); }
+            catch (Exception ex) { Log.Warn("Buffer", $"Не удалось запросить ключевой кадр: {ex.Message}"); }
+        }
+    }
+
+    private bool DropLocked(long durationTicks)
+    {
+        CountLostFrame(durationTicks, waiting: false);
+        bool first = !_lossInProgress;
+        _lossInProgress = _awaitKeyframe = true;
+        return first;
+    }
+
+    private void CountLostFrame(long durationTicks, bool waiting)
     {
         Interlocked.Increment(ref _droppedFrames);
-        if (_ringCount == 0) return true;
-        bool first = !_awaitKeyframe;
-        _awaitKeyframe = true;
-        return first;
+        if (waiting) Interlocked.Increment(ref _waitingFrames);
+        else Interlocked.Increment(ref _overflowEvents);
+        Interlocked.Add(ref _lostDuration, Math.Max(0, durationTicks));
     }
 
     private void Push(Entry entry)
@@ -573,7 +717,7 @@ public sealed class ReplayVideoBuffer
     private void EvictByTime(long newest)
     {
         // Пока снимок держит голову кольца, освобождать место нельзя — см. Add.
-        if (_reserved > 0 || _ringCount == 0) return;
+        if (_reserved > 0 || _ringCount == 0 || _storage == _migrating) return;
 
         // Ищем самый поздний keyframe, который всё ещё покрывает MaxDuration,
         // и удаляем всё до него.
@@ -581,6 +725,7 @@ public sealed class ReplayVideoBuffer
         for (int i = 0; i < _ringCount; i++)
         {
             ref Entry e = ref At(i);
+            if (e.DtsTicks > _firstPinnedDts) break;
             if (e.IsKeyframe && newest - e.DtsTicks >= MaxDurationTicks)
                 cutTo = i;
             else if (newest - e.DtsTicks < MaxDurationTicks)
@@ -604,11 +749,12 @@ public sealed class ReplayVideoBuffer
             }
             // Без своего IDR остаток GOP нельзя декодировать. Сохраняем
             // более свежий GOP, если он есть, иначе ждём ответа энкодера.
-            while (_ringCount > 0 && (newest - At(0).DtsTicks > MaxDurationTicks || !At(0).IsKeyframe))
+            while (_ringCount > 0 && At(0).DtsTicks < _firstPinnedDts &&
+                   (newest - At(0).DtsTicks > MaxDurationTicks || !At(0).IsKeyframe))
                 EvictFirst();
             if (_ringCount == 0)
             {
-                _awaitKeyframe = true;
+                _awaitKeyframe = _lossInProgress = true;
                 _lastHeadChunk = -1;
             }
         }
@@ -744,18 +890,22 @@ public sealed class ReplayVideoBuffer
             token = 0;
             if (_ringCount == 0 || _storage is null) return VideoSnapshot.Empty;
 
-            if (_reservedToken != 0 || !shared && _sharedTokens.Count != 0)
+            if (_reservedToken != 0 || !shared && (_sharedTokens.Count != 0 || _migrating == _storage))
                 throw new InvalidOperationException("Арена занята несовместимым снимком");
             int end = _ringCount;
             while (end > 0 && At(end - 1).DtsTicks > throughDts) end--;
             if (end == 0) return VideoSnapshot.Empty;
-            long newest = At(end - 1).DtsTicks;
-            long from = newest - wantedTicks;
+            // Учитываем время показа последнего кадра и перестановку B-кадров.
+            // Один тик допуска покрывает округление дробной длительности кадра.
+            long until = long.MinValue;
+            for (int i = 0; i < end; i++)
+                until = Math.Max(until, At(i).PtsTicks + Math.Max(1, At(i).DurationTicks));
+            long from = wantedTicks == long.MaxValue ? long.MinValue : until - wantedTicks + 1;
 
             // Последний keyframe с dts <= from
             int start = -1;
-            for (int i = 0; i < end && At(i).DtsTicks <= from; i++)
-                if (At(i).IsKeyframe) start = i;
+            for (int i = 0; i < end; i++)
+                if (At(i).IsKeyframe && At(i).PtsTicks <= from) start = i;
 
             // Такого нет — берём САМЫЙ РАННИЙ keyframe, даже если клип выйдет короче.
             // Начинать с P-кадра нельзя: он ссылается на уже выброшенный ключевой.
@@ -776,14 +926,12 @@ public sealed class ReplayVideoBuffer
                 frames[i - start] = new BufferedFrame(baseAddress + (nint)e.Offset, e.Length,
                                                       e.PtsTicks, e.DurationTicks, e.IsKeyframe, e.DtsTicks);
             }
-            _storage.AddRef();
             result = new VideoSnapshot(_storage, frames);
 
             if (shared)
             {
-                if (_sharedTokens.Count == 0) _reservedStart = At(0).Offset;
-                _sharedTokens.Add(token = _nextToken++, newest);
-                _reserved = _used;
+                _sharedTokens.Add(token = _nextToken++, (At(start).DtsTicks, At(end - 1).DtsTicks));
+                _firstPinnedDts = Math.Min(_firstPinnedDts, At(start).DtsTicks);
                 return result;
             }
 
@@ -792,6 +940,8 @@ public sealed class ReplayVideoBuffer
             _reservedStart = At(start).Offset;
             _ringHead = 0;
             _ringCount = 0;
+            _generation++;
+            PublishEnd();
             _used = reserved;
             _reserved = reserved;
             _reservedToken = token = _nextToken++;
@@ -800,28 +950,15 @@ public sealed class ReplayVideoBuffer
             // быть две секунды. Просим его сразу, чтобы не терять начало.
             askKeyframe = true;
         }
-        if (askKeyframe) KeyframeNeeded?.Invoke();
+        if (askKeyframe) RequestKeyframe();
         return result;
     }
 
     /// <summary>
-    /// Только после публикации файла убираем из повтора всё до конца снимка.
-    /// Пока диск писал, в кольцо могли поступить уже новые независимые GOP.
-    /// Снимки в очереди продолжают читать свои байты до возврата токенов.
+    /// Публикация освобождает закрепление. История остаётся в скользящем окне
+    /// для последующих сохранений. Повторный ReleaseSnapshot безопасен.
     /// </summary>
-    public void CommitReplay(long token)
-    {
-        lock (_sync)
-        {
-            if (!_sharedTokens.TryGetValue(token, out long throughDts)) return;
-            while (_ringCount > 0 && (At(0).DtsTicks <= throughDts || !At(0).IsKeyframe))
-            {
-                _retiredBytes += At(0).Total;
-                _ringHead = (_ringHead + 1) & (_ring.Length - 1);
-                _ringCount--;
-            }
-        }
-    }
+    public void CommitReplay(long token) => ReleaseSnapshot(token);
 
     /// <summary>
     /// Вернуть буферу место, занятое снимком: файл записан, кадры больше не нужны.
@@ -833,9 +970,8 @@ public sealed class ReplayVideoBuffer
         {
             if (_sharedTokens.Remove(token))
             {
-                if (_sharedTokens.Count != 0) return;
-                _used -= _retiredBytes;
-                _retiredBytes = 0;
+                _firstPinnedDts = _sharedTokens.Count == 0 ? long.MaxValue :
+                    _sharedTokens.Values.Min(range => range.First);
             }
             else
             {
@@ -845,9 +981,62 @@ public sealed class ReplayVideoBuffer
             _reserved = 0;
             _reservedStart = 0;
             _reservedToken = 0;
+            if (_ringCount > 0) EvictByTime(At(_ringCount - 1).DtsTicks);
+            PublishEnd();
             _lastHeadChunk = -1;
             ReleaseUnusedChunks();
         }
+    }
+
+    internal readonly record struct FormatChangeResult(int Seconds, bool OnDisk, string? FallbackReason);
+
+    // Снимки предыдущего формата продолжают читать исходную арену. Под неё
+    // уже занято место, поэтому проверяем второй файл целиком до его создания.
+    // Поток сохранения может отпустить снимок во время обращения к диску.
+    internal FormatChangeResult ClearForFormatChange(long bitrateBps, int requestedSeconds,
+        string? directory, Action<string, long> requireDisk, long occupiedRamBytes)
+    {
+        ArenaStorage source;
+        lock (_sync)
+            source = _storage ?? throw new InvalidOperationException("Буфер повтора уже освобождён");
+
+        int seconds = Math.Min(requestedSeconds, MaximumDurationSeconds(bitrateBps, directory != null));
+        long capacity = AllocatedCapacityBytes(bitrateBps, seconds, directory != null);
+        string? fallback = null;
+        ArenaStorage replacement;
+        try
+        {
+            if (directory != null) requireDisk(directory, capacity);
+            replacement = _createStorage(capacity, directory);
+        }
+        catch (Exception ex) when (directory != null &&
+            ex is IOException or UnauthorizedAccessException or ArgumentException or
+                  NotSupportedException or OutOfMemoryException or System.Security.SecurityException)
+        {
+            long available = MaximumCapacityBytes - Math.Clamp(occupiedRamBytes, 0, MaximumCapacityBytes);
+            available = available / ChunkBytes * ChunkBytes;
+            seconds = Math.Min(requestedSeconds, MaximumDurationSeconds(bitrateBps, available));
+            capacity = AllocatedCapacityBytes(bitrateBps, seconds);
+            if (capacity > available)
+                throw new OutOfMemoryException("Нет места для новой арены повтора на диске и в памяти", ex);
+            fallback = ex.Message;
+            replacement = _createStorage(capacity, null);
+        }
+
+        lock (_sync)
+        {
+            if (_storage != source)
+            {
+                replacement.Release();
+                throw new InvalidOperationException("Во время смены формата буфер был заменён");
+            }
+            _storage = replacement;
+            _capacity = replacement.Capacity;
+            MaxDurationTicks = TimeSpan.FromSeconds(seconds).Ticks;
+            ResetLocked();
+        }
+        Retire(source);
+        return new FormatChangeResult(seconds, replacement.OnDisk, fallback);
     }
 
     /// <summary>
@@ -869,7 +1058,7 @@ public sealed class ReplayVideoBuffer
             _capacity = _storage.Capacity;
             ResetLocked();
         }
-        old.Release();
+        Retire(old);
     }
 
     private ArenaStorage CreateSameDisk(ArenaStorage old)
@@ -901,7 +1090,14 @@ public sealed class ReplayVideoBuffer
             _capacity = 0;
             ResetLocked();
         }
-        old?.Release();
+        Retire(old);
+    }
+
+    private static void Retire(ArenaStorage? old)
+    {
+        if (old is null) return;
+        try { old.Retire(); }
+        finally { old.Release(); }
     }
 
     private void ResetLocked()
@@ -914,10 +1110,12 @@ public sealed class ReplayVideoBuffer
         _reservedStart = 0;
         _reservedToken = 0;
         _sharedTokens.Clear();
-        _retiredBytes = 0;
+        _firstPinnedDts = long.MaxValue;
         _lastHeadChunk = -1;
         _lastTailChunk = -1;
-        _awaitKeyframe = false;
+        _awaitKeyframe = _lossInProgress = false;
+        _generation++;
+        PublishEnd();
         _lastKeyframeOrRequestDts = 0;
         if (_capacity > 0 && _storage is not null && _capacity != _storage.Capacity)
             _capacity = _storage.Capacity;

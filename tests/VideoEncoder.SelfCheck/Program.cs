@@ -15,6 +15,25 @@ static unsafe void Upload(ID3D11DeviceContext context, ID3D11Texture2D texture, 
     fixed (byte* data = bytes) context.UpdateSubresource(texture, 0, null, (IntPtr)data, (uint)pitch, 0);
 }
 
+// Без захвата рабочего стола и без аппаратного кодировщика.
+if (args.Contains("--synthetic"))
+{
+    var temp = System.IO.Directory.CreateTempSubdirectory("Aura-Encoder-");
+    try
+    {
+        Environment.SetEnvironmentVariable("AURA_DATA_DIR", temp.FullName);
+        Environment.SetEnvironmentVariable("AURA_PULL_PACING", "1");
+        if (!string.Equals(SettingsManager.Dir, temp.FullName, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Synthetic tests require their own private data directory");
+        CodecApiCheck.Run();
+        MediaSetupCheck.Run(temp.FullName);
+        RecoveryCheck.Run();
+        PullFrameCheck.Run();
+    }
+    finally { temp.Delete(recursive: true); }
+    return;
+}
+
 const int width = 640, height = 360, fps = 60;
 var prepareProperty = typeof(VideoEncoder).GetProperty("PreparePullFrame", BindingFlags.Instance | BindingFlags.NonPublic)!;
 string? previousBFrames = Environment.GetEnvironmentVariable("AURA_NVENC_BFRAMES");
@@ -22,7 +41,7 @@ MediaFactory.MFStartup();
 try
 {
     var supported = HardwareEncoders.ProbeSupport().Codecs;
-    foreach (var (mft, bFrames) in new[] { (false, 0), (false, 2), (true, 0) })
+    foreach (var (mft, bFrames) in new[] { (false, 0), (false, 1), (false, 2), (true, 0) })
     foreach (var codec in new[] { VideoCodec.H264, VideoCodec.HEVC, VideoCodec.AV1 })
     {
         Environment.SetEnvironmentVariable("AURA_NVENC_BFRAMES", bFrames.ToString());
@@ -41,6 +60,7 @@ try
             var packets = new ConcurrentQueue<(long Pts, long Dts, int Length, bool Key)>();
             var failures = new ConcurrentQueue<string>();
             int prepared = 0;
+            long origin = 0, lastPrepared = 0, waitMs = 0;
             string backend = "";
             bool tenBit = false;
             try
@@ -53,7 +73,14 @@ try
                     Console.WriteLine($"SKIP: AV1, request={(mft ? "MFT" : "native")}: no available backend on this machine");
                     continue;
                 }
-                backend = encoder.EncoderName;
+                backend = encoder.EncoderName + $" remote={encoder.RemoteNvenc}";
+                if (mft) Require(!encoder.DirectNvenc, "Request for MFT unexpectedly selected direct NVENC");
+                else if (args.Contains("--require-nvenc"))
+                {
+                    bool host = Environment.GetEnvironmentVariable("AURA_NVENC_HOST") == "1";
+                    Require(encoder.DirectNvenc && encoder.RemoteNvenc == host,
+                        $"Requested NVENC (remote={host}), got {backend}");
+                }
                 tenBit = encoder.TenBit;
                 int bpp = tenBit ? 2 : 1;
                 texture = device.CreateTexture2D(new Texture2DDescription
@@ -67,14 +94,15 @@ try
                 var pixels = new byte[width * height * bpp * 3 / 2];
                 if (tenBit) MemoryMarshal.Cast<byte, ushort>(pixels.AsSpan()).Fill(512 << 6);
                 else pixels.AsSpan().Fill(128);
-                long origin = Ticks();
+                origin = Ticks();
                 prepareProperty.SetValue(encoder, (Action)(() =>
                 {
                     int sequence = Interlocked.Increment(ref prepared);
                     if (tenBit) MemoryMarshal.Cast<byte, ushort>(pixels.AsSpan(0, width * height * 2)).Fill((ushort)((64 + sequence % 800) << 6));
                     else pixels.AsSpan(0, width * height).Fill((byte)(16 + sequence % 200));
                     Upload(context!, texture, pixels, width * bpp);
-                    long distance = Ticks() - origin;
+                    Interlocked.Exchange(ref lastPrepared, Ticks());
+                    long distance = Interlocked.Read(ref lastPrepared) - origin;
                     long capture = origin + (distance * 144 / 10_000_000) * 10_000_000 / 144;
                     encoder.SubmitFrame(texture, capture, context!);
                 }));
@@ -82,6 +110,7 @@ try
                 long stopTicks = Ticks();
                 typeof(VideoEncoder).GetMethod("WaitForOutputThrough", BindingFlags.Instance | BindingFlags.NonPublic)!
                     .Invoke(encoder, [stopTicks]);
+                waitMs = (Ticks() - stopTicks) / TimeSpan.TicksPerMillisecond;
                 Require(packets.Any(p => p.Dts >= stopTicks), "Recording stop detached before delayed output reached its cutoff");
             }
             finally
@@ -95,7 +124,13 @@ try
                 .GetValue(encoder)! == 0, "Encoder discarded output during drain");
             Require(failures.IsEmpty, "Encoder failed: " + string.Join("; ", failures));
             Require(result.Length >= 140, $"Too few frames: {result.Length}, {backend}");
-            Require(prepared <= 190, $"More conversions than output slots: {prepared}");
+            // Во время ожидания задержанных B-кадров пейсер продолжает выдавать слоты.
+            // Проверяем частоту за реальное время работы, а также число фактически выданных
+            // кадров. При Dispose допускается один уже начатый callback.
+            long availableSlots = 1 + (Interlocked.Read(ref lastPrepared) - origin) * fps / TimeSpan.TicksPerSecond;
+            Require(prepared <= availableSlots && prepared <= result.Length + 1,
+                $"More conversions than output slots: {prepared}, slots={availableSlots}, encoded={result.Length}, " +
+                $"waiting for delayed frames={waitMs} ms, backend={backend}");
             Require(result.All(p => p.Length > 0) && result.Any(p => p.Key), "Invalid or keyframe-free bitstream");
             Require(result.Zip(result.Skip(1), (a, b) => b.Dts > a.Dts).All(x => x), "Non-monotonic DTS");
             long[] presentation = result.Select(p => p.Pts).Order().ToArray();
@@ -107,7 +142,7 @@ try
                 $"droppedReal={encoder.FramesDroppedRealQueue}, droppedQueue={encoder.FramesDroppedQueue}, " +
                 $"discardedDuplicates={encoder.FramesDiscardedDuplicates}, skippedSlots={encoder.PullSkippedWindow}; " +
                 string.Join(", ", gaps.Take(8).Select(p => $"{(p.At - presentation[0]) / 10_000_000.0:F3}s: {p.Gap}")));
-            Console.WriteLine($"PASS: {codec} {(tenBit ? 10 : 8)}bit, request={(mft ? "MFT" : "native")}, B={bFrames}, backend={backend}, encoded={result.Length}, prepared={prepared}, monotonic DTS, contiguous 60fps PTS including drain");
+            Console.WriteLine($"PASS: {codec} {(tenBit ? 10 : 8)}bit, request={(mft ? "MFT" : "native")}, B={bFrames}, backend={backend}, encoded={result.Length}, prepared={prepared}, cutoff wait={waitMs} ms, monotonic DTS, contiguous 60fps PTS including drain");
         }
     }
 }

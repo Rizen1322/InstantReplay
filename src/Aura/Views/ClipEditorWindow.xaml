@@ -245,7 +245,7 @@
                         <c:Segmented x:Name="AudioSegment" Visibility="Collapsed" SelectionChanged="AudioTrack_Changed"
                                      HorizontalAlignment="Stretch"/>
                         <TextBlock Style="{StaticResource AsideNote}" Margin="0,8,0,0"
-                                   Text="{l:Tr 'Что слышно в предпросмотре, то и попадёт в сохранённый фрагмент.', 'The saved clip will contain the audio you hear in the preview.'}"/>
+                                   Text="{l:Tr 'В файл попадут выбранные дорожки. Громкость просмотра влияет только на проигрыватель.', 'The selected tracks are saved. Preview volume only affects playback.'}"/>
                     </StackPanel>
                 </Border>
 
@@ -255,13 +255,13 @@
                     <StackPanel>
                         <TextBlock x:Name="ExportStatus" Text="{l:Tr 'Готово к сохранению', 'Ready to save'}" Style="{StaticResource AsideTitle}" Margin="0,0,0,6"
                                    Foreground="{DynamicResource TxBrush}" FontWeight="SemiBold" FontSize="13"/>
-                        <TextBlock x:Name="ExportHint" Text="{l:Tr 'Видео копируется без потери качества.', 'The video is copied without losing quality.'}" Style="{StaticResource AsideNote}"
+                        <TextBlock x:Name="ExportHint" Text="{l:Tr 'Исходный файл сохранится.', 'The original file is preserved.'}" Style="{StaticResource AsideNote}"
                                    TextTrimming="CharacterEllipsis" TextWrapping="Wrap" MaxHeight="54"/>
                         <TextBlock x:Name="SizeEstimateText" Style="{StaticResource AsideNote}" Margin="0,2,0,0"
                                    Foreground="{DynamicResource Tx2Brush}"/>
                         <ProgressBar x:Name="ExportProgress" Height="4" Margin="0,10,0,0" Minimum="0" Maximum="1" Visibility="Collapsed"/>
-                        <ComboBox x:Name="CutMode" SelectedIndex="0" Margin="0,0,0,6"
-                                  ToolTip="{l:Tr 'Без потерь: копия от ключевого кадра, начало скрывает MP4. Точный: перекодирование выбранного видео.', 'Lossless copies from a keyframe and hides the lead-in. Precise re-encodes the selection.'}">
+                        <ComboBox x:Name="CutMode" SelectedIndex="0" Margin="0,0,0,6" SelectionChanged="CutMode_SelectionChanged"
+                                  ToolTip="{l:Tr 'Для публикации выбирайте Авто или Точный. Копия без потерь может содержать удалённые кадры и звук.', 'Choose Auto or Precise for sharing. Lossless copies can retain deleted frames and audio.'}">
                             <ComboBoxItem Content="{l:Tr 'Авто', 'Auto'}"/>
                             <ComboBoxItem Content="{l:Tr 'Без потерь · копия видео', 'Lossless · copy video'}"/>
                             <ComboBoxItem Content="{l:Tr 'Точный · перекодировать', 'Precise · re-encode'}"/>

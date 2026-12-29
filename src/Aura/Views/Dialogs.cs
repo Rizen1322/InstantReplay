@@ -18,6 +18,12 @@ public static class Dialogs
     public static bool Ask(string title, string message, string? okText = null) =>
         Show(title, message, okText ?? Loc.Text("Ок", "OK"), cancel: true, input: null) is not null;
 
+    internal static bool ConfirmInterruptedSave(Task writers) =>
+        Show(Loc.Text("Сохранение ещё не завершено", "Files are still being saved"),
+            Loc.Text("Если выйти сейчас, незавершённые записи и снимки могут потеряться. Чтобы прервать ожидание позже, снова выберите «Выход» в трее.",
+                "Exiting now could lose unfinished recordings or screenshots. To stop waiting later, select Exit again in the tray."),
+            Loc.Text("Выйти сейчас", "Exit now"), cancel: true, input: null, writers: writers) is not null;
+
     public static void Say(string title, string message) =>
         Show(title, message, Loc.Text("Понятно", "Got it"), cancel: false, input: null);
 
@@ -46,10 +52,19 @@ public static class Dialogs
     /// </summary>
     internal static Window CreateChangelogWindow(IReadOnlyList<Core.SystemIntegration.ChangelogEntry> entries)
     {
+        if (entries.Count == 0) throw new ArgumentException("Список обновлений пуст.", nameof(entries));
         var app = Application.Current!;
         var window = NewDialogWindow(width: 620);
+        var panel = new StackPanel();
+        panel.Children.Add(ChangelogHeader(window, entries, app));
+        panel.Children.Add(ChangelogBody(entries, app));
+        panel.Children.Add(ChangelogFooter(window, entries.Count, app));
+        Dress(window, panel, app);
+        return window;
+    }
 
-        // --- шапка ---
+    private static Border ChangelogHeader(Window window, IReadOnlyList<Core.SystemIntegration.ChangelogEntry> entries, Application app)
+    {
         var headGrid = new Grid();
         headGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         headGrid.ColumnDefinitions.Add(new ColumnDefinition());
@@ -65,7 +80,38 @@ public static class Dialogs
         };
         RenderOptions.SetBitmapScalingMode(logo, BitmapScalingMode.HighQuality);
         headGrid.Children.Add(logo);
+        var titles = ChangelogTitles(entries, app);
+        Grid.SetColumn(titles, 1);
+        headGrid.Children.Add(titles);
 
+        var closeButton = new Button
+        {
+            Style = (Style)app.FindResource("BtnPlain"),
+            Width = 30,
+            Height = 30,
+            Padding = new Thickness(0),
+            ToolTip = Loc.Text("Закрыть (Esc)", "Close (Esc)"),
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(10, -4, -4, 0)
+        };
+        Aura.Controls.Deco.SetIcon(closeButton, (Geometry)app.FindResource("Ico.X"));
+        closeButton.Click += (_, _) => window.Close();
+        Grid.SetColumn(closeButton, 2);
+        headGrid.Children.Add(closeButton);
+
+        return new Border
+        {
+            CornerRadius = new CornerRadius(15, 15, 0, 0),
+            Background = (Brush)app.FindResource("AmbientBrush"),
+            BorderBrush = (Brush)app.FindResource("SepBrush"),
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(26, 22, 24, 20),
+            Child = headGrid
+        };
+    }
+
+    private static StackPanel ChangelogTitles(IReadOnlyList<Core.SystemIntegration.ChangelogEntry> entries, Application app)
+    {
         var titles = new StackPanel { Margin = new Thickness(16, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         var metaRow = new StackPanel { Orientation = Orientation.Horizontal };
         metaRow.Children.Add(new Border
@@ -107,125 +153,121 @@ public static class Dialogs
             LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
             Margin = new Thickness(0, 8, 0, 0)
         });
-        Grid.SetColumn(titles, 1);
-        headGrid.Children.Add(titles);
+        return titles;
+    }
 
-        var closeButton = new Button
-        {
-            Style = (Style)app.FindResource("BtnPlain"),
-            Width = 30,
-            Height = 30,
-            Padding = new Thickness(0),
-            ToolTip = Loc.Text("Закрыть (Esc)", "Close (Esc)"),
-            VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(10, -4, -4, 0)
-        };
-        Aura.Controls.Deco.SetIcon(closeButton, (Geometry)app.FindResource("Ico.X"));
-        closeButton.Click += (_, _) => window.Close();
-        Grid.SetColumn(closeButton, 2);
-        headGrid.Children.Add(closeButton);
-
-        var head = new Border
-        {
-            CornerRadius = new CornerRadius(15, 15, 0, 0),
-            Background = (Brush)app.FindResource("AmbientBrush"),
-            BorderBrush = (Brush)app.FindResource("SepBrush"),
-            BorderThickness = new Thickness(0, 0, 0, 1),
-            Padding = new Thickness(26, 22, 24, 20),
-            Child = headGrid
-        };
-
-        // --- содержимое ---
+    internal static ScrollViewer ChangelogBody(IReadOnlyList<Core.SystemIntegration.ChangelogEntry> entries, Application app)
+    {
         var content = new StackPanel { Margin = new Thickness(26, 18, 22, 18) };
+        bool inArchive = false;
         for (int n = 0; n < entries.Count; n++)
         {
             var entry = entries[n];
+            if (Loc.English && !inArchive && Core.SystemIntegration.Changelog.Parse(entry.Version) < new Version(3, 2, 0))
+            {
+                content.Children.Add(new TextBlock
+                {
+                    Text = "Release notes before version 3.2 are available in Russian only.",
+                    Style = (Style)app.FindResource("RowSub"),
+                    Margin = new Thickness(2, 18, 0, 0),
+                    TextWrapping = TextWrapping.Wrap
+                });
+                inArchive = true;
+            }
             // Заголовок второй и следующих версий: у первой он уже в шапке
-            if (n > 0)
-            {
-                var versionHeader = new Grid { Margin = new Thickness(2, 22, 0, 10) };
-                versionHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                versionHeader.ColumnDefinitions.Add(new ColumnDefinition());
-                var versionPill = new Border
-                {
-                    Style = (Style)app.FindResource("Pill"),
-                    VerticalAlignment = VerticalAlignment.Top,
-                    Margin = new Thickness(0, 2, 10, 0),
-                    Child = new TextBlock
-                    {
-                        Text = $"v{entry.Version}",
-                        FontFamily = (FontFamily)app.FindResource("DispFont"),
-                        FontSize = 11.5,
-                        FontWeight = FontWeights.SemiBold,
-                        Foreground = (Brush)app.FindResource("Tx2Brush")
-                    }
-                };
-                var versionTitle = new TextBlock
-                {
-                    Text = entry.Headline,
-                    FontFamily = (FontFamily)app.FindResource("DispFont"),
-                    FontSize = 14.5,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = (Brush)app.FindResource("TxBrush"),
-                    TextWrapping = TextWrapping.Wrap,
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                Grid.SetColumn(versionTitle, 1);
-                versionHeader.Children.Add(versionPill);
-                versionHeader.Children.Add(versionTitle);
-                content.Children.Add(versionHeader);
-            }
-
-            StackPanel? card = null;
-            foreach (string item in entry.Items)
-            {
-                if (item.StartsWith("## "))
-                {
-                    content.Children.Add(new TextBlock
-                    {
-                        Text = item[3..],
-                        Style = (Style)app.FindResource("GroupLabel"),
-                        Margin = new Thickness(2, content.Children.Count == 0 ? 0 : 16, 0, 8)
-                    });
-                    card = null;
-                    continue;
-                }
-                if (card is null)
-                {
-                    card = new StackPanel();
-                    content.Children.Add(new Border
-                    {
-                        Style = (Style)app.FindResource("Card"),
-                        Padding = new Thickness(18, 14, 18, 16),
-                        Child = card
-                    });
-                }
-                if (card.Children.Count > 0)
-                {
-                    card.Children.Add(new Border
-                    {
-                        Height = 1,
-                        Background = (Brush)app.FindResource("SepBrush"),
-                        Margin = new Thickness(26, 11, 0, 11),
-                        SnapsToDevicePixels = true
-                    });
-                }
-                card.Children.Add(Bullet(item, app));
-            }
+            if (n > 0) content.Children.Add(VersionHeading(entry, app));
+            AddChangeList(content, entry, app);
         }
-
         // Длинный список не должен вырастать за пределы экрана
-        var scroll = new ScrollViewer
+        return new ScrollViewer
         {
             Content = content,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            MaxHeight = Math.Min(540, SystemParameters.WorkArea.Height - 250),
+            MaxHeight = Math.Clamp(SystemParameters.WorkArea.Height - 250, 80, 540),
             Margin = new Thickness(0, 0, 4, 0)
         };
+    }
 
+    private static Grid VersionHeading(Core.SystemIntegration.ChangelogEntry entry, Application app)
+    {
+        var versionHeader = new Grid { Margin = new Thickness(2, 22, 0, 10) };
+        versionHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        versionHeader.ColumnDefinitions.Add(new ColumnDefinition());
+        var versionPill = new Border
+        {
+            Style = (Style)app.FindResource("Pill"),
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 2, 10, 0),
+            Child = new TextBlock
+            {
+                Text = $"v{entry.Version}",
+                FontFamily = (FontFamily)app.FindResource("DispFont"),
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = (Brush)app.FindResource("Tx2Brush")
+            }
+        };
+        var versionTitle = new TextBlock
+        {
+            Text = entry.Headline,
+            FontFamily = (FontFamily)app.FindResource("DispFont"),
+            FontSize = 14.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = (Brush)app.FindResource("TxBrush"),
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(versionTitle, 1);
+        versionHeader.Children.Add(versionPill);
+        versionHeader.Children.Add(versionTitle);
+        return versionHeader;
+    }
+
+    private static void AddChangeList(StackPanel content, Core.SystemIntegration.ChangelogEntry entry, Application app)
+    {
+        StackPanel? card = null;
+        foreach (string item in entry.Items)
+        {
+            if (item.StartsWith("## "))
+            {
+                content.Children.Add(new TextBlock
+                {
+                    Text = item[3..],
+                    Style = (Style)app.FindResource("GroupLabel"),
+                    Margin = new Thickness(2, content.Children.Count == 0 ? 0 : 16, 0, 8)
+                });
+                card = null;
+                continue;
+            }
+            if (card is null)
+            {
+                card = new StackPanel();
+                content.Children.Add(new Border
+                {
+                    Style = (Style)app.FindResource("Card"),
+                    Padding = new Thickness(18, 14, 18, 16),
+                    Child = card
+                });
+            }
+            if (card.Children.Count > 0)
+            {
+                card.Children.Add(new Border
+                {
+                    Height = 1,
+                    Background = (Brush)app.FindResource("SepBrush"),
+                    Margin = new Thickness(26, 11, 0, 11),
+                    SnapsToDevicePixels = true
+                });
+            }
+            card.Children.Add(Bullet(item, app));
+        }
+    }
+
+    private static Border ChangelogFooter(Window window, int count, Application app)
+    {
         var hintText = new TextBlock
         {
-            Text = entries.Count == 1 ? Loc.Text("Esc — закрыть", "Esc to close") : (Loc.English ? $"{entries.Count} versions · Esc to close" : $"Версий в списке: {entries.Count} · Esc — закрыть"),
+            Text = count == 1 ? Loc.Text("Esc — закрыть", "Esc to close") : (Loc.English ? $"{count} versions · Esc to close" : $"Версий в списке: {count} · Esc — закрыть"),
             FontSize = 12,
             Foreground = (Brush)app.FindResource("Tx3Brush"),
             VerticalAlignment = VerticalAlignment.Center
@@ -247,21 +289,13 @@ public static class Dialogs
         Grid.SetColumn(okButton, 1);
         footGrid.Children.Add(okButton);
 
-        var foot = new Border
+        return new Border
         {
             BorderBrush = (Brush)app.FindResource("SepBrush"),
             BorderThickness = new Thickness(0, 1, 0, 0),
             Padding = new Thickness(26, 14, 26, 18),
             Child = footGrid
         };
-
-        var panel = new StackPanel();
-        panel.Children.Add(head);
-        panel.Children.Add(scroll);
-        panel.Children.Add(foot);
-
-        Dress(window, panel, app);
-        return window;
     }
 
     /// <summary>Строчка списка: точка с мягким ореолом слева и выделенным префиксом до «: ».</summary>
@@ -390,7 +424,7 @@ public static class Dialogs
         };
     }
 
-    private static string? Show(string title, string? message, string okText, bool cancel, string? input)
+    private static string? Show(string title, string? message, string okText, bool cancel, string? input, Task? writers = null)
     {
         var app = Application.Current;
         var window = NewDialogWindow(420);
@@ -431,7 +465,11 @@ public static class Dialogs
         string? result = null;
         if (cancel)
         {
-            var cancelButton = new Button { Content = Loc.Text("Отмена", "Cancel"), Margin = new Thickness(0, 0, 8, 0) };
+            var cancelButton = new Button
+            {
+                Content = writers is null ? Loc.Text("Отмена", "Cancel") : Loc.Text("Подождать", "Keep waiting"),
+                IsDefault = writers is not null, Margin = new Thickness(0, 0, 8, 0)
+            };
             cancelButton.Click += (_, _) => window.Close();
             buttons.Children.Add(cancelButton);
         }
@@ -441,13 +479,27 @@ public static class Dialogs
             Content = okText,
             Style = (Style)app.FindResource("BtnPri"),
             MinWidth = 110,
-            IsDefault = true
+            IsDefault = writers is null
         };
         okButton.Click += (_, _) => { result = box?.Text ?? ""; window.Close(); };
         buttons.Children.Add(okButton);
         panel.Children.Add(buttons);
 
         Dress(window, panel, app!);
+        if (writers is not null)
+        {
+            if (writers.IsCompleted) return null;
+            if (window.Owner?.IsVisible != true)
+            {
+                window.Owner = null;
+                window.ShowInTaskbar = true;
+                window.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            }
+            var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+            timer.Tick += (_, _) => { if (writers.IsCompleted) window.Close(); };
+            window.Closed += (_, _) => timer.Stop();
+            timer.Start();
+        }
         window.ShowDialog();
         return result;
     }

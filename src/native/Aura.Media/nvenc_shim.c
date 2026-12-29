@@ -27,6 +27,10 @@
 
 #define AURA_EXPORT __declspec(dllexport)
 
+// 0 и 1 входят в ABI NvencSession. Обычный VBR и постоянный QP использует
+// только стенд rc_probe, чтобы задать режим до nvEncInitializeEncoder.
+enum { AURA_RATE_CBR = 0, AURA_RATE_CQ = 1, AURA_RATE_VBR = 2, AURA_RATE_CONSTQP = 3 };
+
 // ---------------------------------------------------------------- параметры
 
 typedef struct AuraNvencConfig {
@@ -47,8 +51,8 @@ typedef struct AuraNvencConfig {
     int32_t aqStrength;     // 0 — авто, 1..15
     int32_t multipass;      // 0 — нет, 1 — четверть разрешения, 2 — полное
     int32_t bufferCount;    // выходных буферов (глубина конвейера)
-    int32_t rateMode;       // 0 — CBR, 1 — постоянное качество (CQ) с потолком maxBitrate
-    int32_t targetQuality;  // для CQ: уровень × 256 (дробная часть идёт в targetQualityLSB)
+    int32_t rateMode;       // AURA_RATE_*
+    int32_t targetQuality;  // для CQ и CONSTQP: уровень × 256
 } AuraNvencConfig;
 
 // Что реально включилось — для лога и для расчёта глубины очереди в C#.
@@ -68,12 +72,14 @@ typedef struct AuraNvencApplied {
 #define MAX_BUFFERS 64
 #define MAX_REGISTERED 256
 #define TRACE_SIZE 64
+#define TRACE_TAIL 16
 
 enum {
     API_REGISTER = 1, API_MAP, API_ENCODE, API_LOCK, API_UNLOCK, API_UNMAP, API_EOS, API_DESTROY, API_WAIT
 };
 
 typedef struct TraceEntry {
+    uint64_t position;
     int api;
     int status;
     int64_t frame;
@@ -86,8 +92,7 @@ typedef struct Slot {
     NV_ENC_OUTPUT_PTR bitstream;
     HANDLE event;
     NV_ENC_INPUT_PTR mapped;   // вход, отображённый для кадра этого порядкового номера
-    int64_t mappedPts;
-    int64_t mappedSeq;
+    int outputReady;          // событие уже получено, но LockBitstream ещё занят
 } Slot;
 
 typedef struct Registered {
@@ -101,7 +106,6 @@ typedef struct Session {
     void* encoder;
     NV_ENC_BUFFER_FORMAT format;
     int width, height;
-    int bFrames;
     Slot slots[MAX_BUFFERS];
     int slotCount;
     HANDLE eosEvent;
@@ -112,8 +116,11 @@ typedef struct Session {
     CRITICAL_SECTION lock;     // счётчики: отправка и выдача идут из разных потоков
     CRITICAL_SECTION apiLock;  // регистрация, отображение входа и его снятие — строго по одному
     int eosSent;
+    int failed;                // драйвер не вернул вход или выход, сессия непригодна
     TraceEntry trace[TRACE_SIZE];
-    volatile LONG traceNext;
+    SRWLOCK traceLock;          // только копирование записей, никогда не держим на вызове NVENC
+    uint64_t traceNext;
+    unsigned traceCount;
     char lastError[256];
     char rcInfo[512];          // итоговое управление битрейтом, как его вернул драйвер
     NV_ENC_CONFIG config;          // настройки, с которыми сессия работает сейчас
@@ -128,22 +135,40 @@ static int64_t qpc_now(void) {
     return t.QuadPart;
 }
 
-static int trace_begin(Session* s, int api, int64_t frame) {
-    LONG i = InterlockedIncrement(&s->traceNext) - 1;
-    TraceEntry* e = &s->trace[i % TRACE_SIZE];
-    e->exit = 0;
-    e->api = api;
-    e->status = 0;
-    e->frame = frame;
-    e->thread = GetCurrentThreadId();
-    e->enter = qpc_now();
-    return (int)i;
+static uint64_t trace_begin(Session* s, int api, int64_t frame) {
+    TraceEntry entry = { 0 };
+    entry.api = api;
+    entry.frame = frame;
+    entry.thread = GetCurrentThreadId();
+    entry.enter = qpc_now();
+    AcquireSRWLockExclusive(&s->traceLock);
+    entry.position = s->traceNext++;
+    s->trace[entry.position % TRACE_SIZE] = entry;
+    if (s->traceCount < TRACE_SIZE) s->traceCount++;
+    ReleaseSRWLockExclusive(&s->traceLock);
+    return entry.position;
 }
 
-static void trace_end(Session* s, int i, NVENCSTATUS status) {
-    TraceEntry* e = &s->trace[i % TRACE_SIZE];
-    e->status = (int)status;
-    e->exit = qpc_now();
+static void trace_end(Session* s, uint64_t position, NVENCSTATUS status) {
+    int64_t now = qpc_now();
+    AcquireSRWLockExclusive(&s->traceLock);
+    TraceEntry* e = &s->trace[position % TRACE_SIZE];
+    if (e->position == position) { // долгий вызов мог пережить оборот кольца
+        e->status = (int)status;
+        e->exit = now;
+    }
+    ReleaseSRWLockExclusive(&s->traceLock);
+}
+
+static unsigned trace_tail(Session* s, TraceEntry* entries) {
+    // Сторож не ждёт даже диагностического замка. Количество заполненных
+    // записей не зависит от того, пересёк ли traceNext границу UINT64_MAX.
+    if (!TryAcquireSRWLockShared(&s->traceLock)) return 0;
+    unsigned count = s->traceCount < TRACE_TAIL ? s->traceCount : TRACE_TAIL;
+    uint64_t first = s->traceNext - count;
+    for (unsigned i = 0; i < count; i++) entries[i] = s->trace[(first + i) % TRACE_SIZE];
+    ReleaseSRWLockShared(&s->traceLock);
+    return count;
 }
 
 static void remember_error(Session* s, const char* call, NVENCSTATUS status) {
@@ -279,6 +304,33 @@ AURA_EXPORT int aura_nvenc_rc_info(void* handle, char* buffer, int capacity) {
     return lstrlenA(buffer);
 }
 
+static void configure_rate(NV_ENC_RC_PARAMS* rc, const AuraNvencConfig* cfg) {
+    rc->targetQuality = rc->targetQualityLSB = 0;
+    rc->vbvBufferSize = rc->vbvInitialDelay = (uint32_t)cfg->vbvBuffer;
+    if (cfg->rateMode == AURA_RATE_CONSTQP) {
+        uint32_t qp = (uint32_t)cfg->targetQuality / 256u;
+        rc->rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
+        rc->averageBitRate = rc->maxBitRate = 0;
+        rc->constQP.qpIntra = qp > 2 ? qp - 2 : qp;
+        rc->constQP.qpInterP = qp;
+        rc->constQP.qpInterB = qp < 50 ? qp + 2 : 51;
+    } else if (cfg->rateMode == AURA_RATE_CQ || cfg->rateMode == AURA_RATE_VBR) {
+        rc->rateControlMode = NV_ENC_PARAMS_RC_VBR;
+        rc->maxBitRate = (uint32_t)cfg->maxBitrate;
+        if (cfg->rateMode == AURA_RATE_CQ) {
+            int tq = cfg->targetQuality > 0 ? cfg->targetQuality : 25 * 256;
+            rc->averageBitRate = 0;
+            rc->targetQuality = (uint8_t)(tq / 256);
+            rc->targetQualityLSB = (uint8_t)(tq % 256);
+        } else {
+            rc->averageBitRate = (uint32_t)cfg->bitrate;
+        }
+    } else {
+        rc->rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        rc->averageBitRate = rc->maxBitRate = (uint32_t)cfg->bitrate;
+    }
+}
+
 AURA_EXPORT int aura_nvenc_create(void* d3d11Device, const AuraNvencConfig* cfg, AuraNvencApplied* applied,
                                   void** out, char* err, int errCap) {
     *out = NULL;
@@ -286,6 +338,7 @@ AURA_EXPORT int aura_nvenc_create(void* d3d11Device, const AuraNvencConfig* cfg,
     if (!s) { set_error(err, errCap, "нет памяти", 0); return 0; }
     InitializeCriticalSection(&s->lock);
     InitializeCriticalSection(&s->apiLock);
+    InitializeSRWLock(&s->traceLock);
 
     if (!open_api(s, err, errCap)) { destroy_session(s); return 0; }
 
@@ -330,30 +383,15 @@ AURA_EXPORT int aura_nvenc_create(void* d3d11Device, const AuraNvencConfig* cfg,
     config.gopLength = (uint32_t)cfg->gopLength;
     config.frameIntervalP = bFrames + 1;
 
-    // Управление битрейтом. Обычный VBR со средним битрейтом здесь больше не
-    // используется: NVENC считает его среднее по всей сессии, и за минуты
+    // В приложении обычный VBR со средним битрейтом не используется:
+    // NVENC считает его среднее по всей сессии, и за минуты
     // статичного рабочего стола копит запас, который потом тратит на потолке.
-    // Замер на одних и тех же кадрах CS2: 30,8 Мбит/с без простоя и 60,1 после
-    // двух минут рабочего стола при заданных 30 (src/native/Aura.Media/rc_probe.c).
     //  • CQ (качество): VBR с целевым качеством и потолком, без среднего —
     //    накопления нет, простые сцены почти бесплатны, сложные до потолка;
     //  • CBR (экономия): ровно заданный битрейт; на статичном экране NVENC не
     //    добивает поток до него.
     NV_ENC_RC_PARAMS* rc = &config.rcParams;
-    if (cfg->rateMode == 1) {
-        rc->rateControlMode = NV_ENC_PARAMS_RC_VBR;
-        rc->averageBitRate = 0;
-        rc->maxBitRate = (uint32_t)cfg->maxBitrate;
-        int tq = cfg->targetQuality > 0 ? cfg->targetQuality : 25 * 256;
-        rc->targetQuality = (uint8_t)(tq / 256);
-        rc->targetQualityLSB = (uint8_t)(tq % 256);
-    } else {
-        rc->rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        rc->averageBitRate = (uint32_t)cfg->bitrate;
-        rc->maxBitRate = (uint32_t)cfg->bitrate;
-    }
-    rc->vbvBufferSize = (uint32_t)cfg->vbvBuffer;
-    rc->vbvInitialDelay = (uint32_t)cfg->vbvBuffer;
+    configure_rate(rc, cfg);
     rc->multiPass = cfg->multipass == 2 ? NV_ENC_TWO_PASS_FULL_RESOLUTION
                   : cfg->multipass == 1 ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION
                   : NV_ENC_MULTI_PASS_DISABLED;
@@ -445,7 +483,6 @@ AURA_EXPORT int aura_nvenc_create(void* d3d11Device, const AuraNvencConfig* cfg,
     s->format = tenBit ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT : NV_ENC_BUFFER_FORMAT_NV12;
     s->width = cfg->width;
     s->height = cfg->height;
-    s->bFrames = bFrames;
 
     // Глубина конвейера: кадры, которые NVENC держит у себя (просмотр вперёд и
     // B-кадры), плюс запас, чтобы подача не ждала выдачу.
@@ -526,7 +563,7 @@ static NV_ENC_REGISTERED_PTR register_texture(Session* s, void* texture) {
     reg.resourceToRegister = texture;
     reg.bufferFormat = s->format;
     reg.bufferUsage = NV_ENC_INPUT_IMAGE;
-    int t = trace_begin(s, API_REGISTER, s->sent);
+    uint64_t t = trace_begin(s, API_REGISTER, s->sent);
     NVENCSTATUS st = s->api.nvEncRegisterResource(s->encoder, &reg);
     trace_end(s, t, st);
     if (st != NV_ENC_SUCCESS) { remember_error(s, "nvEncRegisterResource", st); return NULL; }
@@ -565,28 +602,35 @@ AURA_EXPORT int aura_nvenc_reconfigure(void* handle, int multipass, int spatialA
     return st == NV_ENC_SUCCESS ? 0 : -(int)st;
 }
 
-static int unmap_completed_inputs(Session* s, int64_t completedPts, int hasCompletedPts, int64_t gotIndex) {
-    int releaseFailed = 0;
-    for (int i = 0; i < s->slotCount; i++) {
-        if (!s->slots[i].mapped) continue;
-        int matchPts = hasCompletedPts && s->slots[i].mappedPts == completedPts;
-        int pastReorderWindow = s->slots[i].mappedSeq + s->bFrames < gotIndex;
-        if (matchPts || pastReorderWindow) {
-            int t = trace_begin(s, API_UNMAP, s->slots[i].mappedSeq);
-            NVENCSTATUS st = s->api.nvEncUnmapInputResource(s->encoder, s->slots[i].mapped);
-            trace_end(s, t, st);
-            if (st != NV_ENC_SUCCESS) releaseFailed = 1;
-            s->slots[i].mapped = NULL;
-        }
+// В асинхронном NVENC вход, выход и событие образуют тройку в порядке
+// отправки. PTS относится к картинке внутри битового потока и при B-кадрах
+// может указывать на другой, ещё занятый вход. См. nvEncodeAPI.h,
+// NvEncEncodePicture / Asynchronous Encoding и NvEncMapInputResource.
+// Вызывается под apiLock. При ошибке оставить отображение для destroy.
+static int unmap_input(Session* s, Slot* slot, int64_t seq) {
+    if (!slot->mapped) return 0;
+    uint64_t t = trace_begin(s, API_UNMAP, seq);
+    NVENCSTATUS st = s->api.nvEncUnmapInputResource(s->encoder, slot->mapped);
+    trace_end(s, t, st);
+    if (st != NV_ENC_SUCCESS) {
+        remember_error(s, "nvEncUnmapInputResource", st);
+        return 0;
     }
-    return releaseFailed;
+    slot->mapped = NULL;
+    return 1;
+}
+
+static void fail_session(Session* s) {
+    EnterCriticalSection(&s->lock);
+    s->failed = 1;
+    LeaveCriticalSection(&s->lock);
 }
 
 AURA_EXPORT int aura_nvenc_free_slots(void* handle) {
     Session* s = (Session*)handle;
     if (!s || !s->encoder) return 0;
     EnterCriticalSection(&s->lock);
-    int free = s->slotCount - (int)(s->sent - s->got);
+    int free = s->failed ? 0 : s->slotCount - (int)(s->sent - s->got);
     LeaveCriticalSection(&s->lock);
     return free;
 }
@@ -597,6 +641,7 @@ AURA_EXPORT int aura_nvenc_encode(void* handle, void* texture, int64_t pts, int 
     Session* s = (Session*)handle;
     if (!s || !s->encoder) return -1;
     EnterCriticalSection(&s->lock);
+    if (s->failed) { LeaveCriticalSection(&s->lock); return -1001; }
     if (s->sent - s->got >= s->slotCount || s->eosSent) { LeaveCriticalSection(&s->lock); return 0; }
     int64_t seq = s->sent;
     Slot* slot = &s->slots[seq % s->slotCount];
@@ -606,8 +651,9 @@ AURA_EXPORT int aura_nvenc_encode(void* handle, void* texture, int64_t pts, int 
     // тем же замком: NVENC не обещает, что эти вызовы можно смешивать из двух потоков.
     EnterCriticalSection(&s->apiLock);
     if (slot->mapped) {
-        s->api.nvEncUnmapInputResource(s->encoder, slot->mapped);
-        slot->mapped = NULL;
+        LeaveCriticalSection(&s->apiLock);
+        fail_session(s);
+        return -1001;
     }
     NV_ENC_REGISTERED_PTR reg = register_texture(s, texture);
     if (!reg) { LeaveCriticalSection(&s->apiLock); return -1000; }
@@ -615,7 +661,7 @@ AURA_EXPORT int aura_nvenc_encode(void* handle, void* texture, int64_t pts, int 
     NV_ENC_MAP_INPUT_RESOURCE map = { 0 };
     map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
     map.registeredResource = reg;
-    int t = trace_begin(s, API_MAP, seq);
+    uint64_t t = trace_begin(s, API_MAP, seq);
     NVENCSTATUS st = s->api.nvEncMapInputResource(s->encoder, &map);
     trace_end(s, t, st);
     if (st != NV_ENC_SUCCESS) { remember_error(s, "nvEncMapInputResource", st); LeaveCriticalSection(&s->apiLock); return -(int)st; }
@@ -633,16 +679,14 @@ AURA_EXPORT int aura_nvenc_encode(void* handle, void* texture, int64_t pts, int 
     if (forceIdr) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
 
     slot->mapped = map.mappedResource;
-    slot->mappedPts = pts;
-    slot->mappedSeq = seq;
     t = trace_begin(s, API_ENCODE, seq);
     st = s->api.nvEncEncodePicture(s->encoder, &pic);
     trace_end(s, t, st);
     if (st != NV_ENC_SUCCESS && st != NV_ENC_ERR_NEED_MORE_INPUT) {
         remember_error(s, "nvEncEncodePicture", st);
-        s->api.nvEncUnmapInputResource(s->encoder, map.mappedResource);
-        slot->mapped = NULL;
+        int released = unmap_input(s, slot, seq);
         LeaveCriticalSection(&s->apiLock);
+        if (!released) { fail_session(s); return -1001; }
         return -(int)st;
     }
     LeaveCriticalSection(&s->apiLock);
@@ -668,7 +712,7 @@ AURA_EXPORT void aura_nvenc_end(void* handle) {
     // Отдельное событие для EOS, чтобы не пересекаться с активными слотами кадров
     pic.completionEvent = s->eosEvent;
     EnterCriticalSection(&s->apiLock);
-    int t = trace_begin(s, API_EOS, s->sent);
+    uint64_t t = trace_begin(s, API_EOS, s->sent);
     NVENCSTATUS st = s->api.nvEncEncodePicture(s->encoder, &pic);
     trace_end(s, t, st);
     LeaveCriticalSection(&s->apiLock);
@@ -690,31 +734,30 @@ AURA_EXPORT int aura_nvenc_get(void* handle, uint32_t timeoutMs, const uint8_t**
     if (!s || !s->encoder) return -2;
     EnterCriticalSection(&s->lock);
     int64_t gotIndex = s->got;
-    int64_t pending = s->sent - gotIndex;
+    int64_t pending = s->failed ? 0 : s->sent - gotIndex;
     LeaveCriticalSection(&s->lock);
     if (pending <= 0) return -2;
 
     Slot* slot = &s->slots[gotIndex % s->slotCount];
-    if (WaitForSingleObject(slot->event, timeoutMs) != WAIT_OBJECT_0) return 0;
+    if (!slot->outputReady) {
+        if (WaitForSingleObject(slot->event, timeoutMs) != WAIT_OBJECT_0) return 0;
+        slot->outputReady = 1;
+    }
 
     NV_ENC_LOCK_BITSTREAM lock = { 0 };
     lock.version = NV_ENC_LOCK_BITSTREAM_VER;
     lock.outputBitstream = slot->bitstream;
-    int t = trace_begin(s, API_LOCK, gotIndex);
+    uint64_t t = trace_begin(s, API_LOCK, gotIndex);
     NVENCSTATUS st = s->api.nvEncLockBitstream(s->encoder, &lock);
     trace_end(s, t, st);
     if (st != NV_ENC_SUCCESS) {
-        // Выход не получить — пропускаем его целиком: снимаем отображение входов,
-        // вышедших за окно переупорядочивания, и идём к следующему.
+        // Не терять уже полученное автоматическое событие при повторе.
+        if (st == NV_ENC_ERR_LOCK_BUSY || st == NV_ENC_ERR_ENCODER_BUSY) return 0;
         remember_error(s, "nvEncLockBitstream", st);
-        EnterCriticalSection(&s->apiLock);
-        (void)unmap_completed_inputs(s, 0, 0, gotIndex);
-        LeaveCriticalSection(&s->apiLock);
-        EnterCriticalSection(&s->lock);
-        s->got++;
-        LeaveCriticalSection(&s->lock);
+        fail_session(s);
         return -(int)st - 3;
     }
+    slot->outputReady = 0;
 
     int bytes = (int)lock.bitstreamSizeInBytes;
     int result = 1;
@@ -742,15 +785,19 @@ AURA_EXPORT int aura_nvenc_get(void* handle, uint32_t timeoutMs, const uint8_t**
     // Неуспешное освобождение — не разрешение переиспользовать буфер и вход:
     // данные кадра отдаём (они уже скопированы), но сообщаем, что сессия
     // непригодна (2), и вызывающий её пересоздаёт
-    int releaseFailed = st != NV_ENC_SUCCESS;
-
-    // Снимаем отображение того входа, чей кадр только что закодирован (по PTS),
-    // а также входов, вышедших за окно переупорядочивания B-кадров.
-    EnterCriticalSection(&s->apiLock);
-    if (unmap_completed_inputs(s, (int64_t)lock.outputTimeStamp, 1, gotIndex))
-        releaseFailed = 1;
-    LeaveCriticalSection(&s->apiLock);
-    if (releaseFailed && result == 1) result = 2;
+    int released = 0;
+    if (st == NV_ENC_SUCCESS) {
+        EnterCriticalSection(&s->apiLock);
+        released = unmap_input(s, slot, gotIndex);
+        LeaveCriticalSection(&s->apiLock);
+    } else {
+        remember_error(s, "nvEncUnlockBitstream", st);
+    }
+    if (!released) {
+        fail_session(s);
+        return result == 1 ? 2 : result;
+    }
+    // Увеличение got разрешает CopyResource в этот вход на следующем круге.
     EnterCriticalSection(&s->lock);
     s->got++;
     LeaveCriticalSection(&s->lock);
@@ -799,6 +846,8 @@ AURA_EXPORT int aura_nvenc_trace(void* handle, char* buffer, int capacity) {
     if (!s || !buffer || capacity <= 0) return 0;
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
+    TraceEntry entries[TRACE_TAIL];
+    unsigned count = trace_tail(s, entries);
     int64_t now = qpc_now();
     int mapped = 0;
     for (int i = 0; i < s->slotCount; i++) if (s->slots[i].mapped) mapped++;
@@ -806,10 +855,8 @@ AURA_EXPORT int aura_nvenc_trace(void* handle, char* buffer, int capacity) {
                      "отправлено %lld, забрано %lld, в работе %lld/%d, отображено входов %d, зарегистрировано %d%s%s\n",
                      (long long)s->sent, (long long)s->got, (long long)(s->sent - s->got), s->slotCount,
                      mapped, s->registeredCount, s->lastError[0] ? "; последняя ошибка: " : "", s->lastError);
-    LONG next = s->traceNext;
-    LONG first = next > 16 ? next - 16 : 0;
-    for (LONG i = first; i < next && n < capacity - 1; i++) {
-        TraceEntry e = s->trace[i % TRACE_SIZE];
+    for (unsigned i = 0; i < count && n >= 0 && n < capacity - 1; i++) {
+        TraceEntry e = entries[i];
         double since = (double)(now - e.enter) * 1000.0 / (double)freq.QuadPart;
         if (e.exit == 0)
             n += snprintf(buffer + n, (size_t)(capacity - n),

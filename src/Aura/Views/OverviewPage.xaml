@@ -75,12 +75,17 @@
                         <TextBlock Grid.Column="3" Text="{l:Tr 'сейчас', 'now'}" FontSize="11" Foreground="{DynamicResource Tx3Brush}" HorizontalAlignment="Right"/>
                     </Grid>
 
-                    <Grid Grid.Row="3" Margin="2,8,0,0">
-                        <TextBlock x:Name="PickInfo" FontSize="12" Foreground="{DynamicResource Tx2Brush}" VerticalAlignment="Center"
-                                   Text="{l:Tr 'Потяни по ленте, чтобы сохранить только последние секунды', 'Drag on the timeline to save only the last few seconds'}"/>
-                        <Button x:Name="SavePick" HorizontalAlignment="Right" Height="28" Padding="11,0,11,0" FontSize="12"
+                    <StackPanel Grid.Row="3" Margin="2,8,0,0">
+                      <DockPanel>
+                        <Button x:Name="SavePick" DockPanel.Dock="Right" Height="28" Padding="11,0,11,0" FontSize="12"
                                 Visibility="Collapsed" Click="SavePick_Click"/>
-                    </Grid>
+                        <TextBlock x:Name="PickInfo" FontSize="12" Foreground="{DynamicResource Tx2Brush}" VerticalAlignment="Center"
+                                   TextWrapping="Wrap" Margin="0,0,6,0"
+                                   Text="{l:Tr 'Потяни по ленте, чтобы сохранить только последние секунды', 'Drag on the timeline to save only the last few seconds'}"/>
+                      </DockPanel>
+                      <TextBlock FontSize="11" Foreground="{DynamicResource Tx3Brush}" Margin="0,3,0,0" TextWrapping="Wrap"
+                                 Text="{l:Tr 'Длительность примерная. Начало сдвигается к предыдущему ключевому кадру. Буфер остаётся доступен после сохранения.', 'Duration is approximate. The clip starts at the preceding keyframe. The replay buffer remains available after saving.'}"/>
+                    </StackPanel>
                 </Grid>
             </Border>
 
@@ -190,7 +195,7 @@
                                 <ColumnDefinition/><ColumnDefinition Width="8"/><ColumnDefinition/>
                             </Grid.ColumnDefinitions>
                             <Button x:Name="Save30" Height="38" Padding="4,0" HorizontalAlignment="Stretch" Click="Save30_Click"
-                                    ToolTip="{l:Tr 'Сохранить только последние 30 секунд', 'Save only the last 30 seconds'}">
+                                    ToolTip="{l:Tr 'Около 30 секунд от предыдущего ключевого кадра. Буфер сохранится.', 'About 30 seconds starting at the preceding keyframe. The buffer remains available.'}">
                                 <Viewbox StretchDirection="DownOnly">
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock Text="{l:Tr '30 с', '30 s'}" VerticalAlignment="Center"/>
@@ -200,7 +205,7 @@
                                 </Viewbox>
                             </Button>
                             <Button x:Name="RecordButton" Grid.Column="2" Height="38" HorizontalAlignment="Stretch" Click="Record_Click"
-                                    ToolTip="{l:Tr 'Запись в файл без ограничения длины', 'Record to a file without a time limit'}">
+                                    ToolTip="{l:Tr 'Запись до остановки или исчерпания свободного места', 'Record until stopped or storage runs out'}">
                                 <StackPanel Orientation="Horizontal">
                                     <Ellipse x:Name="RecordDot" Width="8" Height="8" Fill="{DynamicResource RecBrush}" VerticalAlignment="Center"/>
                                     <TextBlock x:Name="RecordLabel" Text="{l:Tr 'Запись', 'Recording'}" Margin="8,0,0,0" VerticalAlignment="Center"/>

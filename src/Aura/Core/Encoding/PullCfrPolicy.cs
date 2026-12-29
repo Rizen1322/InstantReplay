@@ -133,7 +133,17 @@ internal static class PullCfrScheduler
         int count = PullCfrPolicy.DueCount(now, lastClosedSlot, baseTicks, fps, maxBurst);
         if (count == 0) return PullSlotPlan.None;
 
-        bool useCandidate = hasCandidate && candidateCaptureTicks > lastContentTicks;
+        // Начать с первого изображения, даже если его преобразование заняло
+        // несколько периодов. До его приёма нет содержимого для повторов.
+        if (lastClosedSlot == -1 && lastContentTicks == long.MinValue &&
+            hasCandidate && candidateCaptureTicks == baseTicks)
+            return new PullSlotPlan(1, true);
+
+        // Одна пачка может закончиться задолго до фактического времени.
+        // Допустим джиттер в пределах слота, но не кадр из следующего слота.
+        long endExclusive = PullCfrPolicy.SlotPts(lastClosedSlot + count + 1, baseTicks, fps);
+        bool useCandidate = hasCandidate && candidateCaptureTicks > lastContentTicks &&
+                            candidateCaptureTicks <= now && candidateCaptureTicks < endExclusive;
         return new PullSlotPlan(count, useCandidate);
     }
 }
@@ -239,6 +249,7 @@ internal sealed class CaptureSlotGate
     private long _baseTicks = -1;
     private long _slot = -1;
     private int _inSlot;
+    private int _cursorOnly;
 
     public CaptureSlotGate(int fps, int perSlot = 2)
     {
@@ -247,31 +258,35 @@ internal sealed class CaptureSlotGate
     }
 
     /// <summary>true — кадр нужно взять.</summary>
-    public bool Admit(long ticks)
+    public bool Admit(long ticks) => AdmitDesktopUpdate(ticks, hasImage: true);
+
+    // В DDA событие движения мыши несёт старое изображение. Если затем
+    // в этот же период пришли новые пиксели, они замещают такой кандидат.
+    public bool AdmitDesktopUpdate(long ticks, bool hasImage)
     {
         if (_fps <= 0) return true;
 
-        if (_baseTicks < 0)
-        {
-            _baseTicks = ticks;
-            _slot = 0;
-            _inSlot = 1;
-            return true;
-        }
+        if (_baseTicks < 0) _baseTicks = ticks;
 
         long slot = SlotOf(ticks);
         if (slot > _slot)
         {
             _slot = slot;
-            _inSlot = 1;
-            return true;
+            _inSlot = 0;
+            _cursorOnly = 0;
         }
 
         // Метка ушла назад (джиттер или пересоздание сессии): не берём, чтобы не
         // открыть слот дважды.
         if (slot < _slot) return false;
 
-        if (_inSlot >= _perSlot) return false;
+        if (_inSlot >= _perSlot)
+        {
+            if (!hasImage || _cursorOnly == 0) return false;
+            _cursorOnly--;
+            return true;
+        }
+        if (!hasImage) _cursorOnly++;
         _inSlot++;
         return true;
     }

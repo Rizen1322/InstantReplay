@@ -27,11 +27,9 @@ public sealed partial class ReplayEngine
     /// Игра берётся не в момент нажатия хоткея, а по тому, что было на экране,
     /// ПОКА КОПИЛСЯ БУФЕР. Иначе достаточно свернуться в Discord, вспомнить про
     /// момент и нажать — и трёхминутный клип из игры уезжает в папку «Discord».
-    /// Держим отметки за длину буфера и выбираем ту игру, что занимала больше всего
-    /// времени; рабочий стол засчитывается только если другого не было вовсе.
+    /// Метки и границы снимка заданы в одной шкале QPC, по 100 нс за тик.
     /// </summary>
-    private readonly Queue<(long Ticks, string Game)> _gameSamples = new();
-    private readonly object _gameSync = new();
+    private readonly ClipGameHistory _gameHistory = new();
     private System.Threading.Timer? _gameTimer;
 
     private GameCaptureTarget? RefreshCaptureTarget()
@@ -71,8 +69,7 @@ public sealed partial class ReplayEngine
 
     private void StartGameTracker(bool preserveHistory = false)
     {
-        if (!preserveHistory)
-            lock (_gameSync) _gameSamples.Clear();
+        if (!preserveHistory) _gameHistory.Clear();
         _gameTimer?.Dispose();
         _gameTimer = new System.Threading.Timer(_ =>
         {
@@ -133,14 +130,7 @@ public sealed partial class ReplayEngine
                 }
 
                 string game = GameDetector.DetectForegroundGame();
-                long now = DateTime.UtcNow.Ticks;
-                lock (_gameSync)
-                {
-                    _gameSamples.Enqueue((now, game));
-                    long oldest = now - _videoBuffer.MaxDurationTicks;
-                    while (_gameSamples.Count > 0 && _gameSamples.Peek().Ticks < oldest)
-                        _gameSamples.Dequeue();
-                }
+                _gameHistory.Observe(NowTicks(), game, _videoBuffer.MaxDurationTicks);
             }
             catch (Exception ex)
             {
@@ -178,23 +168,6 @@ public sealed partial class ReplayEngine
             generation);
     }
 
-    /// <summary>Игра, под которую сохранять клип: самая частая за время буфера.</summary>
-    private string GameForClip()
-    {
-        lock (_gameSync)
-        {
-            if (_gameSamples.Count == 0) return GameDetector.DetectForegroundGame();
-
-            var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (_, game) in _gameSamples)
-                counts[game] = counts.GetValueOrDefault(game) + 1;
-
-            // Рабочий стол — это «ничего не запущено», он не должен побеждать игру,
-            // даже если её свернули на половину буфера.
-            var best = counts
-                .OrderByDescending(p => string.Equals(p.Key, "Desktop", StringComparison.OrdinalIgnoreCase) ? -1 : p.Value)
-                .First();
-            return best.Key;
-        }
-    }
+    private string GameForClip(long start, long end) =>
+        _gameHistory.ForClip(start, end) ?? GameDetector.DetectForegroundGame();
 }

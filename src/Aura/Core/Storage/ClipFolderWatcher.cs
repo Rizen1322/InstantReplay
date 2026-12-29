@@ -187,9 +187,11 @@ public sealed class ClipFolderWatcher : IDisposable
             _watcher.Deleted -= OnChanged;
             _watcher.Renamed -= OnChanged;
             _watcher.Error -= OnError;
-            try { _watcher.EnableRaisingEvents = false; } catch { }
-            _watcher.Dispose();
+            var watcher = _watcher;
             _watcher = null;
+            // Dispose сам отменяет чтение событий. Дважды останавливать наблюдателя не требуется.
+            try { watcher.Dispose(); }
+            catch (Exception ex) { Log.Warn("Storage", $"Остановка наблюдения за папкой: {ex.Message}"); }
         }
     }
 

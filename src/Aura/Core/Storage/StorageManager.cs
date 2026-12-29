@@ -65,16 +65,17 @@ public sealed class StorageManager : IDisposable
     {
         _settings = settings;
         _watcher = new ClipFolderWatcher(OnFolderChanged);
-        _settings.Changed += group =>
-        {
-            if (group is "" or "storage")
-            {
-                Directory.CreateDirectory(_settings.Current.SaveRootPath);
-                RequestRebuild(force: true); // папка могла смениться — считаем по новой
-                _watcher.Watch(_settings.Current.SaveRootPath);
-            }
-        };
+        _settings.Changed += StorageChanged;
         _watcher.Watch(Root);
+    }
+
+    private void StorageChanged(string group)
+    {
+        if (group is not ("" or "storage")) return;
+        string root = Root;
+        Directory.CreateDirectory(root);
+        RequestRebuild(force: true);
+        _watcher.Watch(root);
     }
 
     internal ClipFile[] LibrarySnapshot(string root) => _index.SnapshotFor(root);
@@ -137,14 +138,21 @@ public sealed class StorageManager : IDisposable
     {
         string root = Root;
         RequestRebuild();
-        return new StorageStats(_index.TotalBytes, FreeSpace(root), _index.ClipCount, root);
+        var totals = _index.TotalsFor(root);
+        return new StorageStats(totals.TotalBytes, FreeSpace(root), totals.ClipCount, root);
     }
 
-    public void NotifyStats() => StatsChanged?.Invoke(GetStats());
+    public void NotifyStats()
+    {
+        if (StatsChanged is not { } subscribers) return;
+        var stats = GetStats();
+        Observers.Notify("Storage", subscribers, send => send(stats), nameof(StatsChanged));
+    }
 
     /// <summary>Файл записан — сразу в индекс, без обхода папки.</summary>
     public void RegisterSaved(string path)
     {
+        if (!ClipIndex.ContainsPath(Root, path)) return;
         RememberOwnChange(path);
         _index.Add(path);
         NotifyStats();
@@ -219,5 +227,9 @@ public sealed class StorageManager : IDisposable
 
     private static long FreeSpace(string root) => DiskSpace.FreeBytes(root) ?? 0;
 
-    public void Dispose() => _watcher.Dispose();
+    public void Dispose()
+    {
+        _settings.Changed -= StorageChanged;
+        _watcher.Dispose();
+    }
 }

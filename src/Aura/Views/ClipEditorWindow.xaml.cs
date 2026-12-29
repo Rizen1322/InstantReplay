@@ -55,6 +55,7 @@ public partial class ClipEditorWindow : Window
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     // -1 = свести все дорожки, 0..N = оставить одну дорожку.
     private int _audioSelection = -1;
+    private bool _previewTrackUnavailable;
     private double _durationSeconds;
     private double _startSeconds;
     private double _endSeconds;
@@ -91,7 +92,7 @@ public partial class ClipEditorWindow : Window
 
         _ffmpeg = Ffmpeg.Find(Services.Settings.Current.FfmpegPath, Services.Settings.Current.LosslessCutPath);
         ExportHint.Text = DefaultHint();
-        try { _fileBytes = new FileInfo(item.FullPath).Length; } catch { }
+        _fileBytes = item.SizeBytes;
 
         _timer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(33) };
         _timer.Tick += Timer_Tick;
@@ -729,7 +730,13 @@ public partial class ClipEditorWindow : Window
 
         LibVLCSharp.Shared.MediaStats stats;
         try { stats = _media.Statistics; }
-        catch { return; }
+        catch (Exception ex)
+        {
+            _watchShown = -1;
+            _watchNext = now + 30_000;
+            Log.Info("Editor", "Статистика кадров предпросмотра недоступна: " + ex.Message);
+            return;
+        }
         long shown = stats.DisplayedPictures;
         if (_watchShown < 0 || shown != _watchShown)
         {
@@ -1003,12 +1010,17 @@ public partial class ClipEditorWindow : Window
         var descriptions = _player.AudioTrackDescription?.Where(track => track.Id >= 0).ToArray() ?? [];
         if (descriptions.Length == 0)
         {
-            AudioLabel.Text = Loc.Text("Без звука", "No audio");
+            if (_audioSelection >= 0)
+            {
+                AudioLabel.Text = Loc.Text("Дорожка недоступна", "Track unavailable");
+                UnavailablePreviewTrack();
+            }
+            else AudioLabel.Text = Loc.Text("Без звука", "No audio");
             return;
         }
 
         _audioTrackIds = descriptions.Select(track => track.Id).ToArray();
-        if (_audioTrackIds.Length == 1)
+        if (_audioTrackIds.Length == 1 && _audioSelection < 1)
         {
             // Выбирать нечего — не показываем переключатель из одной кнопки.
             AudioLabel.Text = Loc.Text("Одна звуковая дорожка", "One audio track");
@@ -1021,21 +1033,26 @@ public partial class ClipEditorWindow : Window
             string label = _externalVideo ? (Loc.English ? $"Track {i + 1}" : $"Дорожка {i + 1}") : i == 0 ? Loc.Text("Игра", "Game") : i == 1 ? Loc.Text("Микрофон", "Microphone") : (Loc.English ? $"Track {i + 1}" : $"Дорожка {i + 1}");
             AudioSegment.Items.Add(new ListBoxItem { Content = label, Tag = i });
         }
-        var together = new ListBoxItem { Content = Loc.Text("Вместе", "Mix"), Tag = -1 };
-        AudioSegment.Items.Add(together);
+        if (_audioTrackIds.Length > 1)
+        {
+            AudioSegment.Items.Add(new ListBoxItem { Content = Loc.Text("Вместе", "Mix"), Tag = -1 });
+            _mixPreparation = PrepareMixAsync();
+        }
 
         AudioLabel.Visibility = Visibility.Collapsed;
         AudioSegment.Visibility = Visibility.Visible;
-
-        // Сведённый звук готовим сразу, в фоне: к моменту, когда человек нажмёт
-        // «Вместе», он уже лежит на диске, и переключение мгновенное.
-        _mixPreparation = PrepareMixAsync();
-
-        // По умолчанию — «Вместе»: так ведёт себя и LosslessCut (в файл попадает
-        // весь звук), а раньше редактор молча сохранял одну игру без микрофона.
-        AudioSegment.SelectedItem = _initialSegment?.AudioTrack is >= 0 and var selected
-            ? AudioSegment.Items.Cast<ListBoxItem>().FirstOrDefault(i => (int)i.Tag == selected) ?? together
-            : together;
+        var current = AudioSegment.Items.Cast<ListBoxItem>().FirstOrDefault(i => (int)i.Tag == _audioSelection);
+        if (current is null)
+        {
+            // После замены исходника старый выбор сохраняется до явного выбора пользователя.
+            current = new ListBoxItem
+            {
+                Content = Loc.Text("Дорожка недоступна", "Track unavailable"), Tag = _audioSelection, IsEnabled = false
+            };
+            AudioSegment.Items.Add(current);
+            UnavailablePreviewTrack();
+        }
+        AudioSegment.SelectedItem = current;
     }
 
     private async void AudioTrack_Changed(object sender, SelectionChangedEventArgs e)
@@ -1044,60 +1061,65 @@ public partial class ClipEditorWindow : Window
         _audioSelection = selected;
         UpdateSizeEstimate();
 
-        if (selected >= 0)
+        if (selected >= 0 || _mixTrackId is not null)
         {
-            ApplyAudioSelection();
-            SetStatus(Loc.Text("Готово к сохранению", "Ready to save"), DefaultHint());
+            if (ApplyAudioSelection()) SetStatus(Loc.Text("Готово к сохранению", "Ready to save"), DefaultHint());
             return;
         }
 
-        if (_mixTrackId is not null)
-        {
-            ApplyAudioSelection();
-            SetStatus(Loc.Text("Готово к сохранению", "Ready to save"), DefaultHint());
-            return;
-        }
-
-        // Пока сведённый звук не готов, играет игра — окно при этом не блокируется
-        // и переключатель остаётся живым: можно передумать и выбрать другую дорожку.
-        _player.SetAudioTrack(_audioTrackIds[0]);
+        // Во время подготовки общего звука не проигрываем другую дорожку.
+        _previewTrackUnavailable = true;
+        ApplyMuteState();
         SetStatus(Loc.Text("Свожу игру и микрофон…", "Mixing game and mic…"), Loc.Text("Первый раз это занимает пару секунд.", "This takes a few seconds the first time."));
         try
         {
             if (_mixPreparation is not null) await _mixPreparation;
             if (_disposed || _player is null || _audioSelection >= 0) return;
             if (_mixTrackId is null) throw new InvalidOperationException(Loc.Text("сведённая дорожка не появилась в плеере", "Mixed track missing in player"));
-            ApplyAudioSelection();
-            SetStatus(Loc.Text("Готово к сохранению", "Ready to save"), DefaultHint());
+            if (ApplyAudioSelection()) SetStatus(Loc.Text("Готово к сохранению", "Ready to save"), DefaultHint());
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (_disposed || _previewMixCancellation.IsCancellationRequested)
+        {
+            return;
+        }
         catch (Exception ex)
         {
             Log.Warn("Editor", $"Предпросмотр общего звука: {ex.Message}");
             if (_disposed || _player is null || _audioSelection >= 0) return;
-            AudioSegment.SelectedIndex = 0;
-            SetStatus(Loc.Text("Не удалось подготовить общий звук", "Could not mix audio"), ex.Message);
+            _previewTrackUnavailable = true;
+            ApplyMuteState();
+            SetStatus(Loc.Text("Общий звук недоступен для предпросмотра", "Mixed preview audio unavailable"), ex.Message);
         }
     }
 
-    /// <summary>Включить в плеере ту дорожку, что выбрана в переключателе.</summary>
-    private void ApplyAudioSelection()
+    private void UnavailablePreviewTrack()
     {
-        if (_player is null) return;
-        if (_audioSelection >= 0)
-        {
-            if (_audioSelection < _audioTrackIds.Length) _player.SetAudioTrack(_audioTrackIds[_audioSelection]);
-            return;
-        }
-        if (_mixTrackId is not int mixId) return;
+        _previewTrackUnavailable = true;
+        ApplyMuteState();
+        SetStatus(Loc.Text("Не удалось включить выбранную дорожку", "Could not preview the selected track"),
+            Loc.Text("Выберите дорожку или откройте файл заново.", "Select a track or reopen the file."));
+    }
 
-        _player.SetAudioTrack(mixId);
+    private bool ApplyAudioSelection()
+    {
+        if (_player is null) return false;
+        int? track = _audioSelection < 0 ? _mixTrackId
+            : _audioSelection < _audioTrackIds.Length ? _audioTrackIds[_audioSelection] : null;
+        if (track is not int id || (_player.AudioTrack != id && !_player.SetAudioTrack(id)))
+        {
+            UnavailablePreviewTrack();
+            return false;
+        }
+        _previewTrackUnavailable = false;
+        ApplyMuteState();
+        if (_audioSelection >= 0) return true;
         // Сведённая дорожка, выбранная ВО ВРЕМЯ воспроизведения, молчит, пока не
         // случится перемотка: LibVLC не подтягивает её к текущей позиции. Замер через
         // перехват звука — без перемотки сэмплов нет вовсе, после перемотки на то же
         // место звук идёт сразу. Плата — заминка около 0.4 с. На паузе перемотка не
         // нужна: звук появляется с ближайшим воспроизведением сам.
         if (_player.IsPlaying) _player.Time = (long)Math.Round(LogicalSeconds * 1000);
+        return true;
     }
 
     private Task EnsureMixedAudioAsync()
@@ -1154,18 +1176,25 @@ public partial class ClipEditorWindow : Window
         // взаимная блокировка с видеовыводом, поэтому уходим в фон.
         var player = _player;
         var previous = _media;
+        bool suppress = !wasPlaying || _previewTrackUnavailable;
         _media = media;
-        if (!await Task.Run(() =>
+        try
         {
-            if (!wasPlaying)
+            if (!await Task.Run(() =>
             {
-                player.Mute = true;
-                player.Volume = 0;
-            }
-            return player.Play(media);
-        }))
-            throw new InvalidOperationException(Loc.Text("Не удалось переоткрыть предпросмотр с общим звуком.", "Could not reopen the preview with mixed audio."));
-        previous?.Dispose();
+                if (suppress)
+                {
+                    player.Mute = true;
+                    player.Volume = 0;
+                }
+                return player.Play(media);
+            }))
+                throw new InvalidOperationException(Loc.Text("Не удалось переоткрыть предпросмотр с общим звуком.", "Could not reopen the preview with mixed audio."));
+        }
+        finally
+        {
+            if (previous is not null) PreviewCleanup.Run("Закрытие предыдущего видео", previous.Dispose);
+        }
         // Предел ожидания: если после переоткрытия плеер так и не начал играть
         // (ошибка декодирования), поиск дорожки не начнётся вовсе, и выбор «Вместе»
         // висел бы с надписью «свожу звук» бесконечно.
@@ -1198,11 +1227,22 @@ public partial class ClipEditorWindow : Window
         _mixTrackSearch.TrySetResult();
     }
 
-    private string DefaultHint() => _externalVideo || HasCuts
-        ? Loc.Text("Результат — MP4 (H.264 и AAC). Монтаж перекодирует видео; исходник сохраняется.", "Exports an MP4 (H.264 and AAC). Editing re-encodes the video and keeps the original file.")
-        : !MixAudio
-        ? Loc.Text("Видео и звук копируются кадр в кадр без потери качества, это быстро.", "Quickly copy video and audio frame by frame without losing quality.")
-        : Loc.Text("Видео копируется кадр в кадр без потери качества, игра и микрофон сводятся в одну дорожку.", "Copy the video without quality loss and mix game and microphone audio into one track.");
+    private string DefaultHint() => CutMode.SelectedIndex switch
+    {
+        1 => Loc.Text("Копия может содержать скрытые кадры и звук из удалённых участков.",
+                      "A lossless copy can contain hidden frames and audio from deleted sections."),
+        2 => Loc.Text("Перекодируется только выбранная часть. Исходный файл сохранится.",
+                      "Only the selection will be re-encoded. The original file is preserved."),
+        _ => Loc.Text("При обрезке и удалении участков видео перекодируется. Исходный файл сохранится.",
+                      "Trimming and removing sections re-encodes the video. The original file is preserved.")
+    };
+
+    private void CutMode_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded || _exportCancellation is not null) return;
+        ExportHint.Text = DefaultHint();
+        UpdateSizeEstimate();
+    }
 
     private void SetStatus(string status, string hint)
     {
@@ -1215,7 +1255,7 @@ public partial class ClipEditorWindow : Window
     {
         // У LibVLC свойство Mute на части Windows-систем возвращает устаревшее
         // состояние. Громкость задаём явно и храним истину в окне редактора.
-        bool silent = _isMuted || _suppressAudioUntilPlay;
+        bool silent = _isMuted || _suppressAudioUntilPlay || _previewTrackUnavailable;
         if (_player is not null)
         {
             _player.Mute = silent;
@@ -1380,14 +1420,22 @@ public partial class ClipEditorWindow : Window
     }
 
     /// <summary>
-    /// Примерный размер результата. Видео копируется без перекодирования, поэтому
-    /// доля от исходного файла по длительности — хорошая оценка; сведение дорожек
-    /// меняет только звук, а он в клипе — единицы процентов.
+    /// Оценка по доле длительности применима только при копировании видео.
     /// </summary>
     private void UpdateSizeEstimate()
     {
         if (_fileBytes <= 0 || _durationSeconds <= 0) { SizeEstimateText.Text = ""; return; }
-        if (_externalVideo || HasCuts) { SizeEstimateText.Text = Loc.Text("Размер зависит от перекодирования.", "Size depends on encoding."); return; }
+        bool trimmed = _startSeconds > 0 || _endSeconds < _durationSeconds || HasCuts;
+        if (CutMode.SelectedIndex == 2 || CutMode.SelectedIndex == 0 && (trimmed || _externalVideo))
+        {
+            SizeEstimateText.Text = Loc.Text("Размер зависит от кодирования.", "Size depends on encoding.");
+            return;
+        }
+        if (HasCuts || _startSeconds > 0)
+        {
+            SizeEstimateText.Text = Loc.Text("Размер зависит от ключевых кадров.", "Size depends on keyframes.");
+            return;
+        }
         double share = (_endSeconds - _startSeconds) / _durationSeconds;
         SizeEstimateText.Text = $"≈ {Aura.Core.Storage.ByteSize.Format((long)(_fileBytes * share))}";
     }
@@ -1400,6 +1448,11 @@ public partial class ClipEditorWindow : Window
 
     private async void Export_Click(object sender, RoutedEventArgs e)
     {
+        if (_audioConfigured && _audioSelection >= _audioTrackIds.Length)
+        {
+            UnavailablePreviewTrack();
+            return;
+        }
         if (_selectForAssembly)
         {
             var selected = SelectedSegments();
@@ -1408,6 +1461,11 @@ public partial class ClipEditorWindow : Window
             Close();
             return;
         }
+        if (CutMode.SelectedIndex == 1 && !Dialogs.Ask(
+            Loc.Text("Сохранить копию без потерь?", "Save a lossless copy?"),
+            Loc.Text("Удалённые кадры и звук могут остаться в файле. Их можно восстановить. Для публикации выберите «Авто» или «Точный». При склейке и сведении дорожек звук может перекодироваться.",
+                     "Removed frames and audio may remain in the file and can be recovered. Choose Auto or Precise for sharing. Joining clips or mixing tracks may re-encode audio."),
+            Loc.Text("Сохранить копию", "Save copy"))) return;
         if (_externalVideo || HasCuts) { await ExportAssemblyAsync(); return; }
         switch (CutMode.SelectedIndex)
         {
@@ -1428,45 +1486,9 @@ public partial class ClipEditorWindow : Window
     /// <summary>Сохранить игру и микрофон сведёнными: это требует нового звука.</summary>
     private bool MixAudio => _audioSelection < 0 && _audioTrackIds.Length > 1;
 
-    /// <summary>
-    /// Одна кнопка, как в LosslessCut, без вопроса о «режиме экспорта». Способы по
-    /// очереди, следующий — если предыдущий не справился:
-    /// <list type="bullet">
-    /// <item>своя вырезка без перекодирования видео: кадр в кадр, без кодеков видео
-    /// (Windows без расширения из Store HEVC не декодирует, и точный экспорт падал);
-    /// «Вместе» сводит звук штатным AAC Windows;</item>
-    /// <item>ffmpeg, если он есть (начало попадает на ключевой кадр);</item>
-    /// <item>Windows Media с перекодированием всего — только для H.264;</item>
-    /// <item>для «Вместе» в крайнем случае своя вырезка с дорожками по отдельности.</item>
-    /// </list>
-    /// </summary>
-    private async Task<string> SmartExportAsync(
-        TimeSpan start, TimeSpan end, IProgress<double>? progress, CancellationToken ct)
-    {
-        var attempts = new List<(string Name, Func<Task<string>> Run)>
-        {
-            (Loc.Text("своя вырезка", "custom trim"), () => VideoEditor.TrimLosslessAsync(
-                _item.FullPath, start, end, _audioSelection, progress, ct, mixAudio: MixAudio)),
-        };
-        if (_ffmpeg is { } ffmpeg)
-            attempts.Add(("ffmpeg", () => Ffmpeg.TrimLosslessAsync(
-                ffmpeg, _item.FullPath, start, end, _audioSelection, Math.Max(1, _audioTrackIds.Length), ct)));
-        attempts.Add((Loc.Text("точный экспорт", "exact export"), () => VideoEditor.TrimPreciseAsync(
-            _item.FullPath, start, end, _audioSelection, progress, ct, _ffmpeg)));
-        if (MixAudio)
-            attempts.Add((Loc.Text("своя вырезка без сведения", "custom trim without mixing"), () => VideoEditor.TrimLosslessAsync(
-                _item.FullPath, start, end, _audioSelection, progress, ct)));
-
-        for (int i = 0; ; i++)
-            try
-            {
-                return await attempts[i].Run();
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException && i + 1 < attempts.Count)
-            {
-                Log.Warn("Editor", $"Экспорт ({attempts[i].Name}) не удался, пробую {attempts[i + 1].Name}: {ex.Message}");
-            }
-    }
+    private Task<string> SmartExportAsync(
+        TimeSpan start, TimeSpan end, IProgress<double>? progress, CancellationToken ct) =>
+        VideoEditor.TrimAutoAsync(_item.FullPath, start, end, _audioSelection, progress, ct, _ffmpeg);
 
     private async Task ExportAsync(
         Func<TimeSpan, TimeSpan, IProgress<double>?, CancellationToken, Task<string>> export,
@@ -1481,9 +1503,9 @@ public partial class ClipEditorWindow : Window
         _player?.SetPause(true);
         ExportStatus.Text = Loc.Text("Сохраняю фрагмент…", "Saving clip…");
         ExportHint.Text = fast
-            ? Loc.Text("Видео копируется без потери качества; исходный клип не меняется.", "Copying video without quality loss. The original clip stays intact.")
+            ? Loc.Text("Копирую видео без потери качества. Исходный клип не меняется.", "Copying video without quality loss. The original clip stays intact.")
             : CutMode.SelectedIndex == 2 ? Loc.Text("Перекодирую выбранные кадры. Это может занять время.", "Re-encoding selected frames. This may take a while.")
-            : Loc.Text("Сохраняю кадр в кадр; исходный клип не меняется.", "Saving frame by frame. The original clip stays intact.");
+            : Loc.Text("Сохраняю выбранные участки. Исходный клип не меняется.", "Saving the selected sections. The original clip stays intact.");
         _exportCancellation = new CancellationTokenSource();
         SetExporting(true, fast);
         OpenFolderButton.Visibility = Visibility.Collapsed;
@@ -1491,6 +1513,8 @@ public partial class ClipEditorWindow : Window
         var progress = new Progress<double>(value => ExportProgress.Value = value);
         try
         {
+            using var saving = App.Installation.TryBeginWrite();
+            if (saving is null) return;
             string output = await export(TimeSpan.FromSeconds(_startSeconds), TimeSpan.FromSeconds(_endSeconds),
                 progress, _exportCancellation.Token);
             ClipCommands.RegisterSavedVideo(output);
@@ -1546,13 +1570,14 @@ public partial class ClipEditorWindow : Window
     {
         if (_disposed) return;
         _disposed = true;
+        _montage?.ClearHistory();
         _timer.Stop();
         _seekFlush?.Stop();
         _frameRefresh?.Stop();
         _exportCancellation?.Cancel();
         _previewMixCancellation.Cancel();
         _mixTrackSearch.TrySetResult();
-        Preview.MediaPlayer = null;
+        PreviewCleanup.Run("Отключение видеовывода", () => Preview.MediaPlayer = null);
 
         // Остановку и освобождение LibVLC уносим из потока окна. Stop синхронный
         // (в замере — около 80 мс) и ждёт внутренние потоки LibVLC; если один из них
@@ -1568,18 +1593,22 @@ public partial class ClipEditorWindow : Window
         _player = null; _media = null; _libVlc = null;
         _ = Task.Run(async () =>
         {
-            try { if (preparation is not null) await preparation; } catch { }
-            try { player?.Stop(); } catch { }
-            media?.Dispose();
-            player?.Dispose();
-            _mixInput?.Dispose();
-            engine?.Dispose();
+            static async Task FinishAsync(Task? task)
+            {
+                if (task is null) return;
+                try { await task.ConfigureAwait(false); }
+                catch (OperationCanceledException) when (task.IsCanceled) { return; }
+                catch (Exception ex) { Log.Warn("Editor", $"Завершение предпросмотра: {ex.Message}"); }
+            }
+            await FinishAsync(preparation);
+            PreviewCleanup.ReleaseMedia(player, media, disposePlayer: true);
+            if (_mixInput is not null) PreviewCleanup.Run("Закрытие аудиовхода", _mixInput.Dispose);
+            if (engine is not null) PreviewCleanup.Run("Закрытие VLC", engine.Dispose);
             // Микшер мог ещё дописывать сведённый звук — дожидаемся отмены, иначе
             // файл удалить нельзя: он занят.
-            try { if (mixTask is not null) await mixTask; } catch { }
+            await FinishAsync(mixTask);
             mixCancellation.Dispose();
-            if (mixPath is not null)
-                try { File.Delete(mixPath); } catch { }
+            if (mixPath is not null) VideoAssembly.DeleteTemporary(mixPath);
         });
     }
 

@@ -10,7 +10,7 @@ namespace InstantReplay.Tests;
 /// байт, а не содержимое срезов. Полная проверка декодером делалась ffmpeg и
 /// Media Foundation на реальных клипах; здесь закреплена структура файла.
 /// </summary>
-public class Mp4MuxerTests
+public partial class Mp4MuxerTests
 {
     private static readonly byte[] H264Sps = Convert.FromHexString("6764001facb201405ff2e022000003000200000300f01e306490");
     private static readonly byte[] H264Pps = Convert.FromHexString("68ebc3cb22c0");
@@ -82,6 +82,12 @@ public class Mp4MuxerTests
         return list;
     }
 
+    private static uint FirstSampleSize(byte[] file, int stsz)
+    {
+        uint fixedSize = BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(stsz + 12));
+        return fixedSize != 0 ? fixedSize : BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(stsz + 20));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -101,7 +107,8 @@ public class Mp4MuxerTests
         format.WriteSampleEntry(stsd);
         stsd.End();
         var track = new Mp4Defragment.Track(2, true, 48000, 0, 0, "Game", stsd.ToArray(), 0, full);
-        Assert.Equal(0, audio.Cts.Capacity);
+        Assert.Empty(audio.Cts);
+        Assert.Equal(0, audio.Cts.DensePages);
         Assert.Equal(0, audio.Sync.Capacity);
         Assert.Equal(Mp4Defragment.BuildMoov([track], co64),
                      Mp4Defragment.BuildMoov([track with { Index = audio }], co64));
@@ -130,7 +137,7 @@ public class Mp4MuxerTests
         var stsz = Find(file, "moov/trak/mdia/minf/stbl/stsz");
         int count = (int)BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(stsz.Offset + 16));
         Assert.Equal(120, count);
-        int first = (int)BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(stsz.Offset + 20));
+        int first = (int)FirstSampleSize(file, stsz.Offset);
         Assert.Equal(4 + 900, first);
 
         // Смещение первого куска ведёт прямо на длину первого среза
@@ -313,7 +320,7 @@ public class Mp4MuxerTests
         // с длиной NAL, записанной в начале данных
         var stco = Find(file, "moov/trak/mdia/minf/stbl/stco");
         uint firstChunk = BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(stco.Offset + 16));
-        uint firstSize = BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(stsz.Offset + 20));
+        uint firstSize = FirstSampleSize(file, stsz.Offset);
         uint nal = BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan((int)firstChunk));
         Assert.True(nal + 4 <= firstSize, $"NAL {nal} не лезет в сэмпл {firstSize}");
     }
@@ -394,7 +401,7 @@ public class Mp4MuxerTests
             Assert.True(samples > 0 && samples <= 300, $"сэмплов {samples}");
             var stco = Find(file, "moov/trak/mdia/minf/stbl/stco");
             uint firstChunk = BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(stco.Offset + 16));
-            uint firstSize = BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(stsz.Offset + 20));
+            uint firstSize = FirstSampleSize(file, stsz.Offset);
             uint nal = BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan((int)firstChunk));
             Assert.True(nal + 4 <= firstSize);
         }
@@ -443,21 +450,24 @@ public class Mp4MuxerTests
         var stsz = Find(file, "moov/trak/mdia/minf/stbl/stsz");
         var stco = Find(file, "moov/trak/mdia/minf/stbl/stco");
         uint firstChunk = BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(stco.Offset + 16));
-        uint firstSize = BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(stsz.Offset + 20));
+        uint firstSize = FirstSampleSize(file, stsz.Offset);
         uint nal = BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan((int)firstChunk));
         Assert.True(nal + 4 <= firstSize);
     }
 
-    [Fact]
-    public void Long_audio_gap_is_filled_so_sound_stays_with_its_video()
+    [Theory]
+    [InlineData(2, true)]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    public void Long_audio_gap_is_filled_so_sound_stays_with_its_video(int channels, bool codecProvidedSilence)
     {
         // Разрыв звука в 90 с: раньше тишиной закрывалось только до минуты, и звук
         // после разрыва ложился вплотную к прошлому, на 90 с раньше своего видео
         var frames = H264Clip(960);                       // 96 с по 100 мс
         var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 1280, 720, [], frames[0].Item1)
                      with { FrameRate = 10 };
-        var game = new Mp4AudioFormat(48000, 2, Mp4AudioFormat.AacLcConfig(48000, 2), 192000, "Game audio")
-                   { SilentFrame = [0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C] };
+        var game = new Mp4AudioFormat(48000, channels, Mp4AudioFormat.AacLcConfig(48000, channels), 192000, "Game audio")
+        { SilentFrame = codecProvidedSilence ? [0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C] : null };
         var ms = new MemoryStream();
         long frameTicks = 1024L * 10_000_000 / 48000;
         long nextAudio = 0;
@@ -490,7 +500,10 @@ public class Mp4MuxerTests
             pos += size;
         }
         double seconds = audioSamples * 1024 / 48000.0;
-        Assert.InRange(seconds, 94, 98);
+        Assert.InRange(seconds, 95.89, 95.93);
+        var track = Mp4Trim.ReadTracks(Mp4Keyframes.ReadTopLevel(ms, "moov")!).Single(t => t.Audio);
+        int resumed = Array.FindIndex(track.Sizes, 100, size => size == 300);
+        Assert.InRange(resumed * 1024 / 48000.0, 91.98, 92.03);
     }
 
     private static List<string> TopLevelTypes(byte[] file)
@@ -534,6 +547,18 @@ public class Mp4MuxerTests
     }
 
     [Fact]
+    public void Cancel_before_fragment_indexing_does_not_read_the_input()
+    {
+        using var source = new MemoryStream(CrashedRecording(400));
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        Assert.Throws<OperationCanceledException>(() => Mp4Defragment.ReadFragmented(source, stop.Token));
+        Assert.Equal(0, source.Position);
+        Assert.Throws<OperationCanceledException>(() => Mp4Trim.ReadSourceTracks(source, stop.Token, out _));
+        Assert.Equal(0, source.Position);
+    }
+
+    [Fact]
     public void Truncated_fragment_is_cut_before_conversion()
     {
         byte[] whole = CrashedRecording(400);
@@ -552,6 +577,77 @@ public class Mp4MuxerTests
             Assert.Equal(0, CountTopLevel(file, "moof"));
         }
         finally { File.Delete(path); }
+    }
+
+    // У первого mdat таблица сэмплов в moov, у остальных — собственные moof.
+    private static byte[] HybridRecording()
+    {
+        byte[] source = CrashedRecording(400);
+        var video = Assert.Single(Mp4Defragment.ReadFragmented(new MemoryStream(source))!);
+        var moov = Find(source, "moov");
+        var mvex = Find(source, "moov/mvex");
+        var mdat = Find(source, "mdat");
+        var first = new Mp4Defragment.TrackIndex();
+        int count = video.Index.Chunks[0].Count;
+        for (int i = 0; i < count; i++)
+            first.Add(video.Index.Sizes[i], video.Index.Durations[i], video.Index.Cts[i], video.Index.Sync.Contains(i + 1));
+        first.Chunks.Add((0, count));
+        byte[] Header() => Mp4Defragment.BuildMoov([video with { Index = first }], false);
+        int size = Header().Length + mvex.Size;
+        first.Chunks[0] = (moov.Offset + size + 8L, count);
+        var header = Header();
+        BinaryPrimitives.WriteUInt32BigEndian(header, (uint)size);
+        return [..source[..moov.Offset], ..header, ..source[mvex.Offset..(mvex.Offset + mvex.Size)], ..source[mdat.Offset..]];
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Vegas_copy_preserves_every_sample_and_leaves_the_source_unchanged(bool hybrid)
+    {
+        byte[] source = hybrid ? HybridRecording() : CrashedRecording(400);
+        var expected = Assert.Single(Mp4Trim.FromFragments(Mp4Defragment.ReadFragmented(new MemoryStream(CrashedRecording(400)))!));
+        string dir = Directory.CreateTempSubdirectory("aura-vegas-").FullName;
+        try
+        {
+            string path = Path.Combine(dir, "source.mp4"), target = Path.Combine(dir, "copy.mp4");
+            File.WriteAllBytes(path, source);
+            Assert.True(Mp4Defragment.ConvertCopy(path, target));
+            Assert.Equal(source, File.ReadAllBytes(path));
+            using (var copy = File.OpenRead(target))
+            {
+                var actual = Assert.Single(Mp4Trim.ReadTracks(Mp4Keyframes.ReadTopLevel(copy, "moov")!));
+                Assert.Equal(expected.Sizes, actual.Sizes);
+                Assert.Equal(expected.Dts, actual.Dts);
+                Assert.Equal(expected.Key, actual.Key);
+                Assert.Equal(expected.LastDuration, actual.LastDuration);
+            }
+            byte[] saved = File.ReadAllBytes(target);
+            Assert.Throws<IOException>(() => Mp4Defragment.ConvertCopy(path, target));
+            Assert.Equal(source, File.ReadAllBytes(path));
+            Assert.Equal(saved, File.ReadAllBytes(target));
+            Assert.Empty(Directory.GetFiles(dir, "*.converting"));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Damaged_initial_index_does_not_destroy_the_original_or_publish_the_tail()
+    {
+        byte[] source = HybridRecording();
+        var offsets = Find(source, "moov/trak/mdia/minf/stbl/stco");
+        BinaryPrimitives.WriteUInt32BigEndian(source.AsSpan(offsets.Offset + 16), 16);
+        string dir = Directory.CreateTempSubdirectory("aura-bad-index-").FullName;
+        try
+        {
+            string path = Path.Combine(dir, "source.mp4.part");
+            File.WriteAllBytes(path, source);
+            Assert.Throws<InvalidDataException>(() => Mp4Defragment.ConvertFile(path));
+            Assert.Throws<InvalidDataException>(() => Mp4Defragment.RecoverPart(path));
+            Assert.Equal(source, File.ReadAllBytes(path));
+            Assert.Equal(path, Assert.Single(Directory.GetFiles(dir)));
+        }
+        finally { Directory.Delete(dir, true); }
     }
 
     [Fact]
@@ -575,6 +671,46 @@ public class Mp4MuxerTests
             string junk = Path.Combine(dir, "Clip.mp4.part");
             File.WriteAllBytes(junk, new byte[4096]);
             Assert.Null(Mp4Defragment.RecoverPart(junk));
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public void Recovery_suggests_Aura_files_at_each_stage_and_never_replaces_the_original()
+    {
+        string dir = Directory.CreateTempSubdirectory("aura-copy-").FullName;
+        try
+        {
+            string source = Path.Combine(dir, "test.mp4.part");
+            void ExpectCopy()
+            {
+                byte[] original = File.ReadAllBytes(source);
+                using (var stream = File.OpenRead(source)) Assert.True(Mp4Defragment.LooksLikeRecording(stream));
+                string? result = Mp4Defragment.RecoverCopy(source, original.Length, File.GetLastWriteTimeUtc(source));
+                Assert.NotNull(result);
+                Assert.Equal(original, File.ReadAllBytes(source));
+                Assert.False(Mp4Defragment.IsFragmented(result));
+                Mp4Trim.Verify(result);
+            }
+            File.WriteAllBytes(source, CrashedRecording(400));
+            ExpectCopy();
+            Assert.True(Mp4Defragment.ConvertFile(source));
+            ExpectCopy();
+            var frames = H264Clip(120);
+            var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 1920, 1080, [], frames[0].Item1)
+                with { FrameRate = 60 };
+            using (var stream = File.Create(source))
+                Mp4ProgressiveWriter.Write(stream, format, new Frames(frames, 166666), []);
+            ExpectCopy();
+            Assert.Equal(3, Directory.EnumerateFiles(dir, "*.mp4").Count());
+            Assert.Throws<IOException>(() => Mp4Defragment.RecoverCopy(source, 1, File.GetLastWriteTimeUtc(source)));
+            using (var active = File.Open(source, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
+                Assert.Throws<IOException>(() => Mp4Defragment.RecoverCopy(source, active.Length, File.GetLastWriteTimeUtc(source)));
+            var junk = new byte[128];
+            File.WriteAllBytes(source, junk);
+            using (var stream = File.OpenRead(source)) Assert.False(Mp4Defragment.LooksLikeRecording(stream));
+            Assert.Null(Mp4Defragment.RecoverCopy(source, junk.Length, File.GetLastWriteTimeUtc(source)));
+            Assert.Equal(junk, File.ReadAllBytes(source));
         }
         finally { Directory.Delete(dir, recursive: true); }
     }

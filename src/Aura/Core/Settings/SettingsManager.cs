@@ -5,6 +5,11 @@ using Aura.Core.Logging;
 
 namespace Aura.Core.Settings;
 
+public readonly record struct SettingsWriteResult(bool Saved, bool Applied)
+{
+    public bool Succeeded => Saved && Applied;
+}
+
 /// <summary>
 /// Загрузка/сохранение настроек. Атомарная запись (tmp + Replace),
 /// событие Changed для реактивного применения (перезапуск буфера, пересчёт статистики и т.п.).
@@ -23,7 +28,7 @@ namespace Aura.Core.Settings;
 ///    возвращается; после внезапной перезагрузки на месте настроек оказывался файл
 ///    нулевой длины. FlushFileBuffers до подмены это закрывает.
 /// </summary>
-public sealed class SettingsManager
+public sealed class SettingsManager : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -48,49 +53,214 @@ public sealed class SettingsManager
             ? custom
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Aura");
     }
-    private static string FilePath => Path.Combine(Dir, "settings.json");
+    private readonly string _directory;
+    private readonly string _fallbackDirectory;
+    private readonly bool _isolated;
+    internal bool Isolated => _isolated;
+    private readonly string _temporaryName = $"settings.json.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+
+    public SettingsManager() : this(Dir, Environment.GetCommandLineArgs().Contains("--data-dir") ||
+        !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AURA_DATA_DIR"))) { }
+
+    internal SettingsManager(string directory, bool isolated = true, string? defaultRecordings = null)
+    {
+        _directory = Path.GetFullPath(directory);
+        _isolated = isolated;
+        _fallbackDirectory = defaultRecordings ?? (isolated ? Path.Combine(_directory, "out") : new AppSettings().SaveRootPath);
+    }
+
+    private string FilePath => Path.Combine(_directory, "settings.json");
     /// <summary>Прошлая удачно записанная версия: File.Replace кладёт её сюда при каждом сохранении.</summary>
-    private static string BackupPath => Path.Combine(Dir, "settings.json.bak");
-    private static string TempPath => Path.Combine(Dir, $"settings.json.{Environment.ProcessId}.tmp");
+    private string BackupPath => Path.Combine(_directory, "settings.json.bak");
+    private string TempPath => Path.Combine(_directory, _temporaryName);
 
     /// <summary>Защищает файл настроек и подмену объекта Current.</summary>
     private readonly object _sync = new();
+    private readonly SemaphoreSlim _applyQueue = new(1, 1);
+    private System.Threading.Timer? _retryStorage;
+    private bool _disposed;
     private bool _readFailed;
+    private bool? _startupChoiceAfterFailure;
+    private bool _preserveBackup;
+    private readonly Dictionary<string, string> _applyErrors = [];
 
     public AppSettings Current { get; private set; } = new();
+    public bool AudioNeedsReview => Current.AudioNeedsReview;
+    public bool ReadFailed => _readFailed;
+    // Нельзя удалять действующую задачу Windows из-за временной ошибки чтения.
+    // Явное изменение переключателя доступно и в этом состоянии.
+    internal bool? WindowsStartupPreference
+    {
+        get
+        {
+            lock (_sync)
+                return _isolated ? null : _readFailed ? _startupChoiceAfterFailure : Current.AutoStartWithWindows;
+        }
+    }
+    public string? LastWriteError { get; private set; }
+    public string? LastApplyError { get { lock (_sync) return _applyErrors.Values.FirstOrDefault(); } }
+    public string? RecordingFolderError { get; private set; }
+    public bool SavePending { get { lock (_sync) return _savePending; } }
+
+    /// <summary>Сканирование запасной или уже заменённой папки не описывает постоянную библиотеку.</summary>
+    internal bool CanPruneThumbnails(string recordings, string screenshots)
+    {
+        lock (_sync)
+            return !_disposed && !_readFailed && RecordingFolderError is null &&
+                Current.TemporarySaveRoot is null &&
+                StringComparer.OrdinalIgnoreCase.Equals(Current.ConfiguredSaveRootPath, recordings) &&
+                StringComparer.OrdinalIgnoreCase.Equals(Current.ScreenshotFolder, screenshots);
+    }
+    public event Action? PersistenceChanged;
+    public event Action? RecordingFolderRestored;
 
     /// <summary>Срабатывает после Save(). Аргумент — имя изменённой группы ("" = неизвестно/всё).</summary>
     public event Action<string>? Changed;
 
-    public void Load()
+    public void Load() => Load(restrictOutputToProfile: false);
+
+    internal void Load(bool restrictOutputToProfile)
     {
         lock (_sync)
         {
+            _savePending = false;
+            _preserveBackup = false;
+            _applyErrors.Clear();
+            LastWriteError = null;
+            _startupChoiceAfterFailure = null;
             try
             {
                 _readFailed = false;
-                Directory.CreateDirectory(Dir);
+                Directory.CreateDirectory(_directory);
                 Current = ReadOrRecover();
+                // Старый профиль с противоречивыми настройками давал беззвучное
+                // видео. Не подключаем ранее исключённый источник без согласия.
+                if (Current.Audio.Conflict)
+                {
+                    Current.AudioNeedsReview = true;
+                    Current.CaptureGameAudio = Current.CaptureMicrophone = false;
+                    Log.Warn("Settings", "Режим звука не соответствует источникам. Нужен выбор на странице звука.");
+                }
+                else if (Current.CaptureGameAudio || Current.CaptureMicrophone) Current.AudioNeedsReview = false;
                 Current.Normalize();
-
-                // Discord's attachment limit changed; the old default was never user-editable.
-                if (Current.AttachmentSizeMb == AppSettings.LegacyAttachmentSizeMb)
-                    Current.AttachmentSizeMb = AppSettings.DefaultAttachmentSizeMb;
+                // Для --dev --data-dir проверяем обе границы до создания каталогов,
+                // пробной записи и постановки таймера восстановления. Data2 не входит в Data.
+                if (restrictOutputToProfile &&
+                    (!Storage.ClipIndex.ContainsPath(_directory, Current.ConfiguredSaveRootPath) ||
+                     !Storage.ClipIndex.ContainsPath(_directory, Current.ScreenshotFolder)))
+                {
+                    Current.SaveRootPath = Current.ScreenshotFolder = _fallbackDirectory;
+                    Current.AutoStartReplayBuffer = false;
+                    Log.Info("App", $"Отладочная копия: записи только в {_fallbackDirectory}");
+                }
+                else if (_isolated)
+                {
+                    var standard = new AppSettings();
+                    if (Current.ConfiguredSaveRootPath == standard.ConfiguredSaveRootPath)
+                        Current.SaveRootPath = _fallbackDirectory;
+                    if (Current.ScreenshotFolder == standard.ScreenshotFolder)
+                        Current.ScreenshotFolder = _fallbackDirectory;
+                }
             }
             catch (Exception ex)
             {
-                Log.Error("Settings", $"Не удалось прочитать settings.json: {ex.Message}. Использую значения по умолчанию.");
+                Log.Error("Settings", $"Не удалось прочитать настройки: {ex.Message}. Автозахват и звук отключены.");
                 _readFailed = true;
-                Current = new();
+                LastWriteError = ex.Message;
+                Current = Defaults();
+                Current.AutoStartReplayBuffer = false;
+                Current.CaptureGameAudio = Current.CaptureMicrophone = false;
             }
-            try { Directory.CreateDirectory(Current.SaveRootPath); }
-            catch (Exception ex)
+            CheckRecordingFolderLocked();
+        }
+        NotifyStatus(PersistenceChanged);
+    }
+
+    private AppSettings Defaults()
+    {
+        var defaults = new AppSettings { SaveRootPath = _fallbackDirectory };
+        if (_isolated)
+        {
+            defaults.ScreenshotFolder = _fallbackDirectory;
+            defaults.AutoStartReplayBuffer = false;
+        }
+        return defaults;
+    }
+
+    private void CheckRecordingFolderLocked()
+    {
+        _retryStorage?.Dispose();
+        _retryStorage = null;
+        Current.TemporarySaveRoot = null;
+        RecordingFolderError = null;
+        string preferred = Current.ConfiguredSaveRootPath;
+        try { CheckWritableDirectory(preferred); return; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            RecordingFolderError = ex.Message;
+            Log.Warn("Settings", $"Папка записей недоступна ({preferred}): {ex.Message}");
+        }
+        if (!preferred.Equals(_fallbackDirectory, StringComparison.OrdinalIgnoreCase))
+        {
+            try
             {
-                Log.Error("Settings", $"Папка записей недоступна ({ex.Message}) — возвращаю стандартную.");
-                Current.SaveRootPath = new AppSettings().SaveRootPath;
-                Directory.CreateDirectory(Current.SaveRootPath);
+                CheckWritableDirectory(_fallbackDirectory);
+                Current.TemporarySaveRoot = _fallbackDirectory;
+                Log.Warn("Settings", $"Временная папка записей: {_fallbackDirectory}");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                Log.Error("Settings", $"Запасная папка записей недоступна: {ex.Message}");
             }
         }
+        _retryStorage = new System.Threading.Timer(_ => RetryRecordingFolder(), null, 30_000, Timeout.Infinite);
+    }
+
+    internal static void CheckWritableDirectory(string directory)
+    {
+        Directory.CreateDirectory(directory);
+        // CreateDirectory не проверяет право записи в уже существующую папку.
+        string probe = Path.Combine(directory, $".aura-{Guid.NewGuid():N}.tmp");
+        using var output = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+            bufferSize: 1, FileOptions.DeleteOnClose);
+    }
+
+    internal bool RetryRecordingFolder()
+    {
+        AppSettings current;
+        string preferred;
+        lock (_sync)
+        {
+            if (_disposed || RecordingFolderError is null) return false;
+            current = Current;
+            preferred = current.ConfiguredSaveRootPath;
+        }
+        // Проверка отключённого диска не должна задерживать изменения настроек.
+        try { CheckWritableDirectory(preferred); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            lock (_sync)
+                if (!_disposed && ReferenceEquals(current, Current) && Current.ConfiguredSaveRootPath == preferred)
+                    _retryStorage?.Change(30_000, Timeout.Infinite);
+            return false;
+        }
+        lock (_sync)
+        {
+            if (_disposed || !ReferenceEquals(current, Current) || Current.ConfiguredSaveRootPath != preferred ||
+                RecordingFolderError is null) return false;
+            ClearStorageRetryLocked();
+        }
+        bool applied = NotifyChanged("storage");
+        if (applied) NotifyStatus(RecordingFolderRestored);
+        return applied;
+    }
+
+    private void ClearStorageRetryLocked()
+    {
+        Current.TemporarySaveRoot = null;
+        RecordingFolderError = null;
+        _retryStorage?.Dispose();
+        _retryStorage = null;
     }
 
     /// <summary>
@@ -100,35 +270,49 @@ public sealed class SettingsManager
     /// Раньше испорченный файл молча заменялся значениями по умолчанию при первом
     /// же сохранении, и все настройки терялись насовсем.
     /// </summary>
-    private static AppSettings ReadOrRecover()
+    private AppSettings ReadOrRecover()
     {
         try
         {
             return Deserialize(ReadText(FilePath));
         }
-        catch (FileNotFoundException) { return new AppSettings(); }
+        catch (FileNotFoundException)
+        {
+            try { return Deserialize(ReadText(BackupPath)); }
+            catch (FileNotFoundException) { return Defaults(); }
+        }
         catch (Exception ex) when (ex is JsonException or NotSupportedException or ArgumentException)
         {
-            string broken = Path.Combine(Dir, $"settings.json.broken-{DateTime.Now:yyyyMMdd-HHmmss}");
-            try { File.Copy(FilePath, broken, overwrite: true); } catch { }
+            string broken = Path.Combine(_directory, $"settings.json.broken-{DateTime.Now:yyyyMMdd-HHmmss-fff}");
+            try { File.Copy(FilePath, broken, overwrite: false); }
+            catch (Exception copy) { Log.Warn("Settings", $"Не удалось отложить повреждённый профиль: {copy.Message}"); }
             Log.Error("Settings", $"settings.json испорчен ({ex.Message}), копия: {Path.GetFileName(broken)}");
+            _preserveBackup = true;
+            AppSettings backup;
+            try { backup = Deserialize(ReadText(BackupPath)); }
+            catch (Exception bex) when (bex is JsonException or NotSupportedException or ArgumentException or FileNotFoundException)
+            {
+                throw new InvalidDataException("Профиль повреждён. Резервной копии нет или её не удалось прочитать.",
+                    new AggregateException(ex, bex));
+            }
+            // Ошибка доступа к .bak должна блокировать запись, как и для основного файла.
+            // Повреждённый профиль ни при каких повторах не подменяет исправную копию.
             try
             {
-                if (File.Exists(BackupPath) &&
-                    Deserialize(ReadText(BackupPath)) is { } backup)
-                {
-                    Log.Warn("Settings", "Настройки восстановлены из settings.json.bak");
-                    // Испорченный файл уже отложен. Иначе следующее сохранение
-                    // переложило бы его на место резервной копии.
-                    try { File.Copy(BackupPath, FilePath, overwrite: true); }
-                    catch (Exception copyEx) { Log.Warn("Settings", $"Не удалось перезаписать settings.json из резервной копии: {copyEx.Message}"); }
-                    return backup;
-                }
+                File.Copy(BackupPath, TempPath);
+                File.Replace(TempPath, FilePath, destinationBackupFileName: null);
+                _preserveBackup = false;
+                Log.Warn("Settings", "Настройки восстановлены из settings.json.bak");
             }
-            catch (Exception bex) when (bex is JsonException or NotSupportedException or ArgumentException or IOException)
-            { Log.Warn("Settings", $"settings.json.bak тоже не читается: {bex.Message}"); }
-            Log.Warn("Settings", "Резервной копии нет, использую значения по умолчанию");
-            return new AppSettings();
+            catch (Exception copyEx) when (copyEx is IOException or UnauthorizedAccessException)
+            {
+                _savePending = true;
+                LastWriteError = copyEx.Message;
+                Log.Warn("Settings", $"Не удалось восстановить settings.json из резервной копии: {copyEx.Message}");
+                try { File.Delete(TempPath); }
+                catch (Exception cleanup) { Log.Warn("Settings", $"Не удалось убрать {TempPath}: {cleanup.Message}"); }
+            }
+            return backup;
         }
     }
 
@@ -137,7 +321,7 @@ public sealed class SettingsManager
         for (int attempt = 0; ; attempt++)
         {
             try { return File.ReadAllText(path); }
-            catch (IOException) when (attempt < 2) { Thread.Sleep(100); }
+            catch (IOException ex) when (attempt < 2 && (ex.HResult & 0xffff) is 32 or 33) { Thread.Sleep(100); }
         }
     }
 
@@ -164,50 +348,104 @@ public sealed class SettingsManager
         return node.Deserialize<AppSettings>(JsonOpts) ?? throw new JsonException("файл пуст");
     }
 
-    internal void NotifyChanged(string group)
+    internal bool NotifyChanged(string group)
     {
-        if (Changed is not { } handlers) return;
-        foreach (Action<string> handler in handlers.GetInvocationList())
-            try { handler(group); }
-            catch (Exception ex) { Log.Error("Settings", $"Применение настроек ({group}): {ex.Message}"); }
+        string? failure = null;
+        if (Changed is { } handlers)
+            foreach (Action<string> handler in handlers.GetInvocationList())
+                try { handler(group); }
+                catch (Exception ex)
+                {
+                    failure ??= ex.GetBaseException().Message;
+                    Log.Error("Settings", $"Применение настроек ({group}): {ex}");
+                }
+        bool report;
+        lock (_sync)
+        {
+            if (group == "storage") failure ??= RecordingFolderError;
+            report = failure is not null || _applyErrors.ContainsKey(group) || group == "" && _applyErrors.Count != 0;
+            if (failure is not null) _applyErrors[group] = failure;
+            else if (group == "") _applyErrors.Clear();
+            else _applyErrors.Remove(group);
+        }
+        if (report) NotifyStatus(PersistenceChanged);
+        return failure is null;
     }
 
-    /// <summary>Полный сброс к значениям по умолчанию.</summary>
-    public void Reset()
+    private static void NotifyStatus(Action? subscribers)
     {
+        if (subscribers is null) return;
+        foreach (Action handler in subscribers.GetInvocationList())
+            try { handler(); }
+            catch (Exception ex) { Log.Error("Settings", $"Уведомление о состоянии: {ex}"); }
+    }
+
+    public SettingsWriteResult Reset()
+    {
+        bool saved;
         lock (_sync)
         {
             _readFailed = false;
-            Current = new AppSettings();
-            Directory.CreateDirectory(Current.SaveRootPath);
-            SaveLocked();
+            _startupChoiceAfterFailure = null;
+            Current = Defaults();
+            CheckRecordingFolderLocked();
+            saved = SaveLocked();
         }
-        NotifyChanged("");
+        NotifyStatus(PersistenceChanged);
+        return new(saved, NotifyChanged(""));
     }
 
-    /// <summary>
-    /// Изменить настройки под локом и сохранить.
-    ///
-    /// Нужен там, где правку делает не поток интерфейса: счётчик сохранённых повторов
-    /// раньше увеличивался прямо из фонового потока записи файла (`TotalReplaysSaved++`),
-    /// а сериализация могла идти в этот же момент с другого потока.
-    /// </summary>
-    public void Update(Action<AppSettings> change, string changedGroup = "")
+    /// <summary>Изменения в памяти и их запись на диск имеют раздельный результат.</summary>
+    public SettingsWriteResult Update(Action<AppSettings> change, string changedGroup = "")
     {
+        bool saved, report;
         lock (_sync)
         {
+            string previous = Current.ConfiguredSaveRootPath;
+            bool temporary = Current.TemporarySaveRoot is not null;
+            bool startup = Current.AutoStartWithWindows;
+            var audio = Current.Audio;
             change(Current);
-            SaveLocked();
+            if (_readFailed && Current.AutoStartWithWindows != startup)
+                _startupChoiceAfterFailure = Current.AutoStartWithWindows;
+            if (changedGroup == "audio" || Current.Audio != audio) Current.AudioNeedsReview = false;
+            report = LastWriteError is not null;
+            saved = SaveLocked();
+            if (previous != Current.ConfiguredSaveRootPath ||
+                temporary && Current.TemporarySaveRoot is null ||
+                changedGroup == "storage" && RecordingFolderError is not null)
+                CheckRecordingFolderLocked();
         }
-        NotifyChanged(changedGroup);
+        if (!saved || report) NotifyStatus(PersistenceChanged);
+        return new(saved, NotifyChanged(changedGroup));
     }
 
-    /// <summary>
-    /// Как <see cref="Update"/>, но на диск пишется не сразу, а через 0.4 с после
-    /// последней правки. Для ползунков: при перетаскивании значение меняется
-    /// десятки раз в секунду, и каждый раз файл писался со сбросом на диск.
-    /// Движок видит новое значение сразу, через Changed.
-    /// </summary>
+    /// <summary>Одна правка всех страниц, один сброс на диск и одно применение в движке.</summary>
+    public Task<SettingsWriteResult> ApplyAsync(Action<AppSettings> change, string group) =>
+        SerializeAsync(() => Update(change, group));
+
+    internal Task<SettingsWriteResult> RetryFailedAsync() => SerializeAsync(() =>
+    {
+        bool saved = FlushDeferred();
+        if (_readFailed) return new(false, false);
+        string[] groups;
+        lock (_sync) groups = _applyErrors.Keys.ToArray();
+        bool applied = true;
+        foreach (string group in groups)
+            applied &= group == "storage" && RecordingFolderError is not null
+                ? RetryRecordingFolder()
+                : NotifyChanged(group);
+        return new(saved, applied);
+    });
+
+    private async Task<SettingsWriteResult> SerializeAsync(Func<SettingsWriteResult> apply)
+    {
+        await _applyQueue.WaitAsync().ConfigureAwait(false);
+        try { return await Task.Run(apply).ConfigureAwait(false); }
+        finally { _applyQueue.Release(); }
+    }
+
+    /// <summary>Для ползунков изменения действуют сразу, а запись объединяется за 400 мс.</summary>
     public void UpdateDeferred(Action<AppSettings> change, string changedGroup = "")
     {
         lock (_sync)
@@ -223,57 +461,65 @@ public sealed class SettingsManager
     private System.Threading.Timer? _deferredSave;
     private bool _savePending;
 
-    /// <summary>Дописать отложенное сохранение. Зовётся и при выходе из приложения.</summary>
-    public void FlushDeferred()
+    public bool FlushDeferred()
     {
+        bool saved, report;
         lock (_sync)
         {
-            if (!_savePending) return;
-            _savePending = false;
-            SaveLocked();
+            if (!_savePending) return LastWriteError is null;
+            report = LastWriteError is not null;
+            saved = SaveLocked();
         }
+        if (!saved || report) NotifyStatus(PersistenceChanged);
+        return saved;
     }
 
-    public void Save(string changedGroup = "")
-    {
-        lock (_sync)
-        {
-            SaveLocked();
-        }
+    public SettingsWriteResult Save(string changedGroup = "") => Update(_ => { }, changedGroup);
 
-        // Обработчики зовём ВНЕ лока: на "video"/"audio"/"replay" движок целиком
-        // пересобирает конвейер, и держать на этом лок настроек незачем и опасно.
-        NotifyChanged(changedGroup);
-    }
-
-    private void SaveLocked()
+    private bool SaveLocked()
     {
-        _savePending = false;
+        _savePending = true;
         if (_readFailed)
         {
             Log.Warn("Settings", "Сохранение пропущено: файл настроек не удалось прочитать. Повторите загрузку или выполните явный сброс.");
-            return;
+            return false;
         }
         string tmp = TempPath;
         try
         {
             Current.Normalize();
-            Directory.CreateDirectory(Dir);
-            byte[] bytes = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(Current, JsonOpts));
-
+            Directory.CreateDirectory(_directory);
             using (var file = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                file.Write(bytes);
+                JsonSerializer.Serialize(file, Current, JsonOpts);
                 file.Flush(flushToDisk: true);
             }
-
-            if (File.Exists(FilePath)) File.Replace(tmp, FilePath, BackupPath, ignoreMetadataErrors: true);
+            if (File.Exists(FilePath)) File.Replace(tmp, FilePath, _preserveBackup ? null : BackupPath, ignoreMetadataErrors: true);
             else File.Move(tmp, FilePath);
+            _preserveBackup = false;
+            LastWriteError = null;
+            _savePending = false;
+            return true;
         }
         catch (Exception ex)
         {
+            LastWriteError = ex.Message;
             Log.Error("Settings", $"Не удалось сохранить настройки: {ex.Message}");
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            try { File.Delete(tmp); }
+            catch (Exception cleanup) { Log.Warn("Settings", $"Не удалось убрать {tmp}: {cleanup.Message}"); }
+            return false;
         }
+    }
+
+    public void Dispose()
+    {
+        lock (_sync)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _deferredSave?.Dispose();
+            _retryStorage?.Dispose();
+        }
+        FlushDeferred();
     }
 }

@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using Aura.Controls;
 using Aura.Core.Encoding;
+using Aura.Core.Engine;
 using Aura.Core.Hardware;
 using Aura.Core.Logging;
 using Aura.Core.Settings;   // VideoCodec
@@ -16,6 +17,9 @@ public partial class SystemPage : PageBase
 {
     private HardwareInfo? _info;
     private NvidiaDriverStatus? _driver;
+    private GpuInfo? _displayedGpu;
+    private CancellationTokenSource? _driverRequest;
+    private int _loadVersion;
 
     public override string Title => Loc.Text("Система", "System");
 
@@ -24,7 +28,6 @@ public partial class SystemPage : PageBase
         InitializeComponent();
         BuildLoadRows();
         _load.Tick += (_, _) => ShowLoad();
-        Loaded += (_, _) => _ = LoadAsync();
 
         // Пять плиток в ряд помещаются только на широком окне; дальше они
         // переносятся, а не сжимаются в нечитаемые столбики.
@@ -47,10 +50,16 @@ public partial class SystemPage : PageBase
     public override void OnLanguageChanged()
     {
         BuildLoadRows();
-        DriverStatus.Text = "";
+        ResetDriverState();
+        if (IsPageActive) ShowSpecs();
     }
 
-    public override void OnHidden() => _load.Stop();
+    public override void OnHidden()
+    {
+        _load.Stop();
+        ++_loadVersion;
+        ResetDriverState();
+    }
 
     /// <summary>
     /// Записью занимается дискретная видеокарта, а WMI обычно первой отдаёт
@@ -65,28 +74,26 @@ public partial class SystemPage : PageBase
 
     private async Task LoadAsync()
     {
-        _info = await HardwareInfoService.CollectAsync();
+        int version = ++_loadVersion;
+        try
+        {
+            var info = await HardwareInfoService.CollectAsync();
+            if (version != _loadVersion) return;
+            _info = info;
+            ShowSpecs();
+        }
+        catch (Exception ex) { Log.Warn("HW", $"Сведения о системе: {ex.Message}"); }
+    }
 
-        var gpu = MainGpu(_info);
-        GpuName.Text = gpu?.Name ?? Loc.Text("Видеокарта не определена", "GPU not detected");
-        GpuSub.Text = gpu is null ? "" : GpuLine(gpu);
-        // У NVIDIA — её логотип: приложение кодирует прямо через NVENC, и это
-        // главная карта в системе. У остальных — нейтральный значок чипа.
-        bool nvidia = gpu?.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) == true;
-        GpuIcon.Data = (Geometry)FindResource(nvidia ? "Ico.Nvidia" : "Ico.Chip");
-        GpuIcon.Filled = nvidia;
-        GpuIcon.Foreground = nvidia
-            ? new SolidColorBrush(Color.FromRgb(0x76, 0xB9, 0x00))
-            : (Brush)FindResource("Tx2Brush");
-
+    private void ShowSpecs()
+    {
+        if (_info is null) return;
         Specs.Children.Clear();
         AddSpec(Loc.Text("Процессор", "CPU"), (Loc.English ? $"{CleanCpu(_info.Cpu)}, {_info.CpuCores} cores and {_info.CpuThreads} threads" : $"{CleanCpu(_info.Cpu)}, {_info.CpuCores} ядер и {_info.CpuThreads} потоков"));
         AddSpec(Loc.Text("Оперативная память", "Memory"), _info.RamTotal.Replace(" · ", ", "));
-        if (gpu is not null)
-        {
-            _gpuSpec = AddSpec(Loc.Text("Видеокарта", "GPU"), ShortGpu(gpu.Name) + (string.IsNullOrEmpty(gpu.Vram) ? "" : $" {gpu.Vram}"));
-            _gpuSpecBase = _gpuSpec.Text;
-        }
+        _gpuSpec = AddSpec(Loc.Text("Видеокарта", "GPU"), "");
+        ShowGpu(Services.Engine.CurrentVideo);
+
         AddSpec(Loc.Text("Материнская плата", "Motherboard"), CleanBoard(_info.Motherboard));
         AddSpec(Loc.Text("Система", "System"), _info.Os.Replace("Майкрософт ", "").Replace("Microsoft ", ""));
         // Папки записей здесь нет намеренно: это не характеристика компьютера,
@@ -95,34 +102,58 @@ public partial class SystemPage : PageBase
     }
 
     private TextBlock? _gpuSpec;
-    private string _gpuSpecBase = "";
 
     /// <summary>
     /// Версия драйвера так, как её пишет NVIDIA: из «32.0.16.1714» — «617.14».
     /// Windows хранит номер в своём формате, а на сайте и в уведомлениях он другой.
     /// </summary>
-    internal static string NvidiaDriver(string windowsVersion)
+    internal static string NvidiaDriver(string windowsVersion) =>
+        NvidiaDriverService.WmiToGeforceVersion(windowsVersion);
+
+    private GpuInfo? DisplayedGpu(ActiveVideoStream? video)
     {
-        string digits = new(windowsVersion.Where(char.IsDigit).ToArray());
-        if (digits.Length < 5) return windowsVersion;
-        string tail = digits[^5..];
-        return $"{tail[..3]}.{tail[3..]}";
+        if (_info is null) return null;
+        return video is { } active
+            ? _info.Gpus.FirstOrDefault(g => string.Equals(g.Name, active.Adapter, StringComparison.OrdinalIgnoreCase))
+            : MainGpu(_info);
     }
 
-    private static string GpuLine(GpuInfo gpu)
+    private void ShowGpu(ActiveVideoStream? video)
     {
-        bool nvidia = gpu.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase);
-        string driver = nvidia ? NvidiaDriver(gpu.DriverVersion) : gpu.DriverVersion;
-        var codec = Services.Settings.Current.Codec;
-        string encodes = codec switch
+        GpuInfo? gpu = DisplayedGpu(video);
+        string? name = video is { } active ? active.Adapter : gpu?.Name;
+        bool nvidia = name?.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) == true;
+        string driver = gpu is null ? "" : nvidia ? NvidiaDriver(gpu.DriverVersion) : gpu.DriverVersion;
+        string title = name ?? Loc.Text("Видеокарта не определена", "GPU not detected");
+        if (GpuName.Text != title || _displayedGpu != gpu)
         {
-            VideoCodec.HEVC => "HEVC",
-            VideoCodec.AV1 => "AV1",
-            _ => "H.264"
-        };
-        string bits = Core.Encoding.VideoEncoder.SupportsTenBit(codec) ? Loc.Text(", 10 бит", ", 10-bit") : "";
-        return (Loc.English ? $"Driver {driver}. Recording in {encodes}{bits}" : $"Драйвер {driver}. Пишет в {encodes}{bits}");
+            GpuName.Text = title;
+            GpuIcon.Data = (Geometry)FindResource(nvidia ? "Ico.Nvidia" : "Ico.Chip");
+            GpuIcon.Filled = nvidia;
+            GpuIcon.Foreground = nvidia
+                ? new SolidColorBrush(Color.FromRgb(0x76, 0xB9, 0x00))
+                : (Brush)FindResource("Tx2Brush");
+            _displayedGpu = gpu;
+            ResetDriverState();
+        }
+        string source = video is { } stream ? SystemMetricsText.Video(stream)
+            : Loc.Text("Поток не активен", "No active stream");
+        GpuSub.Text = string.IsNullOrEmpty(driver) ? source
+            : $"{Loc.Text("Драйвер", "Driver")} {driver} · {source}";
+        GpuSub.ToolTip = video is { AdapterLuid: long luid } ? $"{source} · LUID 0x{luid:X16}" : source;
+        if (_gpuSpec is null) return;
+        string spec = name is null ? "—" : ShortGpu(name);
+        if (!string.IsNullOrWhiteSpace(gpu?.Vram)) spec += $" {gpu.Vram}";
+        if (video is { } current && Services.Engine.VideoMemory is { } vram)
+        {
+            if (current.CaptureAdapter is string capture && capture != current.Adapter)
+                spec += Loc.English ? $" · Capture on {capture}" : $" · Захват на {capture}";
+            spec += Loc.English ? $" · Aura process, DXGI {vram.UsedMb} MiB" : $" · Процесс Aura, DXGI {vram.UsedMb} МиБ";
+        }
+        _gpuSpec.Text = spec;
+        _gpuSpec.ToolTip = spec;
     }
+
 
     /// <summary>«AMD Ryzen 5 9600X 6-Core Processor» — число ядер и так стоит рядом.</summary>
     internal static string CleanCpu(string cpu)
@@ -202,7 +233,7 @@ public partial class SystemPage : PageBase
         (Loc.Text("Кодирование", "Encoding"), true),
         (Loc.Text("Процессор", "CPU"), false),
         (Loc.Text("Оперативка", "Memory"), false),
-        (Loc.Text("Буфер", "Buffer"), false)
+        (Loc.Text("Буфер видео", "Video buffer"), false)
     ];
 
     private void BuildLoadRows()
@@ -232,7 +263,7 @@ public partial class SystemPage : PageBase
             {
                 Style = (Style)FindResource("Caption3"),
                 Margin = new Thickness(0, 4, 0, 0),
-                TextTrimming = TextTrimming.CharacterEllipsis
+                TextWrapping = TextWrapping.Wrap
             };
 
             var line = new System.Windows.Shapes.Polyline
@@ -312,33 +343,64 @@ public partial class SystemPage : PageBase
     private void ResetLoadBaseline()
     {
         _prevFrames = Services.Engine.FrameCounters;
-        _prevCpu = Process.GetCurrentProcess().TotalProcessorTime;
+        using var process = Process.GetCurrentProcess();
+        _prevCpu = process.TotalProcessorTime;
         _prevStamp = Stopwatch.GetTimestamp();
+        _prevGeneration = Services.Engine.CurrentVideo?.Generation;
+        _hostCpu.Clear();
+    }
+
+    private long? _prevGeneration;
+    private readonly Dictionary<int, (TimeSpan Cpu, long Stamp)> _hostCpu = [];
+
+    private string ReadHost(string title, int pid, long stamp)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            var cpu = process.TotalProcessorTime;
+            string cpuValue = "…";
+            if (_hostCpu.TryGetValue(pid, out var previous) && cpu >= previous.Cpu && stamp > previous.Stamp)
+            {
+                double elapsed = Stopwatch.GetElapsedTime(previous.Stamp, stamp).TotalSeconds;
+                double percent = (cpu - previous.Cpu).TotalSeconds / elapsed / Environment.ProcessorCount * 100;
+                cpuValue = $"{percent:F1}%";
+            }
+            _hostCpu[pid] = (cpu, stamp);
+            return $"{title} (PID {pid}) · CPU {cpuValue} · {Loc.Text("рабочий набор", "working set")} {Core.Storage.ByteSize.Format(process.WorkingSet64)}";
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            _hostCpu.Remove(pid);
+            return $"{title} (PID {pid}) · {Loc.Text("нет данных", "unavailable")}";
+        }
     }
 
     private void ShowLoad()
     {
-        bool running = Services.Engine.State is not (Core.Engine.EngineState.Stopped
-                                                    or Core.Engine.EngineState.CaptureBlocked);
-        LoadHint.Text = Services.Engine.State == Core.Engine.EngineState.CaptureBlocked
-            ? Loc.Text("захват не восстановился", "capture blocked")
-            : running ? "" : Loc.Text("повтор выключен", "replay off");
-
-        if (!running)
+        var video = Services.Engine.CurrentVideo;
+        ShowGpu(video);
+        LoadHint.Text = Services.Engine.State switch
+        {
+            EngineState.CaptureBlocked => Loc.Text("захват не восстановился", "capture blocked"),
+            EngineState.Recovering => Loc.Text("восстановление", "recovering"),
+            EngineState.Stopped => Loc.Text("повтор выключен", "replay off"),
+            _ => ""
+        };
+        if (video is not { } stream || _prevGeneration != stream.Generation)
         {
             foreach (var tile in _tiles.Values) tile.History.Clear();
             foreach (var name in _tiles.Keys) Show(name, "…", "", "", -1);
+            LoadDetails.Visibility = Visibility.Collapsed;
             ResetLoadBaseline();
             return;
         }
 
         long stamp = Stopwatch.GetTimestamp();
         double seconds = (stamp - _prevStamp) / (double)Stopwatch.Frequency;
-        if (seconds < 0.2) return;   // тик пришёл слишком рано — числа были бы шумом
+        if (seconds < 0.2) return;
 
         var frames = Services.Engine.FrameCounters;
-        // Захват или энкодер пересоздан (смена разрешения) — его счётчики начались с нуля,
-        // разница вышла бы отрицательной. Этот тик пропускаем, отсчёт заново.
         if (frames.Accepted < _prevFrames.Accepted || frames.Encoded < _prevFrames.Encoded ||
             frames.Dropped < _prevFrames.Dropped || frames.Duplicated < _prevFrames.Duplicated)
         {
@@ -346,76 +408,96 @@ public partial class SystemPage : PageBase
             return;
         }
 
-        // Один снимок процесса на тик: и время процессора, и память берём из него,
-        // чтобы числа в плитках относились к одному и тому же моменту.
-        var process = Process.GetCurrentProcess();
+        using var process = Process.GetCurrentProcess();
         var cpu = process.TotalProcessorTime;
-        var s = Services.Settings.Current;
-
         double capture = (frames.Accepted - _prevFrames.Accepted) / seconds;
         double encoded = (frames.Encoded - _prevFrames.Encoded) / seconds;
         long dropped = frames.Dropped - _prevFrames.Dropped;
         long duplicated = frames.Duplicated - _prevFrames.Duplicated;
-
-        // Доля одного ядра была бы бессмысленной на 12 потоках: делим на все.
         double cpuPercent = Math.Max(0, (cpu - _prevCpu).TotalSeconds / seconds / Environment.ProcessorCount * 100);
-
         _prevFrames = frames;
         _prevCpu = cpu;
         _prevStamp = stamp;
 
-        double target = Math.Max(1, s.Fps);
-
-        // Дубликаты — не ошибка: на статичной картинке система новых кадров не даёт,
-        // и конвейер повторяет последний, чтобы поток остался ровным.
         Show(Loc.Text("Захват", "Capture"), $"{capture:0}", Loc.Text("кадр/с", "fps"),
-             duplicated > 0 ? (Loc.English ? $"of {s.Fps}, {duplicated} duplicates" : $"из {s.Fps}, повторов кадра {duplicated}") : (Loc.English ? $"of {s.Fps} requested" : $"из {s.Fps} запрошенных"),
-             capture);
-
+             Loc.English ? $"target {stream.Fps}, repeats {duplicated}" : $"цель {stream.Fps}, повторов {duplicated}", capture);
         Show(Loc.Text("Кодирование", "Encoding"), $"{encoded:0}", Loc.Text("кадр/с", "fps"),
-             dropped > 0 ? (Loc.English ? $"{dropped} dropped, overloaded" : $"потеряно {dropped}, не успевает") : Loc.Text("без потерь", "no drops"),
-             encoded, alarm: dropped > 0 || encoded < target * 0.9);
+             Loc.English ? $"queue drops {dropped}" : $"отказы очереди {dropped}", encoded,
+             alarm: dropped > 0 || FreezeStats.OutputSlow(encoded, stream.Fps));
 
-        // Рабочий набор — то же число, что показывает диспетчер задач в столбце
-        // «Память». Именно оно волнует: буфер повтора живёт в оперативной памяти,
-        // и при длинном повторе счёт идёт на гигабайты.
         long ram = process.WorkingSet64;
-        long ramTotal = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
-        Show(Loc.Text("Оперативка", "Memory"), Core.Storage.ByteSize.Format(ram), "", Loc.Text("занято приложением", "used by Aura"), ram);
-
-        long buffer = Services.Engine.BufferedBytes + Services.Engine.BufferedAudioBytes;
-        int buffered = (int)Services.Engine.BufferedDuration.TotalSeconds;
-        Show(Loc.Text("Буфер", "Buffer"), Core.Storage.ByteSize.Format(buffer), "",
-             (Loc.English ? $"in memory, {Clock(buffered)} of {Clock(s.ReplayLengthSeconds)}" : $"в памяти, {Clock(buffered)} из {Clock(s.ReplayLengthSeconds)}"), buffer);
-
+        Show(Loc.Text("Оперативка", "Memory"), Core.Storage.ByteSize.Format(ram), "",
+             Loc.Text("рабочий набор Aura", "Aura working set"), ram);
         Show(Loc.Text("Процессор", "CPU"), cpuPercent.ToString("0.#", Loc.Culture), "%",
-             (Loc.English ? $"of {Environment.ProcessorCount} threads" : $"от всех {Environment.ProcessorCount} потоков"), cpuPercent);
+             Loc.Text("процесс Aura", "Aura process"), cpuPercent);
+        var buffer = Services.Engine.CurrentStorage;
+        Show(Loc.Text("Буфер видео", "Video buffer"),
+             buffer.Enabled ? Core.Storage.ByteSize.Format(buffer.VideoBytes) : "—", "",
+             SystemMetricsText.Storage(buffer), buffer.Enabled ? buffer.VideoBytes : -1);
 
-        if (_gpuSpec is not null && Services.Engine.VideoMemory is { } vram)
-            _gpuSpec.Text = (Loc.English ? $"{_gpuSpecBase}, recording uses {vram.UsedMb} MB" : $"{_gpuSpecBase}, запись занимает {vram.UsedMb} МБ");
+        PipelineDetails.Text = SystemMetricsText.PipelineDetails(stream, frames.Dropped);
+        BufferDetails.Text = SystemMetricsText.BufferDetails(buffer);
+        BufferDetails.Visibility = buffer.Enabled ? Visibility.Visible : Visibility.Collapsed;
+        var hosts = new List<string>(2);
+        if (stream.CaptureHostPid is int capturePid) hosts.Add(ReadHost("DDA", capturePid, stamp));
+        if (stream.EncoderHostPid is int encoderPid) hosts.Add(ReadHost("NVENC", encoderPid, stamp));
+        HostDetails.Text = string.Join(Environment.NewLine, hosts);
+        HostDetails.Visibility = hosts.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        LoadDetails.Visibility = Visibility.Visible;
     }
 
-    private static string Clock(int seconds) => $"{seconds / 60}:{seconds % 60:00}";
 
     // ---------------- Драйвер ----------------
 
-    private async void CheckDriver_Click(object sender, RoutedEventArgs e)
-    {
-        var gpu = _info is null ? null : MainGpu(_info);
-        if (gpu is null) return;
+    private async void CheckDriver_Click(object sender, RoutedEventArgs e) =>
+        await CheckDriverAsync(Services.Nvidia, () => DisplayedGpu(Services.Engine.CurrentVideo));
 
+    private void ResetDriverState()
+    {
+        _driverRequest?.Cancel();
+        _driverRequest = null;
+        _driver = null;
+        DriverButton.IsEnabled = true;
+        DriverStatus.Text = DriverPillText.Text = "";
+        DriverPill.Visibility = DownloadDriverButton.Visibility = Visibility.Collapsed;
+    }
+
+    internal async Task CheckDriverAsync(NvidiaDriverService service, Func<GpuInfo?> activeGpu)
+    {
+        ResetDriverState();
+        var gpu = activeGpu();
+        if (gpu is null)
+        {
+            DriverStatus.Text = Loc.Text("Не удалось определить видеокарту. Повторите проверку позже.",
+                "Could not identify the GPU. Try again later.");
+            return;
+        }
+
+        using var request = _driverRequest = new CancellationTokenSource();
         DriverButton.IsEnabled = false;
         DriverStatus.Text = Loc.Text("Смотрю на сайте NVIDIA…", "Checking NVIDIA…");
         try
         {
-            _driver = await Services.Nvidia.CheckAsync(gpu);
+            var result = await service.CheckAsync(gpu, request.Token);
+            if (request.IsCancellationRequested) return;
+            if (gpu != activeGpu()) { ResetDriverState(); return; }
+            _driver = result.Driver;
             if (_driver is null)
             {
-                DriverStatus.Text = Loc.Text("Проверка доступна только для видеокарт NVIDIA", "Driver checks require an NVIDIA GPU");
+                DriverStatus.Text = result.Issue switch
+                {
+                    DriverCheckIssue.UnsupportedAdapter => Loc.Text("Проверка доступна только для видеокарт NVIDIA", "Driver checks require an NVIDIA GPU"),
+                    DriverCheckIssue.ModelNotFound => Loc.Text("Модели нет в списке NVIDIA.", "GPU model not found in the NVIDIA list."),
+                    DriverCheckIssue.InstalledVersionUnknown => Loc.Text("Не удалось определить версию установленного драйвера.", "Could not read the installed driver version."),
+                    DriverCheckIssue.NoCompatibleDriver => Loc.Text("Для этой карты и версии Windows драйверов не найдено.", "No compatible driver found for this GPU and Windows version."),
+                    DriverCheckIssue.Network => Loc.Text("Сервис проверки драйверов недоступен. Проверьте подключение к сети.", "Cannot reach the driver service. Check the network connection."),
+                    DriverCheckIssue.Timeout => Loc.Text("Сервис не ответил вовремя. Повторите проверку позже.", "The driver check timed out. Try again later."),
+                    _ => Loc.Text("Сервис проверки драйверов вернул некорректный ответ.", "The driver service returned an invalid response.")
+                };
             }
             else if (_driver.UpdateAvailable)
             {
-                DriverStatus.Text = (Loc.English ? $"New version available · {_driver.LatestVersion}" : $"Есть новее: {_driver.LatestVersion}");
+                DriverStatus.Text = Loc.English ? $"New version available · {_driver.LatestVersion}" : $"Есть новее: {_driver.LatestVersion}";
                 DownloadDriverButton.Visibility = Visibility.Visible;
                 ShowDriverPill(Loc.Text("Есть обновление", "Update available"), "OrangeBrush");
             }
@@ -425,8 +507,20 @@ public partial class SystemPage : PageBase
                 ShowDriverPill(Loc.Text("Установлен свежий драйвер", "Driver is up to date"), "AccentTxBrush");
             }
         }
-        catch (Exception ex) { DriverStatus.Text = Loc.Text("Не удалось проверить: ", "Check failed · ") + ex.Message; }
-        finally { DriverButton.IsEnabled = true; }
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { return; }
+        catch (Exception ex)
+        {
+            Log.Warn("Driver", $"Проверка: {ex.Message}");
+            if (!request.IsCancellationRequested) DriverStatus.Text = Loc.Text("Не удалось проверить: ", "Check failed · ") + ex.Message;
+        }
+        finally
+        {
+            if (_driverRequest == request)
+            {
+                _driverRequest = null;
+                DriverButton.IsEnabled = true;
+            }
+        }
     }
 
     private void ShowDriverPill(string text, string brush)

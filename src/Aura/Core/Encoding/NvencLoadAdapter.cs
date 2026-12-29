@@ -81,33 +81,28 @@ internal sealed class LatencyHistogram
 }
 
 /// <summary>
-/// Стоп-кадры: сколько картинка в записи на самом деле стояла.
-///
-/// Время в файле идёт по ровной сетке 1/fps, и там, где настоящего кадра не было,
-/// стоит повтор прошлого. ffprobe такой файл считает идеальным, а человек видит
-/// замершую игру. Поэтому считаем промежутки между НАСТОЯЩИМИ кадрами, дошедшими
-/// до энкодера, и разбираем причину:
-/// • «захват» — новых кадров не было вовсе (завис захват или на экране ничего не
-///   менялось: статичный рабочий стол и меню тоже сюда);
-/// • «конвейер» — кадры были, но потерялись по дороге (очередь энкодера, опоздание).
+/// Интервалы между реальными входами кодировщика. Счётчики относятся к очереди,
+/// а не к содержимому файла. Отсутствие нового изображения допустимо на статичной сцене.
 /// </summary>
+
 internal sealed class FreezeStats
 {
     private readonly object _sync = new();
     private long _lastRealTicks = -1;
-    private long _lastLost;
+    private long _lastQueue, _lastSkipped, _lastLate;
+    public static bool OutputSlow(double encodedFps, int targetFps) =>
+        targetFps > 0 && encodedFps < targetFps * .75;
 
     public long Frames, RealFrames, Duplicates;
     public int Over50, Over100, Over250;
-    public int PipelineFreezes;          // из них с потерей кадров по дороге
+    public int PipelineFreezes;          // при наличии давления очереди или опоздания
     public double LongestMs, FrozenMs;
     public string LongestCause = "";
 
-    /// <summary>Кадр пошёл в энкодер. lostSoFar — счётчик потерянных настоящих кадров.</summary>
-    /// <returns>Длина стоп-кадра, который закрыл этот кадр, мс (0 — его не было) и чья вина.</returns>
-    public (double GapMs, bool Pipeline) Add(long ticks, bool duplicate, long lostSoFar, double frameMs)
+    public (double GapMs, string Cause) Add(long ticks, bool duplicate, long queueDrops, double frameMs,
+                                               long skippedBeforeConvert = 0, long late = 0)
     {
-        (double, bool) freeze = default;
+        (double, string) freeze = (0, "");
         lock (_sync)
         {
             Frames++;
@@ -116,23 +111,34 @@ internal sealed class FreezeStats
             if (_lastRealTicks >= 0)
             {
                 double gap = (ticks - _lastRealTicks) / 10_000.0;
-                if (gap > 50)
+                // При 15 к/с нормальны интервалы 66,67 мс. Допуск в полслота
+                // исключает также округление дробной длительности до целых ticks.
+                if (gap > Math.Max(50, frameMs * 1.5))
                 {
-                    bool pipeline = lostSoFar > _lastLost;
+                    bool blocked = skippedBeforeConvert > _lastSkipped;
+                    bool lost = queueDrops > _lastQueue;
+                    bool tardy = late > _lastLate;
+                    string cause = blocked ? "очередь занята до преобразования"
+                        : lost ? "отказ при постановке в очередь"
+                        : tardy ? "опоздание к слоту"
+                        : "нет нового входа, причина не установлена";
                     Over50++;
                     if (gap > 100) Over100++;
                     if (gap > 250) Over250++;
-                    if (pipeline) PipelineFreezes++;
+                    if (blocked || lost || tardy) PipelineFreezes++;
                     FrozenMs += gap - frameMs;
-                    if (gap > LongestMs) { LongestMs = gap; LongestCause = pipeline ? "конвейер" : "захват"; }
-                    freeze = (gap, pipeline);
+                    if (gap > LongestMs) { LongestMs = gap; LongestCause = cause; }
+                    freeze = (gap, cause);
                 }
             }
             _lastRealTicks = ticks;
-            _lastLost = lostSoFar;
+            _lastQueue = queueDrops;
+            _lastSkipped = skippedBeforeConvert;
+            _lastLate = late;
         }
         return freeze;
     }
+
 
     public FreezeStats TakeAndReset()
     {
@@ -159,9 +165,9 @@ internal sealed class FreezeStats
     }
 
     public override string ToString() =>
-        $"стоп-кадров >50 мс {Over50} (>100: {Over100}, >250: {Over250}, из них по вине конвейера {PipelineFreezes}), " +
+        $"длинных интервалов на входе >50 мс {Over50} (>100: {Over100}, >250: {Over250}, с очередью или опозданием {PipelineFreezes}), " +
         $"самый долгий {LongestMs:F0} мс{(LongestCause.Length > 0 ? $" ({LongestCause})" : "")}, " +
-        $"всего стояло {FrozenMs / 1000:F1} с, настоящих кадров {RealFrames} из {Frames} " +
+        $"сверх штатного интервала {FrozenMs / 1000:F1} с, настоящих кадров {RealFrames} из {Frames} " +
         $"({(Frames == 0 ? 0 : RealFrames * 100.0 / Frames):F0}%)";
 }
 
@@ -194,16 +200,33 @@ internal sealed class NvencLoadAdapter
     private readonly List<(string Name, int Multipass, bool Aq)> _levels = [];
     private long _nextCheckMs = WindowMs;
     private long _lastCheckMs;
-    private long _lastEncoded, _lastSubmitted, _lastDropped;
+    private long _lastEncoded, _lastSubmitted, _lastDropped, _lastDeferred;
     private int _calm;
     private int _recoveryNeeded = RecoveryWindows;
     private int _sinceRecovery = int.MaxValue;
     private bool _softPrevious;
 
-    public int Level { get; private set; }
+    private volatile int _level;
+    private volatile bool _disabled;
+    public int Level => _level;
     public int MaxLevel => _levels.Count - 1;
     public string LevelName => _levels[Level].Name;
-    public (int Multipass, bool Aq) Current => (_levels[Level].Multipass, _levels[Level].Aq);
+    public (int Multipass, bool Aq) Current => SettingsFor(Level);
+    public (int Multipass, bool Aq) SettingsFor(int level)
+    {
+        var settings = _levels[level];
+        return (settings.Multipass, settings.Aq);
+    }
+
+    // Пейсер предлагает ступень, поток отправки подтверждает после ответа NVENC.
+    // Пока есть запрос, пейсер не трогает состояние адаптации.
+    public void Confirm(int level)
+    {
+        if (level < Level) _sinceRecovery = 0;
+        _level = level;
+    }
+
+    public void Disable() => _disabled = true;
 
     public NvencLoadAdapter(int fps, int baseMultipass, bool baseAq)
     {
@@ -214,10 +237,10 @@ internal sealed class NvencLoadAdapter
     }
 
     /// <summary>Есть ли что снимать: при старте без второго прохода и AQ адаптации нет.</summary>
-    public bool CanAdapt => _levels.Count > 1;
+    public bool CanAdapt => _levels.Count > 1 && !_disabled;
 
     /// <summary>
-    /// Раз в окно решает, менять ли ступень. Возвращает новую ступень или null.
+    /// Раз в окно решает, менять ли ступень. Возвращает предложение или null, не меняет подтверждённую ступень.
     ///
     /// Судим по пропускной способности, а не по задержке выхода: с B-кадрами кадр
     /// законно выходит через 30–50 мс, это буферизация, а не перегруз. Перегруз —
@@ -226,7 +249,7 @@ internal sealed class NvencLoadAdapter
     /// сам вызов отправки подвисает (p99 дольше 25 мс).
     /// </summary>
     public int? Tick(long nowMs, long encoded, long submitted, long dropped, double submitP99Ms,
-                     double maxPendingAgeMs, int queueGrowth, out string reason)
+                     double maxPendingAgeMs, int queueGrowth, out string reason, long deferred = 0)
     {
         reason = "";
         if (nowMs < _nextCheckMs) return null;
@@ -235,7 +258,8 @@ internal sealed class NvencLoadAdapter
         _nextCheckMs = nowMs + WindowMs;
 
         long dEncoded = encoded - _lastEncoded, dSubmitted = submitted - _lastSubmitted, dDropped = dropped - _lastDropped;
-        _lastEncoded = encoded; _lastSubmitted = submitted; _lastDropped = dropped;
+        long dDeferred = deferred - _lastDeferred;
+        _lastEncoded = encoded; _lastSubmitted = submitted; _lastDropped = dropped; _lastDeferred = deferred;
         if (!CanAdapt) return null;
 
         double target = _fps * elapsedSeconds;
@@ -250,12 +274,12 @@ internal sealed class NvencLoadAdapter
         // такой пик в одном окне при 60 из 60 кадров и нулевых потерях снимал AQ
         // на минуту трижды за десять минут. Мягкий признак считается, только если
         // повторился два окна подряд.
-        bool strong = dDropped > 0 || queueGrowth >= 5 || maxPendingAgeMs > 500 ||
+        bool strong = dDropped > 0 || dDeferred >= Math.Max(3, target * .05) || queueGrowth >= 5 || maxPendingAgeMs > 500 ||
                       (fed && (behind || submitP99Ms > 150));
         bool soft = maxPendingAgeMs > 100 || (fed && submitP99Ms > 25);
         bool overloaded = strong || (soft && _softPrevious);
         _softPrevious = soft;
-        bool calm = fed && dEncoded >= target * 0.95 && !behind &&
+        bool calm = dDeferred == 0 && fed && dEncoded >= target * 0.95 && !behind &&
                     submitP99Ms < 8 && maxPendingAgeMs < 50 && queueGrowth <= 1;
         if (_sinceRecovery < int.MaxValue) _sinceRecovery++;
 
@@ -266,11 +290,10 @@ internal sealed class NvencLoadAdapter
                 _recoveryNeeded = Math.Min(_recoveryNeeded * 2, MaxRecoveryWindows);
             _sinceRecovery = int.MaxValue;
             if (Level >= MaxLevel) return null;
-            Level++;
             reason = $"энкодер не успевает: закодировано {dEncoded / elapsedSeconds:F0} из {_fps} кадр/с, " +
-                     $"потеряно {dDropped}, отправка p99 {submitP99Ms:F1} мс, самый старый кадр в очереди " +
+                     $"потеряно {dDropped}, отложено {dDeferred}, отправка p99 {submitP99Ms:F1} мс, самый старый кадр в очереди " +
                      $"{maxPendingAgeMs:F0} мс, рост очереди {queueGrowth}";
-            return Level;
+            return Level + 1;
         }
 
         if (!calm) { _calm = 0; return null; }
@@ -282,9 +305,7 @@ internal sealed class NvencLoadAdapter
         }
         if (++_calm < _recoveryNeeded) return null;
         _calm = 0;
-        Level--;
-        _sinceRecovery = 0;
         reason = $"нагрузка спала {_recoveryNeeded * WindowMs / 1000} с";
-        return Level;
+        return Level - 1;
     }
 }

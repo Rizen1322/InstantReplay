@@ -296,6 +296,8 @@ internal sealed partial class NvencSession : INvencSession
         20 => "GENERIC", 21 => "INCOMPATIBLE_CLIENT_KEY", 22 => "UNIMPLEMENTED", 23 => "RESOURCE_REGISTER_FAILED",
         24 => "RESOURCE_NOT_REGISTERED", 25 => "RESOURCE_NOT_MAPPED", 26 => "NEED_MORE_OUTPUT",
         1000 => "регистрация текстуры не удалась",
+        1001 => "NVENC не освободил вход или выход",
+        2003 => "в хосте нет свободного входа NVENC",
         _ => status.ToString()
     };
 
@@ -345,9 +347,8 @@ internal sealed partial class NvencSession : INvencSession
             return (new ArraySegment<byte>(_output, 0, size), pts, type);
         }
         if (result == 0 || result == -2) return null;
-        // Выход пропущен (нет памяти под кадр или ошибка блокировки). Прослойка уже
-        // сняла отображение входа и перешла к следующему; вызывающему нужно снять
-        // метку времени этого кадра и решить, жива ли сессия.
+        // Выход пропущен. При ошибке LockBitstream вход остаётся в прослойке
+        // до уничтожения сессии, а метку времени снимет вызывающий.
         if (result == -1)
         {
             LastSkipFatal = true;

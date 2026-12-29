@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.IO.MemoryMappedFiles;
 using Aura.Core.Logging;
 using Aura.Core.Capture.Host;
 using Vortice.Direct3D;
@@ -7,6 +6,12 @@ using Vortice.Direct3D11;
 using Vortice.DXGI;
 
 namespace Aura.Core.Capture;
+
+internal interface ICaptureSlotFence
+{
+    void WaitChildFence(long published);
+    void ReleaseSlot(int slot);
+}
 
 /// <summary>
 /// Захват монитора через дочерний процесс <c>Aura.exe --capture-host</c>.
@@ -32,6 +37,7 @@ internal sealed class RemoteDesktopDuplicationSource : IScreenCapture
     private volatile bool _running;
     private volatile bool _failed;
     private volatile bool _stuck;
+    private TaskCompletionSource? _frameLoopExit;
     private long _generation;
     private long _framesReceived;
     private long _framesAccepted;
@@ -48,7 +54,10 @@ internal sealed class RemoteDesktopDuplicationSource : IScreenCapture
     public long FramesReceived => Interlocked.Read(ref _framesReceived);
     public long FramesAccepted => Interlocked.Read(ref _framesAccepted);
     public long InvalidCursorShapes => 0;
-    public bool StopCompleted => _stuck is false && (_session is null || _session.ChildExited);
+    internal int? HostProcessId => _session?.ChildProcessId;
+    public Task? PendingStop { get; private set; }
+    public bool StopCompleted => (!_stuck || PendingStop?.IsCompletedSuccessfully == true) &&
+                                 (_session is null || _session.ChildExited);
     public event Action<CapturedSurface>? FrameArrived;
     public event Action<CaptureFailure>? Failed;
 
@@ -64,30 +73,28 @@ internal sealed class RemoteDesktopDuplicationSource : IScreenCapture
                 _device = null;
                 _context = null;
             }
+            else throw new RemoteCaptureHostUnavailableException("прежний сеанс захвата не остановлен");
         }
-        if (RemoteCaptureFailureBudget.HasUnretiredWorker)
-            throw new RemoteCaptureHostUnavailableException(
-                "предыдущий воркер захвата не завершился даже после принудительного завершения");
-        if (RemoteCaptureFailureBudget.Exhausted)
-            throw new RemoteCaptureHostUnavailableException(
-                $"воркер захвата не поднимается после {RemoteCaptureFailureBudget.ConsecutiveFailures} попыток");
+        RemoteCaptureFailureBudget.ThrowIfUnavailable();
         if (targetFps <= 0) targetFps = 60;
         string identity = _requestedMonitorIdentity ?? MonitorLayout.IdentityFor(monitorIndex);
         _generation = generation;
-            try
-            {
-                _session = CaptureHostSession.Start(identity, targetFps, captureCursor, generation);
-            }
-            catch (Exception ex)
-            {
-                RemoteCaptureFailureBudget.NoteFailure();
-                Log.Error("Capture", $"Изолированный захват не поднялся ({ex.Message}); " +
-                                     $"неудач подряд {RemoteCaptureFailureBudget.ConsecutiveFailures}");
-                if (RemoteCaptureFailureBudget.Exhausted)
-                    throw new RemoteCaptureHostUnavailableException(
-                        $"воркер захвата не поднимается после {RemoteCaptureFailureBudget.MaxConsecutiveFailures} попыток");
-                throw;
-            }
+        _failed = false;
+        try
+        {
+            _session = CaptureHostSession.Start(identity, targetFps, captureCursor, generation);
+        }
+        catch (Exception ex)
+        {
+            // Лишь переданный через RequireReady код относится к DDA. Например,
+            // отказ доступа при создании IPC не связан со сменой рабочего стола.
+            RemoteCaptureFailureBudget.NoteFailure(hresult:
+                ex is System.Runtime.InteropServices.COMException ? ex.HResult : 0);
+            Log.Error("Capture", $"Изолированный захват не поднялся ({ex.Message}); " +
+                                 $"неудач подряд {RemoteCaptureFailureBudget.ConsecutiveFailures}");
+            RemoteCaptureFailureBudget.ThrowIfUnavailable();
+            throw;
+        }
         _device = _session.Device;
         _context = _session.Context;
         Width = _session.Width;
@@ -101,6 +108,7 @@ internal sealed class RemoteDesktopDuplicationSource : IScreenCapture
         if (_session is null) throw new InvalidOperationException("Изолированный DDA не подготовлен");
         if (_running) throw new InvalidOperationException("Изолированный DDA уже запущен");
         _stopEvent = new EventWaitHandle(false, EventResetMode.AutoReset);
+        _frameLoopExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _running = true;
         _frameThread = new Thread(FrameLoop)
         {
@@ -113,7 +121,17 @@ internal sealed class RemoteDesktopDuplicationSource : IScreenCapture
 
     private void FrameLoop()
     {
-        using var stop = _stopEvent;
+        try { FrameLoopCore(); }
+        catch (Exception ex)
+        {
+            if (_running) ReportFrameError(ex);
+        }
+        finally { _frameLoopExit?.TrySetResult(); }
+    }
+
+    private void FrameLoopCore()
+    {
+        var stop = _stopEvent; // Владелец события закрывает его в Stop после Join.
         if (stop is null) return;
         var watchdog = new DdaProgressWatchdog(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(2.5),
             requiredConfirmations: 2, qpcFrequency: Stopwatch.Frequency);
@@ -121,7 +139,7 @@ internal sealed class RemoteDesktopDuplicationSource : IScreenCapture
         bool progressLogged = false;
         while (_running && _session is not null)
         {
-            if (_session.ChildExited)
+            if (_session.ChildExited || _session.Failed)
             {
                 HandleHostGone();
                 return;
@@ -192,7 +210,6 @@ internal sealed class RemoteDesktopDuplicationSource : IScreenCapture
 
         // GPU-очередь Aura ждёт, пока воркер закончит копию в слот, и только затем
         // копирует его брокером/энкодером. Порядок команд — в одной очереди.
-        _session.WaitChildFence(published);
         var surface = new CapturedSurface(
             _session.SlotTexture(slot),
             timestamp,
@@ -200,6 +217,18 @@ internal sealed class RemoteDesktopDuplicationSource : IScreenCapture
             wire.ToUpdate(shape),
             CaptureSurfaceScope.Monitor,
             TargetRevision: 0);
+        bool delivered = DeliverSlot(_session, slot, published, surface);
+        if (!_failed) _session.MarkProcessed(slot, best);
+        return delivered;
+    }
+
+    // Владеем слотом только после успешного Wait. При отвалившемся
+    // устройстве не подтверждаем освобождение и не переиспользуем слот.
+    internal bool DeliverSlot(ICaptureSlotFence fence, int slot, long published, CapturedSurface surface)
+    {
+        if (_failed) return false;
+        try { fence.WaitChildFence(published); }
+        catch (Exception ex) { ReportFrameError(ex); return false; }
         Interlocked.Increment(ref _framesReceived);
         bool delivered = false;
         try
@@ -219,17 +248,22 @@ internal sealed class RemoteDesktopDuplicationSource : IScreenCapture
         {
             Log.Error("Capture", $"Обработчик удалённого кадра упал: {ex}");
         }
-        finally
+        if (_failed) return false;
+        try { fence.ReleaseSlot(slot); }
+        catch (Exception ex) { ReportFrameError(ex); return false; }
+        if (delivered)
         {
-            _session.MarkProcessed(slot, best);
-            _session.ReleaseSlot(slot);
-            if (delivered)
-            {
-                long accepted = Interlocked.Increment(ref _framesAccepted);
-                RemoteCaptureFailureBudget.NoteHealthy(accepted);
-            }
+            long accepted = Interlocked.Increment(ref _framesAccepted);
+            RemoteCaptureFailureBudget.NoteHealthy(accepted);
         }
         return delivered;
+    }
+
+    private void ReportFrameError(Exception error)
+    {
+        var kind = DeviceLoss.IsDeviceLost(error)
+            ? CaptureFailureKind.DeviceLost : CaptureFailureKind.BackendUnavailable;
+        ReportFailure(kind, $"Сбой передачи кадра DDA: {error.Message}", error);
     }
 
     private void HandleHostGone()
@@ -237,35 +271,55 @@ internal sealed class RemoteDesktopDuplicationSource : IScreenCapture
         if (_failed) return;
         CaptureFailureKind kind = _session?.ReadFailureKind() ?? CaptureFailureKind.BackendUnavailable;
         string reason = _session?.StateText() ?? "воркер захвата завершился";
-        Fail(kind, reason);
+        int hr = _session?.ReadFailureHResult() ?? 0;
+        if (hr < 0) ReportFailure(kind, reason, new System.Runtime.InteropServices.COMException(reason, hr));
+        else Fail(kind, reason);
     }
 
-    private void Fail(CaptureFailureKind kind, string reason)
+    private void Fail(CaptureFailureKind kind, string reason) =>
+        ReportFailure(kind, reason, new InvalidOperationException(reason));
+
+    private void ReportFailure(CaptureFailureKind kind, string reason, Exception error)
     {
         if (_failed) return;
         _failed = true;
         _running = false;
-        RemoteCaptureFailureBudget.NoteFailure();
+        RemoteCaptureFailureBudget.NoteFailure(kind, error.HResult);
         Log.Error("Capture", $"Изолированный захват отказал ({kind}): {reason}; " +
                              $"неудач подряд {RemoteCaptureFailureBudget.ConsecutiveFailures}");
-        try { _session?.RequestStop(); } catch { }
-        Failed?.Invoke(new CaptureFailure(kind,
-            new InvalidOperationException(reason), reason, _generation));
+        try { _session?.RequestStop(); }
+        catch (Exception ex) { Log.Warn("Capture", $"Не передана остановка после отказа DDA: {ex.Message}"); }
+        try { Failed?.Invoke(new CaptureFailure(kind, error, reason, _generation)); }
+        catch (Exception ex) { Log.Error("Capture", $"Ошибка обработчика отказа DDA: {ex}"); }
     }
 
     public void Stop()
     {
+        if (_stuck && !StopCompleted) return;
+        _stuck = false;
+        PendingStop = null;
+        var clock = Stopwatch.StartNew();
+        int RemainingMs() => (int)Math.Max(0, CaptureHostPolicy.GracefulStopMs - clock.ElapsedMilliseconds);
         _running = false;
-        try { _stopEvent?.Set(); } catch { }
+        try { _stopEvent?.Set(); }
+        catch (Exception ex) { Log.Warn("Capture", $"Не передан сигнал остановки чтения DDA: {ex.Message}"); }
+        _session?.RequestStop();
         var thread = _frameThread;
         _frameThread = null;
-        bool threadStopped = thread is null || thread.Join(6000);
+        bool threadStopped = thread is null || (thread.ThreadState & System.Threading.ThreadState.Unstarted) != 0 ||
+                             thread.Join(RemainingMs());
+        if (threadStopped)
+        {
+            _stopEvent?.Dispose();
+            _stopEvent = null;
+        }
         if (!threadStopped)
         {
-            Log.Warn("Capture", "Поток удалённого захвата не завершился за 6 секунд");
+            Log.Warn("Capture", "Поток удалённого захвата не завершился в срок");
             _stuck = true;
         }
-        bool exited = _session?.StopHost(TimeSpan.FromSeconds(6), TimeSpan.FromSeconds(3)) ?? true;
+        bool exited = _session?.StopHost(TimeSpan.FromMilliseconds(RemainingMs()),
+            TimeSpan.FromMilliseconds(CaptureHostPolicy.ForcedExitMs)) ?? true;
         if (!exited)
         {
             Log.Error("Capture", "Воркер изолированного захвата не вышел за отведённое время — " +
@@ -273,6 +327,12 @@ internal sealed class RemoteDesktopDuplicationSource : IScreenCapture
             _stuck = true;
             RemoteCaptureFailureBudget.NoteUnretiredWorker();
             RemoteCaptureFailureBudget.NoteFailure();
+        }
+        if (_stuck)
+        {
+            Task? threadExit = threadStopped ? Task.CompletedTask : _frameLoopExit?.Task;
+            if (threadExit is not null)
+                PendingStop = exited ? threadExit : Task.WhenAll(threadExit, _session!.WaitForExitAsync());
         }
     }
 
@@ -297,187 +357,115 @@ internal sealed class RemoteDesktopDuplicationSource : IScreenCapture
 /// на устройстве Aura разделяемые текстуры и два fence. Создаёт и открывает всё
 /// ровно один раз; на кадр — только чтение метаданных и GPU-операции.
 /// </summary>
-internal sealed class CaptureHostSession : IDisposable
+internal sealed class CaptureHostSession : IDisposable, ICaptureSlotFence
 {
-    private readonly MemoryMappedFile _mapping;
-    private readonly CaptureHostControl _control;
-    private readonly EventWaitHandle _ready, _attach, _frame, _stop;
-    private readonly Process _process;
-    private readonly IntPtr _processHandle;
+    private readonly CaptureHostChannel _channel;
+    private CaptureHostControl _control => _channel.Control;
+    private Process _process = null!;
     private readonly ID3D11Texture2D[] _slots = new ID3D11Texture2D[CaptureHostProtocol.SlotCount];
-    private readonly long[] _lastProcessed = { -1, -1, -1 };
-    private readonly long[] _releasedFence = new long[CaptureHostProtocol.SlotCount];
-    private readonly ID3D11Device1 _device1;
-    private readonly ID3D11Device5 _device5;
+    // Ноль означает, что слот ещё не публиковался. Последовательность общая для всех слотов.
+    private readonly long[] _lastProcessed = new long[CaptureHostProtocol.SlotCount];
     private ID3D11Fence? _childFence;
     private ID3D11Fence? _parentFence;
-    /// <summary>Начальное значение parent-fence — 1: столько родитель пишет в ReleasedFence слотов.</summary>
     private long _releaseValue = 1;
-    private bool _disposed;
+    private int _disposed;
 
-    public ID3D11Device Device { get; }
-    public ID3D11DeviceContext Context { get; }
-    public ID3D11DeviceContext4 Context4 { get; }
-    public EventWaitHandle FrameEvent => _frame;
-    public int ChildProcessId => _process.Id;
-    public long AdapterLuid { get; }
-    public int Width { get; }
-    public int Height { get; }
-    public bool ChildExited { get { try { return _process.HasExited; } catch { return true; } } }
+    public ID3D11Device Device { get; private set; } = null!;
+    public ID3D11DeviceContext Context { get; private set; } = null!;
+    public ID3D11DeviceContext4 Context4 { get; private set; } = null!;
+    public EventWaitHandle FrameEvent => _channel.Frame;
+    public int ChildProcessId { get; private set; }
+    public long AdapterLuid { get; private set; }
+    public int Width { get; private set; }
+    public int Height { get; private set; }
+    public bool ChildExited => _process.HasExited;
+    public bool Failed => _channel.State == CaptureHostState.Failed;
+    public Task WaitForExitAsync() => _process.WaitForExitAsync();
 
-    private CaptureHostSession(MemoryMappedFile mapping, CaptureHostControl control,
-        EventWaitHandle ready, EventWaitHandle attach, EventWaitHandle frame, EventWaitHandle stop,
-        Process process, IntPtr processHandle,
-        ID3D11Device device, ID3D11DeviceContext context, ID3D11DeviceContext4 context4,
-        ID3D11Device1 device1, ID3D11Device5 device5,
-        long adapterLuid, int width, int height)
-    {
-        _mapping = mapping;
-        _control = control;
-        _ready = ready;
-        _attach = attach;
-        _frame = frame;
-        _stop = stop;
-        _process = process;
-        _processHandle = processHandle;
-        Device = device;
-        Context = context;
-        Context4 = context4;
-        _device1 = device1;
-        _device5 = device5;
-        AdapterLuid = adapterLuid;
-        Width = width;
-        Height = height;
-    }
+    private CaptureHostSession(CaptureHostChannel channel) => _channel = channel;
 
     public static CaptureHostSession Start(string monitorIdentity, int targetFps, bool captureCursor, long generation)
     {
-        string session = CaptureHostSessionNames.CreateSessionName();
-        MemoryMappedFile? mapping = null;
-        MemoryMappedViewAccessor? view = null;
-        CaptureHostControl? control = null;
-        EventWaitHandle? ready = null, attach = null, frame = null, stop = null;
-        Process? process = null;
-        IntPtr processHandle = IntPtr.Zero;
-        ID3D11Device? device = null;
-        ID3D11DeviceContext? context = null;
-        ID3D11DeviceContext4? context4 = null;
-        ID3D11Device1? device1 = null;
-        ID3D11Device5? device5 = null;
-        var openedHandles = new List<IntPtr>();
+        string name = CaptureHostSessionNames.CreateSessionName();
+        var session = new CaptureHostSession(CaptureHostChannel.Create(name));
         try
         {
-            mapping = MemoryMappedFile.CreateNew(CaptureHostSessionNames.Mapping(session), CaptureHostProtocol.MappingBytes);
-            view = mapping.CreateViewAccessor(0, 0, MemoryMappedFileAccess.ReadWrite);
-            control = new CaptureHostControl(view);
-            control.WriteInt(CaptureHostProtocol.OffMagic, CaptureHostProtocol.Magic);
-            control.WriteInt(CaptureHostProtocol.OffVersion, CaptureHostProtocol.Version);
-            control.WriteInt(CaptureHostProtocol.OffState, (int)CaptureHostState.Starting);
-            control.WriteUtf16(CaptureHostProtocol.OffMonitorIdentity,
-                CaptureHostProtocol.MonitorIdentityBytes, monitorIdentity);
-            control.WriteInt(CaptureHostProtocol.OffTargetFps, targetFps);
-            control.WriteInt(CaptureHostProtocol.OffCaptureCursor, captureCursor ? 1 : 0);
-            control.WriteLong(CaptureHostProtocol.OffGeneration, generation);
-            control.WriteInt(CaptureHostProtocol.OffParentPid, Environment.ProcessId);
-
-            ready = new EventWaitHandle(false, EventResetMode.AutoReset, CaptureHostSessionNames.Ready(session));
-            attach = new EventWaitHandle(false, EventResetMode.AutoReset, CaptureHostSessionNames.Attach(session));
-            frame = new EventWaitHandle(false, EventResetMode.AutoReset, CaptureHostSessionNames.Frame(session));
-            stop = new EventWaitHandle(false, EventResetMode.AutoReset, CaptureHostSessionNames.Stop(session));
-
-            string exe = Environment.ProcessPath ??
-                         throw new InvalidOperationException("путь к exe не определён");
-            var psi = new ProcessStartInfo(exe)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = AppContext.BaseDirectory
-            };
-            psi.ArgumentList.Add("--capture-host");
-            psi.ArgumentList.Add(session);
-            process = Process.Start(psi) ?? throw new InvalidOperationException("воркер не запустился");
-            processHandle = process.Handle;
-            Log.Info("Capture", $"Воркер изолированного захвата запущен, PID {process.Id}");
-
-            bool readySignaled = false;
-            var readyDeadline = Stopwatch.StartNew();
-            while (readyDeadline.Elapsed < TimeSpan.FromSeconds(20))
-            {
-                if (ready.WaitOne(100)) { readySignaled = true; break; }
-                if (process.HasExited) break;
-            }
-            if (!readySignaled || process.HasExited)
-                throw new RemoteCaptureHostUnavailableException("воркер не инициализировался за 20 секунд");
-            if (control.ReadInt(CaptureHostProtocol.OffState) < (int)CaptureHostState.Ready)
-                throw new RemoteCaptureHostUnavailableException("воркер не сообщил о готовности");
-            int width = control.ReadInt(CaptureHostProtocol.OffWidth);
-            int height = control.ReadInt(CaptureHostProtocol.OffHeight);
-            long adapterLuid = control.ReadLong(CaptureHostProtocol.OffAdapterLuid);
-            if (width <= 0 || height <= 0)
-                throw new RemoteCaptureHostUnavailableException("воркер вернул недопустимый размер кадра");
-
-            (device, context) = CreateDeviceForLuid(adapterLuid);
-            using (var mt = device.QueryInterface<ID3D11Multithread>()) mt.SetMultithreadProtected(true);
-            device1 = device.QueryInterface<ID3D11Device1>();
-            device5 = device.QueryInterface<ID3D11Device5>();
-            context4 = context.QueryInterface<ID3D11DeviceContext4>();
-
-            var slots = new ID3D11Texture2D[CaptureHostProtocol.SlotCount];
-            for (int i = 0; i < slots.Length; i++)
-            {
-                long childHandle = control.ReadLong(CaptureHostProtocol.OffRingHandleBase + i * sizeof(long));
-                IntPtr duplicate = DuplicateFromChild(processHandle, childHandle);
-                openedHandles.Add(duplicate);
-                slots[i] = device1.OpenSharedResource1<ID3D11Texture2D>(duplicate);
-                if (slots[i].Description.Width != width || slots[i].Description.Height != height)
-                    throw new InvalidOperationException("Размер разделяемой текстуры воркера не совпал с заявленным");
-            }
-            long childFenceHandle = control.ReadLong(CaptureHostProtocol.OffChildFenceHandle);
-            IntPtr childFenceDuplicate = DuplicateFromChild(processHandle, childFenceHandle);
-            openedHandles.Add(childFenceDuplicate);
-            var childFence = device5.OpenSharedFence(childFenceDuplicate);
-            // Хендлы нужны были только для открытия: сами ресурсы и fence держат
-            // ссылку, поэтому дубликаты сразу закрываем и не копим их на кадр.
-            foreach (var handle in openedHandles) CaptureHostNative.CloseHandle(handle);
-            openedHandles.Clear();
-
-            var parentFence = device5.CreateFence(1, FenceFlags.Shared);
-            IntPtr parentFenceShared = parentFence.CreateSharedHandle(null, null!);
-            IntPtr parentFenceForChild = DuplicateIntoChild(processHandle, parentFenceShared);
-            CaptureHostNative.CloseHandle(parentFenceShared);
-            for (int i = 0; i < CaptureHostProtocol.SlotCount; i++)
-                control.WriteSlotLong(i, CaptureHostProtocol.SlotOffReleasedFence, 1);
-            control.WriteLong(CaptureHostProtocol.OffParentFenceChildHandle, (long)parentFenceForChild);
-            control.WriteInt(CaptureHostProtocol.OffState, (int)CaptureHostState.Running);
-            attach.Set();
-
-            var result = new CaptureHostSession(mapping, control, ready, attach, frame, stop,
-                process, processHandle, device, context, context4, device1, device5, adapterLuid, width, height);
-            result._childFence = childFence;
-            result._parentFence = parentFence;
-            for (int i = 0; i < slots.Length; i++) result._slots[i] = slots[i];
-            return result;
+            session._channel.Initialize(monitorIdentity, targetFps, captureCursor, generation);
+            session.LaunchWorker(name);
+            session.WaitForReady();
+            session.AttachGpuResources();
+            return session;
         }
         catch
         {
-            foreach (var handle in openedHandles) CaptureHostNative.CloseHandle(handle);
-            try { if (process is not null && !process.HasExited) process.Kill(); } catch { }
-            try { stop?.Set(); } catch { }
-            device5?.Dispose();
-            device1?.Dispose();
-            context4?.Dispose();
-            context?.Dispose();
-            device?.Dispose();
-            stop?.Dispose();
-            frame?.Dispose();
-            attach?.Dispose();
-            ready?.Dispose();
-            process?.Dispose();
-            control?.Dispose();
-            view?.Dispose();
-            mapping?.Dispose();
+            // Каждый полученный объект уже принадлежит сессии, в том числе
+            // несколько открытых слотов при отказе посередине кольца.
+            session.Dispose();
             throw;
         }
+    }
+
+    private void LaunchWorker(string name)
+    {
+        string exe = Environment.ProcessPath ?? throw new InvalidOperationException("путь к exe не определён");
+        var psi = new ProcessStartInfo(exe)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = AppContext.BaseDirectory
+        };
+        psi.ArgumentList.Add("--capture-host");
+        psi.ArgumentList.Add(name);
+        _process = Process.Start(psi) ?? throw new InvalidOperationException("воркер не запустился");
+        ChildProcessId = _process.Id;
+        Log.Info("Capture", $"Воркер изолированного захвата запущен, PID {ChildProcessId}");
+    }
+
+    private void WaitForReady()
+    {
+        bool signaled = false;
+        var elapsed = Stopwatch.StartNew();
+        while (elapsed.Elapsed < TimeSpan.FromSeconds(20))
+        {
+            if (_channel.Ready.WaitOne(100)) { signaled = true; break; }
+            if (_process.HasExited) break;
+        }
+        CaptureHostPolicy.RequireReady(_channel.State, signaled, _process.HasExited, ReadFailureHResult());
+        Width = _control.ReadInt(CaptureHostProtocol.OffWidth);
+        Height = _control.ReadInt(CaptureHostProtocol.OffHeight);
+        AdapterLuid = _control.ReadLong(CaptureHostProtocol.OffAdapterLuid);
+        if (Width <= 0 || Height <= 0)
+            throw new InvalidOperationException("Воркер вернул недопустимый размер кадра");
+    }
+
+    private void AttachGpuResources()
+    {
+        (Device, Context) = CreateDeviceForLuid(AdapterLuid);
+        using (var mt = Device.QueryInterface<ID3D11Multithread>()) mt.SetMultithreadProtected(true);
+        using var device1 = Device.QueryInterface<ID3D11Device1>();
+        using var device5 = Device.QueryInterface<ID3D11Device5>();
+        Context4 = Context.QueryInterface<ID3D11DeviceContext4>();
+
+        nint process = _process.Handle;
+        for (int i = 0; i < _slots.Length; i++)
+        {
+            long handle = _control.ReadLong(CaptureHostProtocol.OffRingHandleBase + i * sizeof(long));
+            nint duplicate = DuplicateFromChild(process, handle);
+            try { _slots[i] = device1.OpenSharedResource1<ID3D11Texture2D>(duplicate); }
+            finally { CaptureHostNative.CloseSharedHandle(duplicate); }
+            var desc = _slots[i].Description;
+            if (desc.Width != Width || desc.Height != Height || desc.Format != Format.B8G8R8A8_UNorm)
+                throw new InvalidOperationException($"Формат разделяемой текстуры воркера в слоте {i} не совпал с заявленным");
+        }
+
+        nint childFence = DuplicateFromChild(process, _control.ReadLong(CaptureHostProtocol.OffChildFenceHandle));
+        try { _childFence = device5.OpenSharedFence(childFence); }
+        finally { CaptureHostNative.CloseSharedHandle(childFence); }
+
+        _parentFence = device5.CreateFence(1, FenceFlags.Shared);
+        nint localHandle = _parentFence.CreateSharedHandle(null, null!);
+        try { _channel.PublishAttachment(DuplicateIntoChild(process, localHandle)); }
+        finally { CaptureHostNative.CloseSharedHandle(localHandle); }
     }
 
     private static IntPtr DuplicateFromChild(IntPtr childProcess, long childHandle) =>
@@ -497,8 +485,11 @@ internal sealed class CaptureHostSession : IDisposable
     private static (ID3D11Device, ID3D11DeviceContext) CreateDeviceForLuid(long luid)
     {
         using IDXGIFactory1 factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
-        for (uint a = 0; factory.EnumAdapters1(a, out IDXGIAdapter1 adapter).Success; a++)
+        for (uint a = 0; ; a++)
         {
+            var next = factory.EnumAdapters1(a, out IDXGIAdapter1 adapter);
+            if (next == Vortice.DXGI.ResultCode.NotFound) break;
+            next.CheckError();
             using (adapter)
             {
                 if (adapter.Description.Luid != luid) continue;
@@ -509,7 +500,7 @@ internal sealed class CaptureHostSession : IDisposable
                 return (device, context);
             }
         }
-        throw new RemoteCaptureHostUnavailableException($"адаптер воркера LUID 0x{luid:X16} не найден в Aura");
+        throw new InvalidOperationException($"Адаптер воркера LUID 0x{luid:X16} не найден в Aura");
     }
 
     public ID3D11Texture2D SlotTexture(int slot) => _slots[slot];
@@ -581,8 +572,12 @@ internal sealed class CaptureHostSession : IDisposable
             (Stopwatch.GetTimestamp() - heartbeat) / (double)Stopwatch.Frequency;
     }
 
+    public int ReadFailureHResult() => _control.ReadInt(CaptureHostProtocol.OffFailureHResult);
+
     public CaptureFailureKind ReadFailureKind()
     {
+        if (_control.ReadInt(CaptureHostProtocol.OffState) != (int)CaptureHostState.Failed)
+            return CaptureFailureKind.BackendUnavailable;
         int value = _control.ReadInt(CaptureHostProtocol.OffFailureKind);
         return Enum.IsDefined(typeof(CaptureFailureKind), value)
             ? (CaptureFailureKind)value
@@ -602,14 +597,10 @@ internal sealed class CaptureHostSession : IDisposable
 
     public void RequestStop()
     {
-        try
-        {
-            // Не затираем Failed: он несёт причину для родителя.
-            if ((CaptureHostState)_control.ReadInt(CaptureHostProtocol.OffState) != CaptureHostState.Failed)
-                _control.WriteInt(CaptureHostProtocol.OffState, (int)CaptureHostState.Stopping);
-        }
-        catch { }
-        try { _stop.Set(); } catch { }
+        try { _channel.MarkStopping(); }
+        catch (Exception ex) { Log.Warn("Capture", $"Не записано состояние остановки DDA: {ex.Message}"); }
+        try { _channel.Stop.Set(); }
+        catch (Exception ex) { Log.Warn("Capture", $"Не передан сигнал остановки DDA: {ex.Message}"); }
     }
 
     /// <summary>Ограниченное ожидание выхода воркера; не вышедший убивается и ожидается ещё раз.</summary>
@@ -618,40 +609,43 @@ internal sealed class CaptureHostSession : IDisposable
         RequestStop();
         bool exited;
         try { exited = _process.WaitForExit((int)graceful.TotalMilliseconds); }
-        catch { exited = true; }
+        catch (Exception ex) { exited = false; Log.Warn("Capture", $"Не подтверждён выход DDA: {ex.Message}"); }
         if (!exited)
         {
             Log.Warn("Capture", "Воркер захвата не вышел штатно — завершаю принудительно");
-            try { _process.Kill(); } catch { }
+            try { _process.Kill(); }
+            catch (Exception ex) { Log.Warn("Capture", $"Принудительное завершение DDA не удалось: {ex.Message}"); }
             try { exited = _process.WaitForExit((int)afterKill.TotalMilliseconds); }
-            catch { exited = true; }
+            catch (Exception ex) { exited = false; Log.Warn("Capture", $"Не подтверждена принудительная остановка DDA: {ex.Message}"); }
         }
         return exited;
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        if (!ChildExited)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (_process is not null)
         {
-            try { _process.Kill(); } catch { }
-            try { _process.WaitForExit(2000); } catch { }
+            bool exited;
+            try { exited = _process.HasExited; }
+            catch (Exception ex)
+            {
+                exited = false;
+                Log.Warn("Capture", $"Не подтверждено завершение процесса DDA: {ex.Message}");
+            }
+            if (!exited && !StopHost(TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(CaptureHostPolicy.ForcedExitMs)))
+            {
+                RemoteCaptureFailureBudget.NoteUnretiredWorker();
+                Log.Error("Capture", $"Воркер DDA {ChildProcessId} не завершился при откате запуска");
+            }
         }
         foreach (var slot in _slots) slot?.Dispose();
         _parentFence?.Dispose();
         _childFence?.Dispose();
-        _device5.Dispose();
-        _device1.Dispose();
-        Context4.Dispose();
-        Context.Dispose();
-        Device.Dispose();
-        _stop.Dispose();
-        _frame.Dispose();
-        _attach.Dispose();
-        _ready.Dispose();
-        _control.Dispose();
-        _mapping.Dispose();
-        _process.Dispose();
+        Context4?.Dispose();
+        Context?.Dispose();
+        Device?.Dispose();
+        _channel.Dispose();
+        _process?.Dispose();
     }
 }

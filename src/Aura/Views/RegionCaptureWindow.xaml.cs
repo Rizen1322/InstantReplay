@@ -49,8 +49,9 @@ public partial class RegionCaptureWindow : Window
     ];
 
     private static RegionCaptureWindow? _open;
+    internal static bool HasOpenSelection => _open is not null;
     private static int _launching;
-    private static byte[]? _pixels;
+    private static readonly ScreenshotScratch Scratch = new();
 
     /// <summary>Когда закрылся прошлый оверлей (Stopwatch); 0 — ещё не открывался.</summary>
     private static long _closedAt;
@@ -210,12 +211,10 @@ public partial class RegionCaptureWindow : Window
                     await Task.Delay(ReopenSettleMs - sinceClose);
             }
 
-            // Буфер кадра переживает закрытие оверлея: 14 МБ на 2560×1440, и выделять их
-            // заново на каждое нажатие клавиши незачем. Оверлей всегда один (см. _open),
-            // так что делить буфер не с кем.
+            // Повторное использование только для близких по времени выделений.
             var (bgra, width, height) = await ScreenshotService.CapturePixelsAsync(
-                monitorIndex, cursor, live, _pixels);
-            _pixels = bgra;
+                monitorIndex, cursor, live, Scratch.Take(Environment.TickCount64));
+            Scratch.Return(bgra, Environment.TickCount64);
 
             // Bgr32, а не Bgra32: альфа в кадре захвата недостоверна (рабочий стол отдаёт
             // её нулями), и картинка становится прозрачной. Обычный скриншот по той же
@@ -867,6 +866,14 @@ public partial class RegionCaptureWindow : Window
         if (tool != InkTool.None && !_hasSelection) return;
         CommitCaption();
         _tool = _tool == tool ? InkTool.None : tool;
+        if (_tool == InkTool.Blur && !EnsureBlurred())
+        {
+            _tool = InkTool.None;
+            BlurBtn.IsEnabled = false;
+            Failed?.Invoke(new InvalidOperationException(Loc.Text(
+                "Пикселизация недоступна. Закройте личные данные перед сохранением.",
+                "Pixelation is unavailable. Cover private information before exporting.")));
+        }
 
         PencilBtn.IsChecked = _tool == InkTool.Pencil;
         ArrowBtn.IsChecked = _tool == InkTool.Arrow;
@@ -875,10 +882,6 @@ public partial class RegionCaptureWindow : Window
         TextBtn.IsChecked = _tool == InkTool.Text;
         EyedropperBtn.IsChecked = _tool == InkTool.Eyedropper;
         EraserBtn.IsChecked = _tool == InkTool.Eraser;
-
-        // Размытая копия готовится один раз и только если её попросили: это полный
-        // проход по кадру, платить за него тем, кто размытием не пользуется, незачем.
-        if (_tool == InkTool.Blur) EnsureBlurred();
 
         // Пипетке затемнение мешает: она про НАСТОЯЩИЙ цвет кадра, а поверх него
         // лежит полупрозрачная чёрная заливка. Снимаем её на время выбора и
@@ -978,14 +981,14 @@ public partial class RegionCaptureWindow : Window
     /// клетку) и увеличение обратно ближайшим соседом, чтобы клетки остались
     /// квадратами, а не расплылись.
     /// </summary>
-    private void EnsureBlurred()
+    private bool EnsureBlurred()
     {
-        if (Ink.Blurred is not null) return;
+        if (Ink.Blurred is not null) return true;
 
         try
         {
             double width = Root.ActualWidth, height = Root.ActualHeight;
-            if (width <= 0 || height <= 0) return;
+            if (width <= 0 || height <= 0) return false;
 
             double factorX = _shot.PixelWidth / width;
             double factorY = _shot.PixelHeight / height;
@@ -1008,8 +1011,13 @@ public partial class RegionCaptureWindow : Window
             bitmap.Render(image);
             bitmap.Freeze();
             Ink.Blurred = bitmap;
+            return true;
         }
-        catch (Exception ex) { Log.Warn("Screenshot", $"Пикселизация недоступна: {ex.Message}"); }
+        catch (Exception ex)
+        {
+            Log.Warn("Screenshot", $"Пикселизация недоступна: {ex.Message}");
+            return false;
+        }
     }
 
     // ---------------- Подпись ----------------
@@ -1180,6 +1188,8 @@ public partial class RegionCaptureWindow : Window
         if (!_hasSelection) return;
         _finishing = true;
 
+        using var saving = App.Installation.TryBeginWrite();
+        if (saving is null) { Close(); return; }
         try
         {
             // Кадр собираем здесь — он требует потока интерфейса, — а вот кодирование
@@ -1206,34 +1216,23 @@ public partial class RegionCaptureWindow : Window
             }
 
             string folder = _screenshotFolder;
-            bool copied = copy;
-            _ = Task.Run(() =>
+            Close();
+            string file = await Task.Run(() => ScreenshotFiles.SaveAsync(folder, stream =>
             {
-                try
-                {
-                    // Имя ищется по фактическому содержимому папки на каждый снимок
-                    string file = ScreenshotService.NextFilePath(folder);
-
-                    var encoder = new PngBitmapEncoder();
-                    encoder.Frames.Add(BitmapFrame.Create(image));
-                    using (var stream = File.Create(file)) encoder.Save(stream);
-
-                    Log.Info("Screenshot", $"Область сохранена: {file} ({image.PixelWidth}x{image.PixelHeight})");
-                    Saved?.Invoke(file, copied);
-                }
-                catch (Exception ex)
-                {
-                    Log.Error("Screenshot", ex);
-                    Failed?.Invoke(ex);
-                }
-            });
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(image));
+                encoder.Save(stream);
+                return Task.CompletedTask;
+            }));
+            Log.Info("Screenshot", $"Область сохранена: {file} ({image.PixelWidth}x{image.PixelHeight})");
+            Saved?.Invoke(file, copy);
         }
         catch (Exception ex)
         {
             Log.Error("Screenshot", ex);
             Failed?.Invoke(ex);
         }
-        Close();
+        if (IsVisible) Close();
     }
 
     /// <summary>Файл (null — только буфер) и признак копирования. Уведомления показывает App.</summary>
@@ -1247,6 +1246,10 @@ public partial class RegionCaptureWindow : Window
     /// </summary>
     private BitmapSource RenderSelection()
     {
+        if (Ink.NeedsBlurred && Ink.Blurred is null)
+            throw new InvalidOperationException(Loc.Text(
+                "Пикселизация не применена. Снимок не сохранён и не скопирован.",
+                "Pixelation failed. The image was neither saved nor copied."));
         double factorX = _shot.PixelWidth / Math.Max(1, Root.ActualWidth);
         double factorY = _shot.PixelHeight / Math.Max(1, Root.ActualHeight);
         int width = Math.Max(1, (int)Math.Round(_selection.Width * factorX));

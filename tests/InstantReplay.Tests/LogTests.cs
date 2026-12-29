@@ -21,6 +21,101 @@ namespace InstantReplay.Tests;
 public class LogTests
 {
     [Fact]
+    public void Shutdown_flushes_nine_trailing_repeats_to_the_original_session_only()
+    {
+        string first = NewLogDir(), next = NewLogDir();
+        const string message = "warning before exit";
+        try
+        {
+            Log.Init(first);
+            for (int i = 0; i < 10; i++) Log.Warn("Counting", message);
+            Log.Shutdown();
+            Log.Init(next);
+            Log.Warn("Counting", "fresh session");
+            Log.Shutdown();
+
+            string[] oldLines = Directory.GetFiles(first, "app-*.log").SelectMany(File.ReadLines).ToArray();
+            Assert.Single(oldLines, line => line.Contains(message));
+            Assert.Single(oldLines, line => line.Contains("то же сообщение ещё 9 раз"));
+            string newText = string.Join("\n", Directory.GetFiles(next, "app-*.log").SelectMany(File.ReadLines));
+            Assert.Contains("fresh session", newText);
+            Assert.DoesNotContain(message, newText);
+            Assert.DoesNotContain("то же сообщение", newText);
+        }
+        finally
+        {
+            Log.Shutdown();
+            if (Directory.Exists(first)) Directory.Delete(first, true);
+            if (Directory.Exists(next)) Directory.Delete(next, true);
+        }
+    }
+
+    [Fact]
+    public void Rotation_preserves_unrelated_logs_and_other_sessions()
+    {
+        string dir = NewLogDir();
+        Directory.CreateDirectory(dir);
+        string[] paths = ["app-2000-01-01.log", "app-2000-01-01-123.log",
+            "app-2000-01-01-project.log", "app-2000-01-01-dev.log"];
+        foreach (string name in paths)
+        {
+            var path = Path.Combine(dir, name);
+            File.WriteAllText(path, "fixture");
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-10));
+        }
+        try { Log.Init(dir); }
+        finally { Log.Shutdown(); }
+        Assert.All(paths.Take(2), name => Assert.False(File.Exists(Path.Combine(dir, name))));
+        Assert.All(paths.Skip(2), name => Assert.Equal("fixture", File.ReadAllText(Path.Combine(dir, name))));
+    }
+
+    [Fact]
+    public void Shutdown_has_one_deadline_and_a_stalled_flush_cannot_close_the_next_log()
+    {
+        using var flushing = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        using var closed = new ManualResetEventSlim();
+        long before = Log.Timeouts;
+        try
+        {
+            Log.Init(NewLogDir(), "", _ => new BlockedFlush(flushing, resume, closed));
+            Assert.True(flushing.Wait(5000));
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            Log.Shutdown();
+            Assert.InRange(elapsed.ElapsedMilliseconds, 1000, 1999);
+            Assert.Equal(before + 1, Log.Timeouts);
+            var dir = NewLogDir();
+            Log.Init(dir);
+            Log.Info("Test", "previous session still blocked");
+            string path = Path.Combine(dir, $"app-{DateTime.Now:yyyy-MM-dd}.log");
+            Assert.True(WaitForText(path, "previous session still blocked"));
+            resume.Set();
+            Assert.True(closed.Wait(5000));
+            Log.Info("Test", "next session stays open");
+            Log.Shutdown();
+            Assert.Contains("next session stays open", ReadShared(path));
+        }
+        finally { resume.Set(); }
+    }
+
+    private sealed class BlockedFlush(ManualResetEventSlim flushing, ManualResetEventSlim resume,
+        ManualResetEventSlim closed) : MemoryStream
+    {
+        public override void Flush()
+        {
+            flushing.Set();
+            if (!resume.Wait(10000)) throw new TimeoutException();
+            base.Flush();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            closed.Set();
+        }
+    }
+
+    [Fact]
     public void FatalПопадаетВФайлПокаПишетФоновыйПоток()
     {
         string dir = NewLogDir();
@@ -119,7 +214,7 @@ public class LogTests
         var deadline = DateTime.UtcNow.AddSeconds(5);
         while (DateTime.UtcNow < deadline)
         {
-            if (ReadShared(path).Contains(needle, StringComparison.Ordinal)) return true;
+            if (File.Exists(path) && ReadShared(path).Contains(needle, StringComparison.Ordinal)) return true;
             Thread.Sleep(20);
         }
         return false;

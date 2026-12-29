@@ -20,6 +20,7 @@ public static class GpuResourceLedger
 
     private static readonly object s_sync = new();
     private static readonly List<Item> s_items = [];
+    private static long s_untracked;
 
     /// <summary>Записать текстуру за владельцем и вернуть её же.</summary>
     public static ID3D11Texture2D Track(ID3D11Texture2D texture, string owner)
@@ -31,7 +32,11 @@ public static class GpuResourceLedger
             Add(new Item(new WeakReference<ComObject>(texture), owner, false, bytes,
                          $"{d.Width}x{d.Height} {d.Format}"));
         }
-        catch { }
+        catch (Exception ex)
+        {
+            if (Interlocked.Increment(ref s_untracked) == 1)
+                Logging.Log.Warn("GPU", $"Не определён размер текстуры {owner}: {ex.Message}");
+        }
         return texture;
     }
 
@@ -84,7 +89,8 @@ public static class GpuResourceLedger
             .GroupBy(i => (i.Owner, i.Shape))
             .OrderByDescending(g => g.Sum(i => i.Bytes))
             .Select(g => $"{g.Key.Owner} {g.Count()}×{g.Key.Shape} = {Mb(g.Sum(i => i.Bytes))}"));
-        return $"устройств D3D11 {devices} ({deviceOwners}); текстур {textures.Count} ≈ {Mb(total)}" +
+        long missing = Interlocked.Exchange(ref s_untracked, 0);
+        return (missing > 0 ? $"без оценки {missing} текстур, " : "") + $"устройств D3D11 {devices} ({deviceOwners}); текстур {textures.Count} ≈ {Mb(total)}" +
                (groups.Length > 0 ? $": {groups}" : "");
     }
 

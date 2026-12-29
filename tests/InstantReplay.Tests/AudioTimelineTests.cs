@@ -387,6 +387,40 @@ public class AudioTimelineTests
         Assert.False(AudioCaptureHealth.IsFormatProperty(Guid.NewGuid(), 0));
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(479)]
+    [InlineData(480)]
+    public void Partial_reads_count_each_missing_frame_once_per_channel_and_reset(int missing)
+    {
+        const int frames = 480;
+        var line = new AudioTimeline(0, 2);
+        // Пять секунд постоянного сигнала. В кольце осталось четыре.
+        var signal = Enumerable.Repeat(0.25f, AudioTimeline.Rate * 5 * 2).ToArray();
+        line.Push(signal, signal.Length / 2, AudioTimeline.Rate, 0, false);
+        var block = new float[frames * 2];
+        long end = line.WritePosition;
+        line.Read(end - frames + missing, block, frames);
+        Assert.Equal(2 * missing, block.Count(x => x == 0));
+        Assert.Equal((missing == frames ? 1L : 0L, 0L, (long)missing, 0L), line.TakeReadStatistics());
+        line.Read(end - AudioTimeline.CapacityFrames - missing, block, frames);
+        Assert.Equal(2 * missing, block.Count(x => x == 0));
+        Assert.Equal((0L, missing == frames ? 1L : 0L, 0L, (long)missing), line.TakeReadStatistics());
+        Assert.Equal((0L, 0L, 0L, 0L), line.TakeReadStatistics());
+    }
+
+    [Fact]
+    public void Received_digital_silence_inside_the_window_is_not_a_miss()
+    {
+        var line = new AudioTimeline(0, 1);
+        line.Push(new float[2048], 2048, AudioTimeline.Rate, 0, false);
+        float[] block = Enumerable.Repeat(1f, 480).ToArray();
+        line.Read(line.WritePosition - block.Length, block, block.Length);
+        Assert.All(block, value => Assert.Equal(0f, value));
+        Assert.Equal((0L, 0L, 0L, 0L), line.TakeReadStatistics());
+    }
+
     [Fact]
     public void Audio_timeline_tracks_late_and_evicted_read_misses()
     {

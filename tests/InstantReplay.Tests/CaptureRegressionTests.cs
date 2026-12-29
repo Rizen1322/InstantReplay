@@ -31,21 +31,17 @@ public sealed class CaptureRegressionTests
     }
 
     [Fact]
-    public void PacerMayFillWhenMftIsAlreadyWaitingForAFrame()
+    public void PacerCanSupplyAWaitingEncoderEvenIfNoFramesAreQueued()
     {
-        Assert.False(EncoderPacingPolicy.IsBehind(
-            requestsPerSecond: 0,
-            targetFps: 60,
-            inputRequestWaitingForFrame: true));
+        Assert.Equal(EncoderQueueAdmission.Append,
+            EncoderQueueAdmissionPolicy.Decide(true, 0, 1, -1));
     }
 
     [Fact]
-    public void PacerStopsFillingWhenMftRequestRateIsActuallyLow()
+    public void PacerStopsFillingWhenTheOnlySlotContainsARealFrame()
     {
-        Assert.True(EncoderPacingPolicy.IsBehind(
-            requestsPerSecond: 20,
-            targetFps: 60,
-            inputRequestWaitingForFrame: false));
+        Assert.Equal(EncoderQueueAdmission.RejectDuplicate,
+            EncoderQueueAdmissionPolicy.Decide(true, 1, 1, -1));
     }
 
     [Fact]

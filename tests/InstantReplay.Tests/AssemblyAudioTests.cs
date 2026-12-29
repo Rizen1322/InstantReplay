@@ -85,6 +85,36 @@ public sealed class AssemblyAudioTests
     }
 
     [Fact]
+    public void Relinked_events_follow_all_owner_moves_and_undo_but_detached_events_remain_absolute()
+    {
+        var a = new VideoSegment("a.mp4", TimeSpan.Zero, TimeSpan.FromSeconds(4));
+        var detached = AssemblyAudio.Unlink(Part, 4, 2);
+        var b = detached with { AudioLinked = true };
+        var original = new[] { a, b };
+        var shorter = VideoTimeline.Trim(a, false, -2, 4, 30);
+        static double At(params VideoSegment[] items) =>
+            AssemblyAudio.Sounds(items, _ => 2).First(s => s.Detached).Position.TotalSeconds;
+        Assert.Equal(4, At(original));
+        Assert.Equal(2, At(shorter, b));
+        Assert.Equal(0, At(b));
+        Assert.Equal(0, At(b, a));
+        Assert.Equal(4, At(original));
+        Assert.Equal(5, At(shorter, b with { Gap = TimeSpan.FromSeconds(3) }));
+        Assert.Equal(4, At(shorter, detached));
+        var relinkedAtTwo = AssemblyAudio.Relink(detached, 2);
+        Assert.Equal(4, At(shorter, relinkedAtTwo));
+        Assert.Equal(6, At(a, relinkedAtTwo));
+        Assert.Equal(6, At(AssemblyAudio.Unlink(relinkedAtTwo, 4, 2)));
+        var (left, right) = AssemblyAudio.SplitVideo(b, TimeSpan.FromSeconds(4), 2);
+        var split = AssemblyAudio.Sounds([shorter, left, right], _ => 2).Where(s => s.Detached && s.Track == 0);
+        Assert.Equal(new[] { 2d, 4d }, split.Select(s => s.Position.TotalSeconds));
+        var moved = VideoTimeline.PlanMove([shorter, b], 1, -2, 0, 30, true, [], 0).Parts;
+        Assert.Equal(0, At(moved));
+        // Same source path, different clip identity. Transferred audio remains independent.
+        Assert.Equal(4, At(b with { Id = Guid.NewGuid() }));
+    }
+
+    [Fact]
     public void Splitting_unlinked_video_does_not_duplicate_or_cut_its_audio()
     {
         var detached = AssemblyAudio.Unlink(Part, 0, 2);

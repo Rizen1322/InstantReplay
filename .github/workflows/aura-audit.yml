@@ -1,14 +1,12 @@
 name: Aura branch checks
 on:
-  push:
-    branches: [audit/aura-capture-performance]
-    paths:
-      - 'src/**'
-      - 'tests/**'
-      - '.github/workflows/aura-audit.yml'
-      # Historical results only. Changes to source, fixtures or scripts always run the suite.
-      - '!tests/ReplaySoak.SelfCheck/RESULTS.md'
-      - '!tests/ReplaySoak.SelfCheck/minute-samples.csv'
+  workflow_dispatch:
+    inputs:
+      hour:
+        description: Час записи в реальном времени и проверка каждого MP4
+        type: boolean
+        default: false
+  # Extended hardware and soak scenarios run on demand. ci.yml covers pushes to main.
 permissions:
   contents: read
 
@@ -158,3 +156,40 @@ jobs:
           if ($sample.pid -ne $PID -or [long]$sample.rss_bytes -le 0 -or [int]$sample.handles -le 0) { throw 'Missing process counters.' }
           Write-Host 'PASS: Windows process counters on synthetic runner'
           dotnet build tests/ReplaySoak.SelfCheck -c Release --nologo
+
+  recording-hour:
+    if: github.event_name == 'workflow_dispatch' && inputs.hour
+    runs-on: windows-latest
+    timeout-minutes: 105
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Реальный час на синтетическом потоке без чтения рабочего стола и устройств
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg.exe -ErrorAction SilentlyContinue) -or !(Get-Command ffprobe.exe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE) { throw 'Cannot install FFmpeg' }
+          }
+          $root = Join-Path $env:RUNNER_TEMP ("Aura-Hour-" + [guid]::NewGuid().ToString("N"))
+          $check = "tests/ReplaySoak.SelfCheck"
+          python -B "$check/verify.py" --make "$root"
+          if ($LASTEXITCODE) { throw 'Cannot prepare input media' }
+          dotnet run --project "$check" -c Release -- "$root" 3600
+          if ($LASTEXITCODE) { throw 'Recording failed' }
+          $output = Get-ChildItem -LiteralPath $root -Directory -Filter 'soak-*'
+          python -B "$check/verify.py" --check "$($output.FullName)" --seconds 3600 --decode-each --minutes "$env:RUNNER_TEMP/minutes.csv"
+          if ($LASTEXITCODE) { throw 'MP4 verification failed' }
+          Write-Host 'SKIP physical encoders. Use VideoEncoder.SelfCheck without --synthetic on a GPU host.'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recording-hour-metrics
+          path: ${{ runner.temp }}/minutes.csv
+          if-no-files-found: error

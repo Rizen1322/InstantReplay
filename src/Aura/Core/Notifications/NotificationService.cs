@@ -22,8 +22,7 @@ public sealed class NotificationService(SettingsManager settings, UiDispatcher d
 {
     private ToastWindow? _window;
 
-    /// <summary>Кадр для превью берётся у работающего захвата; выключен — превью не будет.</summary>
-    public Capture.LiveFrameProvider? PreviewSource { get; set; }
+    private readonly ToastSequence _sequence = new();
 
     /// <summary>
     /// Без окон и звуков: самопроверки отладочной копии идут, пока человек может
@@ -33,31 +32,18 @@ public sealed class NotificationService(SettingsManager settings, UiDispatcher d
 
     /// <summary>Разовое уведомление: заголовок, необязательная вторая строка и кнопка быстрого действия.</summary>
     public void Show(NotificationKind kind, string message, string? detail = null,
-                     string? actionLabel = null, Action? actionCallback = null)
+        string? actionLabel = null, Action? actionCallback = null, string? thumbnailPath = null)
     {
         if (Muted) return;
         var s = settings.Current;
-        // Скриншот без звука: его делают часто и посреди игры, щелчок на каждый
-        // только мешает. Звук остаётся у сохранения повтора и записи.
-        if (kind is NotificationKind.Saved)
-            NotificationSounds.Play(s.SaveSound, s.CustomSaveSoundPath);
+        if (kind == NotificationKind.Saved) NotificationSounds.Play(s.SaveSound, s.CustomSaveSoundPath);
         if (!s.ShowNotifications) return;
-
         dispatcher.Enqueue(() =>
         {
-            if (kind == NotificationKind.Info && actionCallback is null && _window?.HasActiveAction == true)
-                return;
-
+            if (kind == NotificationKind.Info && actionCallback is null && _window?.HasActiveAction == true) return;
             var (icon, tint) = Look(kind);
-            Window().ShowToast(
-                // Второй строки по умолчанию нет: у включения повтора и старта записи
-                // заголовок самодостаточен, а подпись вроде «идёт запись в файл» только
-                // дробила карточку. Без неё заголовок крупнее и стоит по центру
-                // (см. ToastWindow.ApplyTitleLayout).
-                new ToastContent(message, detail ?? "", icon, tint,
-                                 WantsThumbnail: kind is NotificationKind.Saved or NotificationKind.Screenshot,
-                                 ActionLabel: actionLabel, ActionCallback: actionCallback),
-                s.NotificationPosition, s.NotificationDurationSeconds, Thumbnail);
+            Present(_sequence.Show(new ToastContent(message, detail ?? "", icon, tint,
+                ActionLabel: actionLabel, ActionCallback: actionCallback, ThumbnailPath: thumbnailPath)));
         });
     }
 
@@ -67,26 +53,18 @@ public sealed class NotificationService(SettingsManager settings, UiDispatcher d
         var s = settings.Current;
         NotificationSounds.Play(s.SaveSound, s.CustomSaveSoundPath);
         if (!s.ShowNotifications) return;
-        dispatcher.Enqueue(async () =>
-        {
-            Library.ClipItem? item = null;
-            try { item = new Library.ClipItem(path, s.SaveRootPath); }
-            catch (Exception ex) { Logging.Log.Warn("Export", ex.Message); }
-            var content = ExportContent(item?.SizeText ?? Path.GetFileName(path), copied);
-            var window = Window();
-            window.ShowToast(content, s.NotificationPosition, s.NotificationDurationSeconds, null);
-            // Не подставляем кадр рабочего стола, даже если декодер файла недоступен.
-            if (item != null && await Library.ClipThumbnails.LoadAsync(item) == Library.ClipThumbnails.ThumbResult.Ok
-                && item.Thumbnail is { } image)
-                window.SetThumbnail(content, image);
-        });
+        dispatcher.Enqueue(() => Present(_sequence.Show(ExportContent(Path.GetFileName(path), copied) with
+        { ThumbnailPath = path }), exportCopied: copied));
     }
 
     internal static ToastContent ExportContent(string detail, bool copied)
     {
         var (icon, tint) = Look(NotificationKind.Saved);
-        return new ToastContent(Loc.Text("Готово для отправки", "Ready to share"), copied ? detail + Loc.Text(" · скопировано в буфер", " · copied") : detail, icon, tint);
+        return new ToastContent(Loc.Text("Готово для отправки", "Ready to share"), ExportDetail(detail, copied), icon, tint);
     }
+
+    private static string ExportDetail(string detail, bool copied) =>
+        copied ? detail + Loc.Text(" · скопировано в буфер", " · copied") : detail;
 
     /// <summary>Отдельное окно до конца сжатия. Сохранение повтора не заменяет кнопку отмены.</summary>
     public ToastWindow? ShowCompression(string title, Action cancel)
@@ -96,40 +74,98 @@ public sealed class NotificationService(SettingsManager settings, UiDispatcher d
         var (icon, tint) = Look(NotificationKind.Saved);
         var toast = new ToastWindow { CancelAction = cancel };
         toast.ShowToast(new ToastContent("", "", icon, tint, BusyTitle: title),
-                        s.NotificationPosition, s.NotificationDurationSeconds, null);
+            s.NotificationPosition, s.NotificationDurationSeconds);
         return toast;
     }
 
-    public void ShowSaving(string busyTitle, double maxWaitSeconds = 10)
+    public void ShowSaving(long id, string busyTitle, double maxWaitSeconds = 10)
     {
-        if (Muted) return;
-        var s = settings.Current;
-        if (!s.ShowNotifications) return;
-
-        dispatcher.Enqueue(() =>
-        {
-            var (icon, tint) = Look(NotificationKind.Saved);
-            Window().ShowToast(
-                new ToastContent(Loc.Text("Готово", "Done"), "", icon, tint, BusyTitle: busyTitle, WantsThumbnail: true,
-                                 Hint: string.IsNullOrWhiteSpace(s.HotkeySaveReplay) ? null : s.HotkeySaveReplay),
-                s.NotificationPosition, s.NotificationDurationSeconds, Thumbnail, maxWaitSeconds);
-        });
+        if (Muted || !settings.Current.ShowNotifications) return;
+        dispatcher.Enqueue(() => Present(_sequence.Begin(SavingContent(id, busyTitle)), maxWaitSeconds));
     }
 
-    /// <summary>Второй этап: файл дописан — капсула разворачивается в карточку.</summary>
-    public void CompleteSaving(string title, string? detail, string? actionLabel = null, Action? actionCallback = null)
+    internal static ToastContent SavingContent(long id, string busyTitle)
+    {
+        var (icon, tint) = Look(NotificationKind.Saved);
+        return new ToastContent(Loc.Text("Сохранение продолжается", "Still saving"), "",
+            icon, tint, BusyTitle: busyTitle, SaveId: id);
+    }
+
+    public void CompleteSaving(long id, string path, string title, string? detail, string? actionLabel = null,
+        Action? actionCallback = null)
     {
         if (Muted) return;
         var s = settings.Current;
         NotificationSounds.Play(s.SaveSound, s.CustomSaveSoundPath);
         if (!s.ShowNotifications) return;
-        dispatcher.Enqueue(() => _window?.CompleteToast(title, detail ?? "", actionLabel, actionCallback));
+        dispatcher.Enqueue(() =>
+        {
+            var (icon, tint) = Look(NotificationKind.Saved);
+            Present(_sequence.Complete(new ToastContent(title, detail ?? "", icon, tint,
+                Hint: string.IsNullOrWhiteSpace(s.HotkeySaveReplay) ? null : s.HotkeySaveReplay,
+                ActionLabel: actionLabel, ActionCallback: actionCallback, ThumbnailPath: path, SaveId: id)));
+        });
     }
 
-    private ToastWindow Window() => _window ??= new ToastWindow();
+    public void FailSaving(long id, string reason)
+    {
+        if (Muted || !settings.Current.ShowNotifications) return;
+        dispatcher.Enqueue(() =>
+        {
+            var (icon, tint) = Look(NotificationKind.Warning);
+            Present(_sequence.Complete(new ToastContent(Loc.Text("Не удалось сохранить", "Could not save"),
+                reason, icon, tint, SaveId: id)));
+        });
+    }
 
+    private void Present(ToastContent? content, double maxWaitSeconds = 10, bool? exportCopied = null)
+    {
+        if (content is null) return;
+        var s = settings.Current;
+        if (_window is null)
+        {
+            _window = new ToastWindow();
+            _window.Dismissed += old => Present(_sequence.Dismiss(old));
+        }
+        _window.ShowToast(content, s.NotificationPosition, s.NotificationDurationSeconds, maxWaitSeconds);
+        if (content.ThumbnailPath is not null) _ = LoadImageAsync(content, _window, s.SaveRootPath, exportCopied);
+    }
 
-    /// <summary>Иконка и цвет плитки под каждый повод.</summary>
+    private async Task LoadImageAsync(ToastContent content, ToastWindow window, string root, bool? exportCopied)
+    {
+        try
+        {
+            Action<string>? describe = exportCopied is bool copied
+                ? size => dispatcher.Enqueue(() => window.SetSubtitle(content, ExportDetail(size, copied)))
+                : null;
+            await _sequence.LoadThumbnailAsync(content, path => ReadThumbnailAsync(path, root, describe),
+                image => window.SetThumbnail(content, image));
+        }
+        catch (Exception ex) { Logging.Log.Warn("Notification", "Миниатюра сохранённого файла: " + ex.Message); }
+    }
+
+    internal static Task<ImageSource?> ReadThumbnailAsync(string path, string root, Action<string>? describe = null) => Task.Run(async () =>
+    {
+        var item = new Library.ClipItem(path, root);
+        describe?.Invoke(item.SizeText);
+        if (item.IsScreenshot)
+        {
+            // Снимок области читаем непосредственно из сохранённого файла.
+            // Включая случай, когда у Windows ещё нет миниатюры в кэше.
+            using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.DecodePixelWidth = 180;
+            image.StreamSource = stream;
+            image.EndInit();
+            image.Freeze();
+            return image;
+        }
+        return await Library.ClipThumbnails.LoadAsync(item).ConfigureAwait(false) == Library.ClipThumbnails.ThumbResult.Ok
+            ? (ImageSource?)item.Thumbnail : null;
+    });
+
     private static (Geometry? Icon, Brush Tint) Look(NotificationKind kind)
     {
         string icon = kind switch
@@ -155,49 +191,6 @@ public sealed class NotificationService(SettingsManager settings, UiDispatcher d
                 app?.TryFindResource(tint) as Brush ?? Brushes.Gray);
     }
 
-    /// <summary>
-    /// Кадр из работающего захвата → картинка для карточки. Пиксели уже BGRA,
-    /// поэтому кодировать ничего не нужно: BitmapSource берёт их как есть.
-    /// </summary>
-    private ImageSource? Thumbnail()
-    {
-        var source = PreviewSource;
-        if (source is null) return null;
-
-        try
-        {
-            (byte[] Bgra, int W, int H)? frame = null;
-            // Миниатюра иллюстрирует уже случившееся событие, поэтому последний
-            // готовый кадр любого возраста тут подходит: своей сессии захвата ради
-            // картинки 180 пикселей шириной поднимать незачем.
-            source((device, context, texture) =>
-                frame = Capture.ScreenshotService.ReadPixels(device, context, texture),
-                   allowStale: true);
-            if (frame is null) return null;
-
-            var (pixels, w, h) = Downscale(frame.Value.Bgra, frame.Value.W, frame.Value.H, 180);
-            var bitmap = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, pixels, w * 4);
-            bitmap.Freeze();
-            return bitmap;
-        }
-        catch { return null; }
-    }
-
-    /// <summary>Уменьшение ближайшим соседом: для плитки 62 px этого более чем достаточно.</summary>
-    private static (byte[] Pixels, int W, int H) Downscale(byte[] src, int srcW, int srcH, int maxWidth)
-    {
-        int w = Math.Min(maxWidth, srcW);
-        int h = Math.Max(1, (int)Math.Round(srcH * (w / (double)srcW)));
-        var dst = new byte[w * h * 4];
-        for (int y = 0; y < h; y++)
-        {
-            int srcRow = y * srcH / h * srcW * 4;
-            int dstRow = y * w * 4;
-            for (int x = 0; x < w; x++)
-                Buffer.BlockCopy(src, srcRow + x * srcW / w * 4, dst, dstRow + x * 4, 4);
-        }
-        return (dst, w, h);
-    }
 }
 
 /// <summary>Выполнение действия в потоке интерфейса (события конвейера приходят из фоновых).</summary>

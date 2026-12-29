@@ -1,47 +1,32 @@
 ﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.Marshalling;
 using Vortice.MediaFoundation;
 using Aura.Core.Logging;
 
 namespace Aura.Core.Encoding;
 
 /// <summary>
-/// Настройка энкодера через ICodecAPI: битрейт, GOP, режим низкой задержки,
-/// ключевой кадр по требованию, пресет качество/скорость.
-///
-/// ДВА ПУТИ ВЫЗОВА, и это не дублирование:
-///
-/// • <see cref="Set"/> — через обёртку .NET. Годится только для потока, на котором
-///   объект создан, зато принимает любой тип значения.
-/// • <see cref="SetDirect"/> — прямо по таблице методов, без обёртки, поэтому
-///   работает с ЛЮБОГО потока. Нужен для параметров на лету (ключевой кадр, пресет):
-///   их запрашивают рабочие потоки энкодера, а обёртка .NET возвращается по
-///   идентичности объекта и с чужого потока отвечает E_NOINTERFACE. В логах это
-///   годами висело как «Ключевой кадр по требованию недоступен» — то есть GOP в две
-///   секунды, на который опирается нарезка буфера, по факту не запрашивался.
+/// Единственная ссылка на ICodecAPI принадлежит VideoEncoder. Дополнительная
+/// RCW удерживает аппаратную сессию до финализации даже после закрытия MFT.
+/// И настройка при старте, и запросы рабочих потоков идут через один интерфейс.
+/// После завершения всех трёх потоков владелец вызывает Release.
 /// </summary>
-internal sealed class CodecApi
+internal sealed unsafe class CodecApi
 {
-    /// <summary>Своя ссылка на интерфейс: живёт столько же, сколько энкодер.</summary>
+    // strmif.h, ICodecAPI после IUnknown. Используем только числовые параметры.
+    private const int VtIsSupported = 3, VtGetParameterRange = 5, VtGetValue = 8, VtSetValue = 9;
+    private static readonly Guid Iid = new("901db4c7-31ce-41a2-85dc-8fa0bf41b8da");
     private IntPtr _ptr;
 
-    /// <summary>Обёртка .NET поверх той же ссылки — только для потока создания.</summary>
-    private readonly ICodecAPI _managed;
+    private CodecApi() { }
 
-    private CodecApi(IntPtr ptr, ICodecAPI managed)
-    {
-        _ptr = ptr;
-        _managed = managed;
-    }
-
-    /// <summary>Запросить интерфейс у трансформа; null — энкодер его не отдаёт.</summary>
     public static CodecApi? For(IMFTransform transform)
     {
         try
         {
-            Guid iid = typeof(ICodecAPI).GUID;
-            if (Marshal.QueryInterface(transform.NativePointer, in iid, out IntPtr ptr) < 0 || ptr == IntPtr.Zero)
-                return null;
-            return new CodecApi(ptr, (ICodecAPI)Marshal.GetObjectForIUnknown(ptr));
+            var owner = new CodecApi();
+            int hr = Marshal.QueryInterface(transform.NativePointer, in Iid, out owner._ptr);
+            return hr >= 0 && owner._ptr != IntPtr.Zero ? owner : null;
         }
         catch (Exception ex)
         {
@@ -50,126 +35,108 @@ internal sealed class CodecApi
         }
     }
 
+    private static void** Vtable(IntPtr ptr) => *(void***)ptr;
+
     public bool IsSupported(Guid api)
     {
-        try { return _managed.IsSupported(ref api) == 0; }
-        catch { return false; }
+        IntPtr ptr = Volatile.Read(ref _ptr);
+        if (ptr == IntPtr.Zero) return false;
+        var check = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, int>)Vtable(ptr)[VtIsSupported];
+        return check(ptr, &api) == 0;
     }
 
-    /// <summary>Фактический диапазон целочисленного параметра конкретного драйвера.</summary>
+    // MFT разных производителей возвращают VT_UI4 либо VT_I4 даже для
+    // одного и того же свойства. Сохраняем числовое преобразование без RCW.
+    private static uint? Number(ComVariant value) => value.VarType switch
+    {
+        VarEnum.VT_UI4 or VarEnum.VT_UINT => value.GetRawDataRef<uint>(),
+        VarEnum.VT_I4 or VarEnum.VT_INT when value.GetRawDataRef<int>() >= 0 => (uint)value.GetRawDataRef<int>(),
+        VarEnum.VT_UI2 => value.As<ushort>(),
+        VarEnum.VT_I2 when value.As<short>() >= 0 => (uint)value.As<short>(),
+        VarEnum.VT_UI1 => value.As<byte>(),
+        VarEnum.VT_I1 when value.As<sbyte>() >= 0 => (uint)value.As<sbyte>(),
+        VarEnum.VT_UI8 when value.As<ulong>() <= uint.MaxValue => (uint)value.As<ulong>(),
+        VarEnum.VT_I8 when value.As<long>() is >= 0 and <= uint.MaxValue => (uint)value.As<long>(),
+        VarEnum.VT_BOOL => value.As<bool>() ? 1u : 0u,
+        _ => null
+    };
+
     public bool TryGetUIntRange(Guid api, out uint min, out uint max)
     {
         min = max = 0;
+        IntPtr ptr = Volatile.Read(ref _ptr);
+        if (ptr == IntPtr.Zero) return false;
+        ComVariant low = default, high = default, step = default;
         try
         {
-            _managed.GetParameterRange(ref api, out object valueMin, out object valueMax, out _);
-            min = Convert.ToUInt32(valueMin);
-            max = Convert.ToUInt32(valueMax);
-            // Некоторые драйверы возвращают формально успешный 0..0, хотя после
-            // Set/Get параметр работает и принимает другое значение. Такой ответ
-            // диапазоном не считаем — иначе запросим заведомо неверный ноль.
-            return max > min;
-        }
-        catch { return false; }
-    }
-
-    /// <summary>Прочитать обратно принятое драйвером значение.</summary>
-    public bool TryReadUInt(Guid api, out uint value)
-    {
-        try
-        {
-            object? raw = Read(api);
-            if (raw is null) { value = 0; return false; }
-            value = Convert.ToUInt32(raw);
+            var range = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, ComVariant*, ComVariant*, ComVariant*, int>)
+                Vtable(ptr)[VtGetParameterRange];
+            if (range(ptr, &api, &low, &high, &step) != 0 ||
+                Number(low) is not uint lower || Number(high) is not uint upper || upper <= lower)
+                return false;
+            min = lower;
+            max = upper;
             return true;
         }
-        catch { value = 0; return false; }
-    }
-
-    /// <summary>
-    /// Задать значение через обёртку .NET.
-    ///
-    /// <paramref name="optional"/> — ключ, который часть энкодеров не поддерживает
-    /// штатно (и отвечает E_INVALIDARG). Такие пишем в лог как INF: два вечных WRN
-    /// в каждом запуске мешают искать в нём настоящие проблемы.
-    /// </summary>
-    public void Set(Guid api, object value, bool optional = false)
-    {
-        try { _managed.SetValue(ref api, ref value); }
-        catch (Exception ex)
+        finally
         {
-            if (optional) Log.Info("Encoder", $"ICodecAPI {api} не поддерживается энкодером");
-            else Log.Warn("Encoder", $"ICodecAPI {api}: {ex.Message}");
+            low.Dispose();
+            high.Dispose();
+            step.Dispose();
         }
     }
 
-    /// <summary>
-    /// Вызов ICodecAPI::SetValue напрямую через таблицу методов, без обёртки .NET —
-    /// поэтому работает с любого потока. Девятый слот таблицы: три метода IUnknown
-    /// плюс шесть объявленных выше SetValue (см. интерфейс <see cref="ICodecAPI"/>).
-    /// </summary>
-    public unsafe bool SetDirect(Guid api, uint value, out string error)
+    private uint? Read(Guid api)
     {
-        error = "";
         IntPtr ptr = Volatile.Read(ref _ptr);
-        if (ptr == IntPtr.Zero) { error = "интерфейс недоступен"; return false; }
-
+        if (ptr == IntPtr.Zero) return null;
+        ComVariant raw = default;
         try
         {
-            // VARIANT: тип в первых двух байтах, значение с восьмого (x64)
-            byte* variant = stackalloc byte[24];
-            new Span<byte>(variant, 24).Clear();
-            *(ushort*)variant = 19;              // VT_UI4
-            *(uint*)(variant + 8) = value;
-
-            var vtable = *(void***)ptr;
-            var setValue = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, void*, int>)vtable[9];
-            int hr = setValue(ptr, &api, variant);
-            if (hr >= 0) return true;
-
-            error = $"HRESULT 0x{hr:X8}";
-            return false;
+            var read = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, ComVariant*, int>)Vtable(ptr)[VtGetValue];
+            return read(ptr, &api, &raw) == 0 ? Number(raw) : null;
         }
-        catch (Exception ex)
-        {
-            error = ex.Message;
-            return false;
-        }
+        finally { raw.Dispose(); }
     }
 
-    /// <summary>
-    /// То же, что <see cref="SetDirect"/>, но значение кладётся как VT_BOOL.
-    ///
-    /// Часть ключей объявлена булевыми, и NVENC принимает AVLowLatencyMode именно
-    /// так. VT_UI4 в такой ключ уходит с ошибкой, поэтому тип здесь отдельный, а не
-    /// приведённый.
-    /// </summary>
-    public unsafe bool SetDirectBool(Guid api, bool value, out string error)
+    public bool TryReadUInt(Guid api, out uint value)
     {
-        error = "";
+        uint? result = Read(api);
+        value = result.GetValueOrDefault();
+        return result.HasValue;
+    }
+
+    public void Set(Guid api, uint value, bool optional = false)
+    {
+        if (!SetDirect(api, value, out string error)) LogUnsupported(api, optional, error);
+    }
+
+    public void Set(Guid api, bool value, bool optional = false)
+    {
+        if (!SetDirectBool(api, value, out string error)) LogUnsupported(api, optional, error);
+    }
+
+    private static void LogUnsupported(Guid api, bool optional, string error)
+    {
+        if (optional) Log.Info("Encoder", $"ICodecAPI {api} не поддерживается энкодером");
+        else Log.Warn("Encoder", $"ICodecAPI {api}: {error}");
+    }
+
+    public bool SetDirect(Guid api, uint value, out string error) =>
+        Write(api, ComVariant.Create(value), out error);
+
+    // Например, AVLowLatencyMode на NVIDIA требует VT_BOOL, а не VT_UI4.
+    public bool SetDirectBool(Guid api, bool value, out string error) =>
+        Write(api, ComVariant.Create(value), out error);
+
+    private bool Write(Guid api, ComVariant value, out string error)
+    {
         IntPtr ptr = Volatile.Read(ref _ptr);
         if (ptr == IntPtr.Zero) { error = "интерфейс недоступен"; return false; }
-
-        try
-        {
-            byte* variant = stackalloc byte[24];
-            new Span<byte>(variant, 24).Clear();
-            *(ushort*)variant = 11;                       // VT_BOOL
-            *(short*)(variant + 8) = value ? (short)-1 : (short)0;  // VARIANT_TRUE / VARIANT_FALSE
-
-            var vtable = *(void***)ptr;
-            var setValue = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, void*, int>)vtable[9];
-            int hr = setValue(ptr, &api, variant);
-            if (hr >= 0) return true;
-
-            error = $"HRESULT 0x{hr:X8}";
-            return false;
-        }
-        catch (Exception ex)
-        {
-            error = ex.Message;
-            return false;
-        }
+        var write = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, ComVariant*, int>)Vtable(ptr)[VtSetValue];
+        int hr = write(ptr, &api, &value);
+        error = hr >= 0 ? "" : $"HRESULT 0x{hr:X8}";
+        return hr >= 0;
     }
 
     /// <summary>
@@ -199,13 +166,9 @@ internal sealed class CodecApi
                 ? $"{bs / 1_000_000.0:F0} Мбит" : "по умолчанию";
             string complexity = Read(CodecApiGuids.AVEncCommonQualityVsSpeed) is uint q
                 ? q.ToString() : "не читается";
-            object? lowLatencyValue = Read(CodecApiGuids.AVLowLatencyMode);
-            string lowLatency = lowLatencyValue switch
+            string lowLatency = Read(CodecApiGuids.AVLowLatencyMode) switch
             {
-                bool value => value ? "вкл" : "выкл",
-                uint value => value != 0 ? "вкл" : "выкл",
-                int value => value != 0 ? "вкл" : "выкл",
-                _ => "не читается"
+                null => "не читается", 0 => "выкл", _ => "вкл"
             };
             string gop = Read(CodecApiGuids.AVEncMPVGOPSize) is uint g ? $"{g} кадров" : "не читается";
             string maxBitrate = Read(CodecApiGuids.AVEncCommonMaxBitRate) is uint mb
@@ -235,46 +198,11 @@ internal sealed class CodecApi
         if (no.Count > 0) Log.Info("Encoder", $"ICodecAPI НЕ поддерживает: {string.Join(", ", no)}");
     }
 
-    private object? Read(Guid guid)
-    {
-        try { _managed.GetValue(ref guid, out object value); return value; }
-        catch { return null; }
-    }
-
-    /// <summary>Отпустить ссылку. Звать только когда трансформ уже никем не используется.</summary>
     public void Release()
     {
         IntPtr ptr = Interlocked.Exchange(ref _ptr, IntPtr.Zero);
         if (ptr != IntPtr.Zero) Marshal.Release(ptr);
     }
-
-    /// <summary>
-    /// Забыть ссылку, НЕ освобождая её.
-    ///
-    /// Нужно, когда поток событий не завершился и продолжает пользоваться трансформом:
-    /// освободить интерфейс под ним — это краш при выключении. Утечка одной ссылки
-    /// безопаснее.
-    /// </summary>
-    public void Abandon() => Interlocked.Exchange(ref _ptr, IntPtr.Zero);
-}
-
-/// <summary>
-/// Ручной COM-интероп ICodecAPI: в Vortice.MediaFoundation 3.x обёртки нет.
-/// Порядок методов строго по vtable (strmif.h), объявлены только нужные + предшествующие.
-/// </summary>
-[ComImport, Guid("901db4c7-31ce-41a2-85dc-8fa0bf41b8da"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-internal interface ICodecAPI
-{
-    [PreserveSig] int IsSupported(ref Guid api);
-    [PreserveSig] int IsModifiable(ref Guid api);
-    [PreserveSig] int GetParameterRange(ref Guid api,
-        [MarshalAs(UnmanagedType.Struct)] out object valueMin,
-        [MarshalAs(UnmanagedType.Struct)] out object valueMax,
-        [MarshalAs(UnmanagedType.Struct)] out object steppingDelta);
-    [PreserveSig] int GetParameterValues(ref Guid api, out IntPtr values, out uint valuesCount);
-    [PreserveSig] int GetDefaultValue(ref Guid api, [MarshalAs(UnmanagedType.Struct)] out object value);
-    void GetValue(ref Guid api, [MarshalAs(UnmanagedType.Struct)] out object value);
-    void SetValue(ref Guid api, [MarshalAs(UnmanagedType.Struct)] ref object value);
 }
 
 /// <summary>

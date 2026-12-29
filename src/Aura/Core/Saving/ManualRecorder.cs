@@ -10,7 +10,7 @@ namespace Aura.Core.Saving;
 /// <summary>
 /// Обычная запись в файл («Начать запись»): подписывается на те же сжатые кадры
 /// видео и готовые кадры AAC, что и кольцевой буфер, и пишет их во фрагментированный
-/// MP4 на лету. RAM не расходуется — данные сразу уходят на диск.
+/// MP4 на лету. В памяти остаются ограниченная очередь и незавершённый фрагмент.
 ///
 /// ПРАВИЛА, выведенные из разбора «записал 10 минут — файла нет»:
 ///
@@ -27,7 +27,12 @@ namespace Aura.Core.Saving;
 /// </summary>
 public sealed class ManualRecorder : IDisposable
 {
-    public sealed record Result(bool Ok, int Seconds, string? Error, IReadOnlyList<string> Files);
+    public enum PublicationStatus { Failed, Partial, Complete }
+    public sealed record Result(bool Ok, int Seconds, string? Error, IReadOnlyList<string> Files)
+    {
+        public PublicationStatus Status => !Ok ? PublicationStatus.Failed :
+            Error != null ? PublicationStatus.Partial : PublicationStatus.Complete;
+    }
 
     private const string PartSuffix = ".part";
 
@@ -53,9 +58,30 @@ public sealed class ManualRecorder : IDisposable
     private long _audioLimitTicks = long.MaxValue;
     private readonly object _videoSync = new();
     private bool _videoSealed;
+    private long _lastAllowedPts = long.MaxValue;
+    // Кодировщик может вернуть ключевой кадр предыдущей группы уже после подписки.
+    public long FirstAllowedPts { get; init; } = long.MinValue;
+
+    /// <summary>
+    /// Закрываем вход в момент команды, оставляя уже принятые кодером кадры.
+    /// Новая команда может только сдвинуть границу к началу записи.
+    /// </summary>
+    public long LimitVideoThrough(long lastQueuedPts, long requestedAt)
+    {
+        lock (_videoSync)
+        {
+            _lastAllowedPts = Math.Min(_lastAllowedPts, Math.Min(lastQueuedPts, requestedAt));
+            Interlocked.Exchange(ref _audioLimitTicks, Math.Min(requestedAt, Interlocked.Read(ref _audioLimitTicks)));
+            return _lastAllowedPts;
+        }
+    }
 
     /// <summary>Конец показа последнего видеокадра записи; MinValue — кадров не было.</summary>
     public long LastVideoEndTicks => Interlocked.Read(ref _lastVideoEndTicks);
+
+    // У последней картинки сохраняется полная длительность кадра. Звук
+    // заканчивается по нажатию, даже если при 15 FPS кадр виден ещё 66 мс.
+    internal long LastAudioEndTicks => Math.Min(LastVideoEndTicks, Interlocked.Read(ref _audioLimitTicks));
 
     /// <summary>
     /// Видео записи закончилось: звук принимается только до конца последнего кадра.
@@ -70,7 +96,7 @@ public sealed class ManualRecorder : IDisposable
         lock (_videoSync)
         {
             _videoSealed = true;
-            Interlocked.Exchange(ref _audioLimitTicks, LastVideoEndTicks);
+            Interlocked.Exchange(ref _audioLimitTicks, Math.Min(LastVideoEndTicks, Interlocked.Read(ref _audioLimitTicks)));
         }
     }
     private volatile bool _finished;
@@ -79,7 +105,11 @@ public sealed class ManualRecorder : IDisposable
     // Ограничиваем именно арендованные массивы, в том числе кадр у писателя.
     private static readonly long QueueBudget = Math.Clamp(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / 128,
         32L << 20, 128L << 20);
-    internal long QueuedBytes => Interlocked.Read(ref _queuedBytes);
+    private volatile bool _videoStalled;
+    internal bool VideoStalled => _videoStalled;
+    internal long QueuedBytes => Interlocked.Read(ref _queuedBytes) + Volatile.Read(ref _bufferedBytes);
+    private long _bufferedBytes;
+    internal event Action? VideoInterrupted;
     private volatile bool _droppingUntilKeyframe;
 
     private FileStream? _file;
@@ -88,6 +118,12 @@ public sealed class ManualRecorder : IDisposable
     public string FilePath => _publishedPath;
     internal bool HasFault => _error is not null;
     private bool _published;
+    private double _publishedSeconds;
+    private int _writtenFrames;
+    internal string ReservedPath => _filePath;
+    internal AudioTrackKind[] AudioKinds => _audio.Select(t => t.Kind).ToArray();
+    private readonly TaskCompletionSource _writerExited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal Task WriterExited => _writerExited.Task;
 
     /// <summary>
     /// Запись оборвалась сама (кончилось место, отказ диска). Приходит из потока
@@ -142,13 +178,23 @@ public sealed class ManualRecorder : IDisposable
     /// </summary>
     public void ResumeAfterGap() => _droppingUntilKeyframe = true;
 
+    internal void RejectVideoFormat(Exception error) =>
+        Fail($"не удалось получить параметры видео для записи ({error.Message})");
+
     // ---------------- Приём данных из конвейера (только очередь) ----------------
 
     public void OnFrame(EncodedFrame f)
     {
         lock (_videoSync)
         {
-            if (_videoSealed || _finished || _error is not null) return;
+            if (_videoSealed || _finished || _videoStalled || _error is not null) return;
+            if (f.PtsTicks > _lastAllowedPts)
+            {
+                // В порядке декодирования следующие B-кадры могут зависеть от
+                // этой опоры даже при более раннем PTS. Отсекаем весь хвост.
+                SealVideo();
+                return;
+            }
             AcceptFrame(f);
         }
     }
@@ -163,7 +209,7 @@ public sealed class ManualRecorder : IDisposable
             // начинает показ видео с первого кадра (edts), и звук должен ложиться
             // на ту же шкалу. От DTS звук с B-кадрами шёл бы раньше картинки на
             // их задержку.
-            if (!f.IsKeyframe) return;
+            if (!f.IsKeyframe || f.PtsTicks < FirstAllowedPts) return;
             Volatile.Write(ref _baseTicks, f.PtsTicks);
         }
 
@@ -195,7 +241,7 @@ public sealed class ManualRecorder : IDisposable
 
     public void OnAudio(AudioTrackKind kind, ReadOnlySpan<byte> frame, long ptsTicks)
     {
-        if (_finished || _error is not null) return;
+        if (_finished || _videoStalled || _error is not null) return;
         long baseTicks = Volatile.Read(ref _baseTicks);
         if (baseTicks < 0) return;             // видео ещё не началось — звуку не от чего считать
         if (ptsTicks >= Interlocked.Read(ref _audioLimitTicks)) return;   // видео уже кончилось
@@ -223,7 +269,7 @@ public sealed class ManualRecorder : IDisposable
         {
             queued = bytes <= QueueBudget && !_queue.IsAddingCompleted && _queue.TryAdd(item, timeoutMs);
         }
-        catch (InvalidOperationException)
+        catch (InvalidOperationException) when (_finished)
         {
             // Очередь закрыли прямо сейчас — записывать больше некуда, и это норма
         }
@@ -257,9 +303,16 @@ public sealed class ManualRecorder : IDisposable
             {
                 try
                 {
-                    if (_error is null)
+                    if (_error is null && !_videoStalled)
                     {
                         Write(item);
+                        Volatile.Write(ref _bufferedBytes, _writer?.BufferedBytes ?? 0);
+                        if (_writer is { VideoStalled: true })
+                        {
+                            _videoStalled = true;
+                            Log.Warn("Recorder", "Нет новых кадров видео, часть завершится на последнем кадре");
+                            QueueNotification(VideoInterrupted, notify => notify());
+                        }
                         CheckFreeSpace();
                     }
                 }
@@ -283,7 +336,13 @@ public sealed class ManualRecorder : IDisposable
         }
         finally
         {
-            Close();
+            try { Close(); }
+            catch (Exception ex) { Fail(ex.Message); Log.Error("Recorder", ex); }
+            finally
+            {
+                Volatile.Write(ref _bufferedBytes, 0);
+                _writerExited.TrySetResult();
+            }
         }
     }
 
@@ -319,6 +378,7 @@ public sealed class ManualRecorder : IDisposable
                 Open(data.ToArray());
             }
             _writer!.WriteVideo(data, item.Pts, item.Dts, item.Keyframe);
+            _writtenFrames++;
         }
         else
         {
@@ -344,77 +404,98 @@ public sealed class ManualRecorder : IDisposable
         _writer = null;
         _file = null;
         if (file is null) return;
-        if (writer is null) { file.Dispose(); return; }
-
-        if (_discard)
+        try
         {
-            // Запись выбрасывается (выход ради обновления): не дописываем и не
-            // публикуем, недописанный файл просто удаляется
-            try { writer.Dispose(); } catch { }
-            file.Dispose();
-            try { File.Delete(_filePath + PartSuffix); } catch { }
-            Log.Info("Recorder", $"Запись выброшена без сохранения: {Path.GetFileName(_filePath)}");
+            if (writer is not null && !_discard) FinalizeContainer(writer, file);
+        }
+        finally
+        {
+            // Ошибка сброса одного ресурса не должна оставить открытым другой.
+            CloseResource(writer, "контейнер");
+            CloseResource(file, "файл");
+        }
+
+        string part = _filePath + PartSuffix;
+        if (_discard || writer?.HasCompleteVideoFragment != true)
+        {
+            if (!_discard) Fail("нет ни одного целого видеофрагмента");
+            try
+            {
+                File.Delete(part);
+                if (_discard) Log.Info("Recorder", $"Запись выброшена без сохранения: {Path.GetFileName(_filePath)}");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                string message = $"Не удалось удалить временный файл «{part}»: {ex.Message}";
+                Log.Warn("Recorder", message);
+                Fail(message);
+            }
             return;
         }
 
-        bool closed = false;
-        long bytes = 0;
+        PublishRecording(part);
+    }
+
+    private void CloseResource(IDisposable? resource, string name)
+    {
+        try { resource?.Dispose(); }
+        catch (Exception ex)
+        {
+            _partial ??= $"не удалось закрыть {name}: {ex.Message}";
+            Log.Error("Recorder", $"Не удалось закрыть {name} записи: {ex}");
+        }
+    }
+
+    private void FinalizeContainer(FragmentedMp4Writer writer, FileStream file)
+    {
         try
         {
-            long end = LastVideoEndTicks;
+            long end = LastAudioEndTicks;
             var clock = System.Diagnostics.Stopwatch.StartNew();
             writer.Finish(_frameDurationTicks, end == long.MinValue ? null : end - _baseTicks);
             long finishMs = clock.ElapsedMilliseconds;
             file.Flush(flushToDisk: true);
             Log.Info("Recorder", $"Завершение MP4 {finishMs} мс, сброс {clock.ElapsedMilliseconds - finishMs} мс");
-            bytes = file.Length;
-            closed = true;
         }
         catch (Exception ex)
         {
-            // Фрагменты, которые уже на диске, играются и без хвоста: файл оставляем.
-            // Но это не обычный успех: человек узнаёт, что конец записи потерян.
+            // Проверяем уцелевшие фрагменты с диска после закрытия, сохраняя исходную причину.
             Log.Error("Recorder", $"Хвост записи не дописался: {ex.Message}");
             _partial = $"конец записи не дописался ({ex.Message}), сохранено то, что успело";
-            try { bytes = file.Length; } catch { }
         }
-        finally
-        {
-            writer.Dispose();
-            try { file.Dispose(); }
-            catch (Exception ex)
-            {
-                closed = false;
-                _partial ??= $"не удалось закрыть запись: {ex.Message}";
-                Log.Error("Recorder", ex);
-            }
-        }
+    }
 
-        if (!writer.HasCompleteVideoFragment)
-        {
-            Fail("нет ни одного целого видеофрагмента");
-            try { File.Delete(_filePath + PartSuffix); } catch { }
-            return;
-        }
-
+    private void PublishRecording(string part)
+    {
         try
         {
-            string part = _filePath + PartSuffix;
-            if (!HasPlayableLayout(part))
+            Mp4Recording recording;
+            try { recording = Mp4Recording.Inspect(part); }
+            catch (Exception ex)
             {
-                Fail($"не удалось восстановить структуру MP4; временный файл оставлен: «{part}»");
+                Log.Error("Recorder", ex);
+                Fail($"не удалось проверить структуру MP4 ({ex.Message}), временный файл оставлен: «{part}»");
                 return;
             }
 
-            // Проверяем только готовые файлы: NextAvailablePath считает занятым и
-            // имя с «.part», то есть наш собственный недописанный файл.
-            _publishedPath = File.Exists(_filePath)
-                ? FileNaming.NextAvailablePath(_filePath, candidate => File.Exists(candidate))
+            _publishedSeconds = recording.Video.End;
+            try
+            {
+                double soundEnd = (LastAudioEndTicks - _baseTicks) / (double)TimeSpan.TicksPerSecond;
+                recording.Require((LastVideoEndTicks - _baseTicks) / (double)TimeSpan.TicksPerSecond,
+                    _audio.Count, _writtenFrames, Enumerable.Repeat(new PresentationInterval(0, soundEnd), _audio.Count).ToArray());
+            }
+            catch (InvalidDataException ex)
+            {
+                _partial ??= ex.Message;
+                Log.Warn("Recorder", $"Неполная запись: {ex.Message}");
+            }
+            _publishedPath = FileNaming.Exists(_filePath)
+                ? FileNaming.NextAvailablePath(_filePath)
                 : _filePath;
             File.Move(part, _publishedPath);
             _published = true;
-            Log.Info("Recorder", $"Файл закрыт{(closed ? "" : " без хвоста")}: {Path.GetFileName(_publishedPath)}, " +
-                                 $"{bytes / (1024 * 1024)} МБ");
+            Log.Info("Recorder", $"Файл закрыт: {Path.GetFileName(_publishedPath)}, {_publishedSeconds:F1} с");
         }
         catch (Exception ex)
         {
@@ -423,36 +504,27 @@ public sealed class ManualRecorder : IDisposable
         }
     }
 
-    private static bool HasPlayableLayout(string part)
-    {
-        try
-        {
-            if (!Mp4Defragment.IsFragmented(part)) return Mp4Defragment.IsCompleteProgressive(part);
-            using var stream = File.OpenRead(part);
-            return Mp4Defragment.CompletePrefix(stream).Fragments > 0;
-        }
-        catch (Exception ex)
-        {
-            Log.Warn("Recorder", $"Не удалось проверить сохранённые фрагменты: {ex.Message}");
-            return false;
-        }
-    }
-
-    /// <summary>Файл опубликован, но не целиком: пояснение для человека.</summary>
     private volatile string? _partial;
 
     private void Fail(string message)
     {
         if (_error is not null) return;
         _error = message;
-        if (!_finished)
-        {
-            var handler = Faulted;
-            if (handler is not null) ThreadPool.QueueUserWorkItem(_ => handler(message));
-        }
+        if (!_finished) QueueNotification(Faulted, notify => notify(message));
     }
 
-    // ---------------- Завершение ----------------
+    private static void QueueNotification<T>(T? handlers, Action<T> invoke) where T : Delegate
+    {
+        if (handlers is null) return;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            foreach (var handler in Delegate.EnumerateInvocationList(handlers))
+            {
+                try { invoke(handler); }
+                catch (Exception ex) { Log.Warn("Recorder", $"Ошибка обработчика состояния записи: {ex.Message}"); }
+            }
+        });
+    }
 
     private volatile bool _discard;
 
@@ -466,7 +538,8 @@ public sealed class ManualRecorder : IDisposable
         _discard = true;
         _finished = true;
         _queue.CompleteAdding();
-        _writerThread.Join(TimeSpan.FromSeconds(10));
+        if (!_writerThread.Join(TimeSpan.FromSeconds(10)))
+            Log.Warn("Recorder", $"Удаление временной записи ещё не завершено: {_filePath + PartSuffix}");
     }
 
     public Result Finish()
@@ -493,12 +566,11 @@ public sealed class ManualRecorder : IDisposable
     private Result PublicationResult()
     {
         bool published = _published && File.Exists(FilePath);
-        return new Result(published, Seconds, _error ?? _partial ?? LossReport ?? (published ? null : "запись не содержит видео"),
+        return new Result(published, Seconds, _error ?? LossReport ?? _partial ?? (published ? null : "запись не содержит видео"),
                           published ? [FilePath] : []);
     }
 
-    private int Seconds => _baseTicks < 0 || LastVideoEndTicks == long.MinValue ? 0 :
-        (int)Math.Round(TimeSpan.FromTicks(Math.Max(0, LastVideoEndTicks - _baseTicks)).TotalSeconds);
+    private int Seconds => _published ? (int)Math.Round(_publishedSeconds) : 0;
 
     public void Dispose()
     {

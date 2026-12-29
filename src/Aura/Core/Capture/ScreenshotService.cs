@@ -1,5 +1,4 @@
-﻿using System.Text.RegularExpressions;
-using Vortice.Direct3D11;
+﻿using Vortice.Direct3D11;
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
 using Aura.Core.Logging;
@@ -21,11 +20,12 @@ namespace Aura.Core.Capture;
 /// </summary>
 public static class ScreenshotService
 {
-    public static async Task<string> CaptureAsync(int monitorIndex, string filePath, bool cursor,
+    public static async Task<string> CaptureToFolderAsync(int monitorIndex, string folder, bool cursor,
         LiveFrameProvider? live = null)
     {
         var (bgra, width, height) = await CapturePixelsAsync(monitorIndex, cursor, live);
-        await SavePngAsync(bgra, width, height, filePath);
+        string filePath = await ScreenshotFiles.SaveAsync(folder, stream => WritePngAsync(bgra, width, height, stream));
+        Log.Info("Screenshot", $"Сохранён: {filePath} ({width}x{height})");
         return filePath;
     }
 
@@ -181,68 +181,19 @@ public static class ScreenshotService
         }
     }
 
-    /// <summary>
-    /// Следующее свободное имя вида Screenshot_1.png, Screenshot_2.png и так далее.
-    ///
-    /// Папка перечитывается при КАЖДОМ сохранении, а счётчик нигде не хранится:
-    /// снимки удаляют, переименовывают и копируют руками, и сохранённый счётчик рано
-    /// или поздно указал бы на занятое имя — то есть затёр бы чужой файл. Берём
-    /// максимальный существующий номер и прибавляем единицу; заодно проверяем каждое
-    /// имя на существование, потому что между перечислением и записью файл может
-    /// появиться (второй снимок из трея, например).
-    /// </summary>
-    public static string NextFilePath(string folder, string prefix = "Screenshot", string extension = ".png")
+    private static async Task WritePngAsync(byte[] bgra, int width, int height, Stream destination)
     {
-        Directory.CreateDirectory(folder);
-
-        int max = 0;
-        var pattern = new Regex($@"^{Regex.Escape(prefix)}_(\d+)$", RegexOptions.IgnoreCase);
-        try
-        {
-            foreach (string file in Directory.EnumerateFiles(folder, $"{prefix}_*{extension}"))
-            {
-                var match = pattern.Match(Path.GetFileNameWithoutExtension(file));
-                if (match.Success && int.TryParse(match.Groups[1].Value, out int number) && number > max)
-                    max = number;
-            }
-        }
-        catch (Exception ex) { Log.Warn("Screenshot", $"Чтение папки {folder}: {ex.Message}"); }
-
-        int next = max + 1;
-        string path = Path.Combine(folder, $"{prefix}_{next}{extension}");
-        while (File.Exists(path))
-            path = Path.Combine(folder, $"{prefix}_{++next}{extension}");
-        return path;
-    }
-
-    /// <summary>BGRA → PNG на диск.</summary>
-    public static async Task SavePngAsync(byte[] bgra, int width, int height, string filePath)
-    {
-        // Кодируем в память, а на диск пишем готовые байты одним куском.
-        // Раньше энкодер писал прямо в FileStream через AsRandomAccessStream: обёртка
-        // живёт своей жизнью, и порядок закрытия «сначала FileStream, потом обёртка»
-        // мог оставить файл недописанным. Плюс сжатие 2560×1440 — это заметные
-        // сотни миллисекунд, и делать их в UI-потоке нельзя.
-        var memory = new InMemoryRandomAccessStream();
+        // WinRT закрывает только свой поток в памяти. Временный файл целиком
+        // принадлежит ScreenshotFiles, который закроет его до публикации.
+        using var memory = new InMemoryRandomAccessStream();
         var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, memory);
         encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore,
             (uint)width, (uint)height, 96, 96, bgra);
         await encoder.FlushAsync();
 
         memory.Seek(0);
-        var bytes = new byte[memory.Size];
-        using (var reader = memory.AsStreamForRead())
-        using (var buffer = new MemoryStream())
-        {
-            await reader.CopyToAsync(buffer);
-            bytes = buffer.ToArray();
-        }
-        memory.Dispose();
-
-        Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
-        await File.WriteAllBytesAsync(filePath, bytes);
-
-        Log.Info("Screenshot", $"Сохранён: {filePath} ({width}x{height}, {bytes.Length / 1024} КБ)");
+        using var reader = memory.AsStreamForRead();
+        await reader.CopyToAsync(destination).ConfigureAwait(false);
     }
 
     /// <summary>Одноразовая сессия захвата: живёт ~200 мс, ждём первый кадр.</summary>
@@ -335,8 +286,9 @@ public static class ScreenshotService
                 _stagingWidth != desc.Width || _stagingHeight != desc.Height ||
                 _stagingFormat != desc.Format)
             {
-                _staging?.Dispose();
-                _staging = device.CreateTexture2D(desc with
+                // Пока новая текстура не создана, старому ключу соответствует
+                // рабочий ресурс. Ошибка выделения не оставит в кэше disposed COM.
+                var replacement = device.CreateTexture2D(desc with
                 {
                     Usage = ResourceUsage.Staging,
                     BindFlags = BindFlags.None,
@@ -344,10 +296,13 @@ public static class ScreenshotService
                     MiscFlags = ResourceOptionFlags.None
                 });
                 // staging держит ссылку на своё устройство, так что адрес не переиспользуется
+                var previous = _staging;
+                _staging = replacement;
                 _stagingDevice = device.NativePointer;
                 _stagingWidth = desc.Width;
                 _stagingHeight = desc.Height;
                 _stagingFormat = desc.Format;
+                previous?.Dispose();
             }
 
             context.CopyResource(_staging, texture);
@@ -401,11 +356,12 @@ public static class ScreenshotService
     {
         lock (StagingSync)
         {
-            _staging?.Dispose();
+            var previous = _staging;
             _staging = null;
             _stagingDevice = 0;
             _stagingWidth = _stagingHeight = 0;
             _stagingFormat = default;
+            previous?.Dispose();
         }
     }
 

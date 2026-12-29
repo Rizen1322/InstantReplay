@@ -10,7 +10,7 @@ namespace Aura.Core.Saving.Mp4;
 ///
 /// ЗАЧЕМ СВОЙ. Писатель Media Foundation адресует данные 32-битными смещениями,
 /// поэтому запись приходилось резать на части по 3.5 ГБ. Во фрагментах смещения
-/// отсчитываются от начала своего moof, и длина файла не ограничена.
+/// отсчитываются от начала своего moof, поэтому файл может превышать 4 ГБ.
 ///
 /// Не потокобезопасен: все вызовы — из одного потока писателя.
 /// </summary>
@@ -20,6 +20,23 @@ public sealed class FragmentedMp4Writer : IDisposable
     private const long FragmentTicks = 20_000_000; // 2 с
     private const long MaxFragmentTicks = 2 * FragmentTicks;
     private const int MaxVideoPayload = 128 << 20;
+    // Разрешаем обгон для B-кадров и краткой задержки видеокодера. Если видео
+    // не вернулось, заканчиваем часть на последнем кадре, без растяжения картинки.
+    internal const long MaxAudioLeadTicks = 2 * TimeSpan.TicksPerSecond;
+    internal const int MaxAudioPayloadPerTrack = 1 << 20;
+    private const int MaxPendingAudioSamples = 1024;
+    private long _latestVideoPts;
+    public bool VideoStalled { get; private set; }
+
+    internal long BufferedBytes
+    {
+        get
+        {
+            long bytes = _videoPending.Data.Capacity + _scratch.LongLength;
+            foreach (var pending in _audioPending) bytes += pending.Data.Capacity;
+            return bytes;
+        }
+    }
 
     private sealed class Pending
     {
@@ -50,17 +67,22 @@ public sealed class FragmentedMp4Writer : IDisposable
     /// превращается в обычный: кусок на дорожку в каждом фрагменте, данные остаются
     /// на месте, переписывается лишь несколько байт и дописывается moov в конец.
     /// </summary>
-    private readonly Mp4Defragment.TrackIndex _videoIndex = new();
+    private Mp4Defragment.TrackIndex? _videoIndex = new();
+    private readonly int _maxMoovBytes;
+    private long _fixedHeaderBytes;
     private Mp4Defragment.TrackIndex[] _audioIndex = [];
     private long _headerMoovOffset = -1;
 
     /// <summary>Заглушка «free» на 16 байт сразу за ftyp (см. Mp4Defragment.Finalize).</summary>
     private long _placeholderOffset = -1;
-    private readonly List<long> _moofOffsets = [];
     private long _mfraOffset = -1;
 
     public FragmentedMp4Writer(Stream output, Mp4VideoFormat video, IReadOnlyList<Mp4AudioFormat> audio)
+        : this(output, video, audio, Mp4Keyframes.MaxMoovBytes) { }
+
+    internal FragmentedMp4Writer(Stream output, Mp4VideoFormat video, IReadOnlyList<Mp4AudioFormat> audio, int maxMoovBytes)
     {
+        _maxMoovBytes = maxMoovBytes;
         _out = output;
         _video = video;
         _audio = audio;
@@ -83,7 +105,7 @@ public sealed class FragmentedMp4Writer : IDisposable
     public long BytesWritten => _out.Position;
 
     /// <summary>Хотя бы один видеофрагмент целиком записан и сброшен в поток.</summary>
-    internal bool HasCompleteVideoFragment => _videoIndex.Sizes.Count > 0;
+    internal bool HasCompleteVideoFragment { get; private set; }
 
     /// <summary>Длительность записанного видео, 100-нс тики.</summary>
     public long DurationTicks => _videoEnd * 10_000_000 / _video.Timescale;
@@ -138,6 +160,11 @@ public sealed class FragmentedMp4Writer : IDisposable
         w.End(); // mvex
         w.End(); // moov
 
+        // В начальной шапке уже есть описания дорожек и пустые таблицы.
+        // В конечной могут добавиться edts с двумя правками (64 байта)
+        // и заголовки ctts и stss (по 16 байт) на дорожку.
+        _fixedHeaderBytes = w.Length + 96L * (1 + _audio.Count);
+
         // Заголовок пишется с начала файла, поэтому смещение mehd в буфере и в файле совпадает.
         _out.Write(w.Span);
         _out.Flush();
@@ -174,7 +201,7 @@ public sealed class FragmentedMp4Writer : IDisposable
     /// <summary>Кадр видео в Annex B. Время — 100-нс тики от начала записи.</summary>
     public void WriteVideo(ReadOnlySpan<byte> annexB, long pts, long dts, bool keyframe)
     {
-        if (_finished || _broken) return;
+        if (_finished || _broken || VideoStalled) return;
         if (!_hasVideo && !keyframe) return;
         if (!_headerWritten) WriteHeader(_video.CtsUnits(pts - dts));
 
@@ -199,6 +226,7 @@ public sealed class FragmentedMp4Writer : IDisposable
         _videoPending.Data.Write(_scratch, 0, size);
         if (_videoPending.FirstDts < 0) _videoPending.FirstDts = units;
         _videoPending.Samples.Add((size, units, _video.CtsUnits(pts - dts), keyframe));
+        _latestVideoPts = Math.Max(pts, _latestVideoPts);
         _lastVideoDts = dts;
         _hasVideo = true;
         _lastVideoUnits = units;
@@ -209,8 +237,12 @@ public sealed class FragmentedMp4Writer : IDisposable
     /// <summary>Кадр AAC дорожки <paramref name="track"/>. Время — 100-нс тики от начала записи.</summary>
     public void WriteAudio(int track, ReadOnlySpan<byte> frame, long pts)
     {
-        if (_finished || _broken || track >= _audio.Count || !_headerWritten) return;
-        var pending = _audioPending[track];
+        if (_finished || _broken || VideoStalled || (uint)track >= (uint)_audio.Count || !_hasVideo) return;
+        if (pts > _latestVideoPts + MaxAudioLeadTicks)
+        {
+            VideoStalled = true;
+            return;
+        }
         int rate = _audio[track].SampleRate;
         long position = pts * rate / 10_000_000;         // где кадр должен лежать, в сэмплах
         if (_audioNextDts[track] < 0)
@@ -225,28 +257,30 @@ public sealed class FragmentedMp4Writer : IDisposable
             // записанное кадр пропускаем.
             long gap = position - _audioNextDts[track];
             if (gap < -Mp4AudioFormat.FrameSamples / 2) return;
-            // Раньше тишиной закрывались только разрывы до минуты, а после более
-            // длинного кадр ложился сразу за прошлым: весь звук дальше шёл раньше
-            // своего видео на длину разрыва. Кадр тишины AAC — десяток байт, так что
-            // и час разрыва стоит меньше двух мегабайт.
-            byte[]? silence = _audio[track].SilentFrame;
-            if (gap > Mp4AudioFormat.FrameSamples / 2 && silence is null)
+            // Сдвига tfdt недостаточно. В обычном MP4 стык уже закрытого фрагмента
+            // определяется суммой длительностей пакетов, включая настоящую тишину.
+            if (gap > Mp4AudioFormat.FrameSamples / 2)
             {
-                // Нечем заполнить: хотя бы ставим кадр на его время, а не вплотную
-                _audioNextDts[track] = position;
-            }
-            else if (gap > Mp4AudioFormat.FrameSamples / 2 && silence is not null && gap <= 6L * 3600 * rate)
-            {
+                if (gap > 6L * 3600 * rate)
+                    throw new InvalidDataException("Разрыв звука превышает шесть часов.");
+                var silence = _audio[track].SilenceForGap();
                 long missing = (gap + Mp4AudioFormat.FrameSamples / 2) / Mp4AudioFormat.FrameSamples;
-                for (long m = 0; m < missing; m++)
-                {
-                    pending.Data.Write(silence);
-                    if (pending.FirstDts < 0) pending.FirstDts = _audioNextDts[track];
-                    pending.Samples.Add((silence.Length, _audioNextDts[track], 0, true));
-                    _audioNextDts[track] += Mp4AudioFormat.FrameSamples;
-                }
+                for (long m = 0; m < missing; m++) AppendAudio(track, silence);
             }
         }
+        AppendAudio(track, frame);
+    }
+
+    private void AppendAudio(int track, ReadOnlySpan<byte> frame)
+    {
+        var pending = _audioPending[track];
+        if (frame.Length > MaxAudioPayloadPerTrack)
+            throw new InvalidDataException("Слишком большой пакет AAC");
+        // При длинном разрыве живого звука отдаём тишину порциями. Для
+        // незавершённого видео по-прежнему нужен следующий DTS.
+        if (pending.Samples.Count >= MaxPendingAudioSamples ||
+            pending.Data.Length + frame.Length > MaxAudioPayloadPerTrack)
+            Flush(nextVideoDts: 0, audioOnly: true);
         pending.Data.Write(frame);
         if (pending.FirstDts < 0) pending.FirstDts = _audioNextDts[track];
         pending.Samples.Add((frame.Length, _audioNextDts[track], 0, true));
@@ -254,9 +288,9 @@ public sealed class FragmentedMp4Writer : IDisposable
     }
 
     /// <summary>Записать накопленное одним фрагментом.</summary>
-    private void Flush(long nextVideoDts)
+    private void Flush(long nextVideoDts, bool audioOnly = false)
     {
-        bool hasVideo = _videoPending.Samples.Count > 0;
+        bool hasVideo = !audioOnly && _videoPending.Samples.Count > 0;
         bool hasAudio = _audioPending.Any(p => p.Samples.Count > 0);
         if (!hasVideo && !hasAudio) return;
 
@@ -277,7 +311,7 @@ public sealed class FragmentedMp4Writer : IDisposable
                 dataOffsetFields.Add(WriteTraf(w, i + 2, _audioPending[i], video: false, 0));
         w.End(); // moof
 
-        long mdatSize = 8 + _videoPending.Data.Length + _audioPending.Sum(p => p.Data.Length);
+        long mdatSize = 8 + (hasVideo ? _videoPending.Data.Length : 0) + _audioPending.Sum(p => p.Data.Length);
         long cursor = w.Length + 8;
         int field = 0;
         if (hasVideo)
@@ -314,19 +348,9 @@ public sealed class FragmentedMp4Writer : IDisposable
         _lastGoodEnd = _out.Position;
 
         // Индекс для обычного оглавления — только после того, как фрагмент целиком на диске
-        long chunkOffset = moofOffset + w.Length + 8;
-        if (hasVideo)
-        {
-            Remember(_videoIndex, _videoPending, chunkOffset, video: true, nextVideoDts);
-            chunkOffset += _videoPending.Data.Length;
-        }
-        for (int i = 0; i < _audioPending.Length; i++)
-        {
-            if (_audioPending[i].Samples.Count == 0) continue;
-            Remember(_audioIndex[i], _audioPending[i], chunkOffset, video: false, 0);
-            chunkOffset += _audioPending[i].Data.Length;
-        }
-        _moofOffsets.Add(moofOffset);
+        HasCompleteVideoFragment |= hasVideo;
+        if (_videoIndex is { } videoIndex)
+            IndexFragment(videoIndex, moofOffset + w.Length + 8, hasVideo, nextVideoDts);
 
         if (hasVideo)
         {
@@ -335,8 +359,33 @@ public sealed class FragmentedMp4Writer : IDisposable
             if (_videoPending.Samples[0].Key) _randomAccess.Add((_videoPending.FirstDts, moofOffset));
             _videoEnd = nextVideoDts;
         }
-        Reset(_videoPending);
+        if (hasVideo) Reset(_videoPending);
         foreach (var p in _audioPending) Reset(p);
+    }
+
+    private void IndexFragment(Mp4Defragment.TrackIndex videoIndex, long chunkOffset, bool hasVideo, long nextVideoDts)
+    {
+        if (hasVideo)
+        {
+            Remember(videoIndex, _videoPending, chunkOffset, video: true, nextVideoDts);
+            chunkOffset += _videoPending.Data.Length;
+        }
+        for (int i = 0; i < _audioPending.Length; i++)
+        {
+            if (_audioPending[i].Samples.Count == 0) continue;
+            Remember(_audioIndex[i], _audioPending[i], chunkOffset, video: false, 0);
+            chunkOffset += _audioPending[i].Data.Length;
+        }
+
+        long size = _fixedHeaderBytes + videoIndex.TableBytesUpperBound;
+        foreach (var index in _audioIndex) size += index.TableBytesUpperBound;
+        if (size <= _maxMoovBytes) return;
+
+        // Все строки уже на диске в moof. Сохраняем фрагментированный MP4
+        // вместо единого moov, который не смог бы прочитать сам редактор.
+        _videoIndex = null;
+        _audioIndex = [];
+        Logging.Log.Warn("Recorder", "Индекс записи достиг предельного размера. Файл останется фрагментированным MP4.");
     }
 
     private static void Remember(Mp4Defragment.TrackIndex index, Pending p, long offset, bool video, long nextVideoDts)
@@ -410,6 +459,7 @@ public sealed class FragmentedMp4Writer : IDisposable
             TruncateBrokenFragment();
             return;
         }
+        if (VideoStalled) audioEndTicks = _latestVideoPts + lastFrameTicks;
         if (audioEndTicks is long endTicks) TrimPendingAudio(endTicks);
         try { Flush(_hasVideo ? _lastVideoUnits + _video.ToUnits(lastFrameTicks) : 0); }
         catch when (_broken)
@@ -451,16 +501,23 @@ public sealed class FragmentedMp4Writer : IDisposable
         _out.Position = end;
         _out.Flush();
 
-        // Гибридный MP4: закрытый файл всегда обычный, его открывает любой
-        // редактор, включая Vegas. Фрагментированным он остаётся только пока
-        // идёт запись и если она оборвалась.
+        // Обычное оглавление добавляется, пока оно помещается в лимит чтения.
         ConvertToProgressive();
     }
 
     private void TruncateBrokenFragment()
     {
         // Писать хвост после сбоя нельзя: оставляем только целые фрагменты.
-        try { _out.SetLength(_lastGoodEnd); _out.Flush(); } catch { }
+        try
+        {
+            _out.SetLength(_lastGoodEnd);
+            _out.Flush();
+        }
+        catch (Exception ex)
+        {
+            // Не подменяем ошибку первоначальной записи ошибкой отката.
+            Logging.Log.Warn("Recorder", $"Не удалось обрезать повреждённый фрагмент на {_lastGoodEnd} байт: {ex.Message}");
+        }
     }
 
     private void TrimPendingAudio(long endTicks)
@@ -486,7 +543,7 @@ public sealed class FragmentedMp4Writer : IDisposable
     /// </summary>
     private void ConvertToProgressive()
     {
-        if (_headerMoovOffset < 0 || _videoIndex.Sizes.Count == 0) return;
+        if (_headerMoovOffset < 0 || _videoIndex == null || _videoIndex.Sizes.Count == 0) return;
         var tracks = new List<Mp4Defragment.Track>
         {
             new(1, false, _video.Timescale, _video.Width, _video.Height, "Video",
@@ -499,7 +556,9 @@ public sealed class FragmentedMp4Writer : IDisposable
             tracks.Add(new(i + 2, true, format.SampleRate, 0, 0, format.Name,
                            SampleDescription(w => format.WriteSampleEntry(w)), 0, _audioIndex[i]));
         }
-        Mp4Defragment.Finalize(_out, tracks, _headerMoovOffset, _moofOffsets, _mfraOffset, _placeholderOffset);
+        // В новом файле всегда есть заглушка mdat. Позиции всех moof нужны
+        // лишь конвертеру старых файлов без заглушки.
+        Mp4Defragment.Finalize(_out, tracks, _headerMoovOffset, [], _mfraOffset, _placeholderOffset);
     }
 
     private static byte[] SampleDescription(Action<BoxWriter> entry)
@@ -514,6 +573,8 @@ public sealed class FragmentedMp4Writer : IDisposable
 
     public void Dispose()
     {
+        _videoIndex = null;
+        _audioIndex = [];
         _videoPending.Data.Dispose();
         foreach (var p in _audioPending) p.Data.Dispose();
     }

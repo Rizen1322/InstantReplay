@@ -19,6 +19,7 @@ internal sealed class PreviewMixInput : MediaInput
     private readonly long _length;
     private FileStream? _video, _audio;
     private long _position;
+    private bool _readFailureReported;
 
     private PreviewMixInput(string videoPath, string audioPath, byte[] header, Extent[] extents, long length)
     {
@@ -34,9 +35,9 @@ internal sealed class PreviewMixInput : MediaInput
     {
         using var video = OpenFile(videoPath);
         using var mix = OpenFile(audioPath);
-        var tracks = ReadTracks(video);
+        var tracks = Mp4Trim.ReadSourceTracks(video, ct, out _);
         ct.ThrowIfCancellationRequested();
-        var mixed = ReadTracks(mix).Single(t => t.Audio);
+        var mixed = Mp4Trim.ReadSourceTracks(mix, ct, out _).Single(t => t.Audio);
         mixed.Id = checked(tracks.Max(t => t.Id) + 1);
         tracks.Add(mixed);
 
@@ -55,7 +56,7 @@ internal sealed class PreviewMixInput : MediaInput
             long delay = (long)Math.Round(t.EmptySeconds * Mp4Boxes.MovieTimescale);
             long duration = (long)Mp4Boxes.ToMovie(index.PresentationEnd - t.MediaStart, t.Timescale);
             indexed.Add(new(t.Id, t.Audio, t.Timescale, t.Width, t.Height, t.Name,
-                t.Stsd, t.MediaStart, index, delay, duration));
+                t.Stsd, t.MediaStart, index, delay, duration, Display: t.Display));
         }
 
         // VLC читает потоки по времени. Данные разных дорожек должны идти рядом,
@@ -100,14 +101,6 @@ internal sealed class PreviewMixInput : MediaInput
     private static FileStream OpenFile(string path) =>
         new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
-    private static List<Mp4Trim.SourceTrack> ReadTracks(Stream file)
-    {
-        var moov = Mp4Keyframes.ReadTopLevel(file, "moov") ?? throw new NotSupportedException("Нет moov.");
-        return Mp4Keyframes.Find(moov, 8, moov.Length, "mvex") != null
-            ? Mp4Trim.FromFragments(Mp4Defragment.ReadFragmented(file) ?? throw new InvalidDataException())
-            : Mp4Trim.ReadTracks(moov);
-    }
-
     public override bool Open(out ulong size)
     {
         size = (ulong)_length;
@@ -118,9 +111,15 @@ internal sealed class PreviewMixInput : MediaInput
             _audio = OpenFile(_audioPath);
             _extent = 0;
             _position = 0;
+            _readFailureReported = false;
             return true;
         }
-        catch { Close(); return false; }
+        catch (Exception ex)
+        {
+            Logging.Log.Warn("Editor", $"Не удалось открыть потоки для предпросмотра: {ex.Message}");
+            Close();
+            return false;
+        }
     }
 
     public override bool Seek(ulong offset)
@@ -163,7 +162,7 @@ internal sealed class PreviewMixInput : MediaInput
                     long end = _extent + 1 == _extents.Length ? _length - _header.Length : _extents[_extent + 1].Start;
                     file.Position = extent.Offset + (pos - extent.Start);
                     count = file.Read(dest[..(int)Math.Min(end - pos, dest.Length)]);
-                    if (count == 0) return -1;
+                    if (count == 0) throw new EndOfStreamException("Файл закончился раньше ожидаемого.");
                     if (pos + count == end) _extent++;
                 }
                 _position += count;
@@ -172,7 +171,14 @@ internal sealed class PreviewMixInput : MediaInput
             }
             return total;
         }
-        catch { return -1; }
+        catch (Exception ex)
+        {
+            // LibVLC повторяет запросы, а исключение нельзя передавать через нативную границу.
+            if (!_readFailureReported)
+                Logging.Log.Warn("Editor", $"Ошибка чтения предпросмотра на позиции {_position}: {ex.Message}");
+            _readFailureReported = true;
+            return -1;
+        }
     }
 
     public override void Close()

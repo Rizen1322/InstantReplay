@@ -1,88 +1,57 @@
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using Aura.Core.Capture;
 using Aura.Core.Engine;
+using Aura.Core.Logging;
 
 namespace Aura.Views;
 
-/// <summary>
-/// Уменьшенный кадр того, что сейчас пишет повтор: для живого окна на главном
-/// экране и для ленты буфера.
-///
-/// Кадр берётся у работающего конвейера (тот же путь, что у миниатюры в
-/// уведомлении), своя сессия захвата ради картинки не поднимается никогда.
-/// Вычитывание идёт в фоне, а зовут его редко: раз в пару секунд, пока открыт
-/// главный экран, и раз в 15 секунд для ленты.
-/// </summary>
+/// <summary>Миниатюры из работающего конвейера. На CPU переходит только уменьшенная текстура.</summary>
 public static class LivePreview
 {
-    public static Task<BitmapSource?> GrabAsync(int maxWidth) => Task.Run(() => Grab(maxWidth));
+    private static long _lastWarning;
 
-    private static BitmapSource? Grab(int maxWidth)
+    public static async Task<BitmapSource?> GrabAsync(int maxWidth) =>
+        (await GrabFrameAsync(maxWidth, forReplay: false).ConfigureAwait(false))?.Image;
+
+    internal static Task<ReplayFilmstrip.Frame?> GrabFrameAsync(int maxWidth, bool forReplay) => Task.Run(() =>
     {
         var engine = Services.Engine;
-        if (engine.State == EngineState.Stopped) return null;
+        if (engine.State is EngineState.Stopped or EngineState.CaptureBlocked ||
+            forReplay && !engine.ReplayBufferAvailable) return null;
         try
         {
-            (byte[] Bgra, int W, int H)? frame = null;
+            ReplayFilmstrip.Frame? result = null;
             engine.TryUseLiveFrame((device, context, texture) =>
-                frame = Core.Capture.ScreenshotService.ReadPixels(device, context, texture), allowStale: true);
-            if (frame is null) return null;
-
-            var (pixels, w, h) = Downscale(frame.Value.Bgra, frame.Value.W, frame.Value.H, maxWidth);
-            var bitmap = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, pixels, w * 4);
-            bitmap.Freeze();
-            return bitmap;
-        }
-        catch { return null; }
-    }
-
-    /// <summary>
-    /// Уменьшение усреднением по площади: у ближайшего соседа мелкий текст и
-    /// HUD игры рассыпались бы в «песок», а здесь картинка остаётся гладкой.
-    /// </summary>
-    public static (byte[] Pixels, int W, int H) Downscale(byte[] src, int srcW, int srcH, int maxWidth)
-    {
-        int w = Math.Min(maxWidth, srcW);
-        int h = Math.Max(1, (int)Math.Round((double)srcH * w / srcW));
-        var dst = new byte[w * h * 4];
-        double sx = (double)srcW / w, sy = (double)srcH / h;
-        for (int y = 0; y < h; y++)
-        {
-            int y0 = (int)(y * sy), y1 = Math.Max(y0 + 1, Math.Min(srcH, (int)((y + 1) * sy)));
-            for (int x = 0; x < w; x++)
             {
-                int x0 = (int)(x * sx), x1 = Math.Max(x0 + 1, Math.Min(srcW, (int)((x + 1) * sx)));
-                // Шаг 2 по обеим осям: при уменьшении в 3–10 раз разницы на глаз нет,
-                // а работы вчетверо меньше.
-                int b = 0, g = 0, r = 0, n = 0;
-                for (int yy = y0; yy < y1; yy += 2)
+                var stamp = engine.ReplayTimeline;
+                if (forReplay && (stamp.LatestDts == long.MinValue || stamp.DurationTicks <= 0)) return;
+                var image = PreviewReadback.Read(device, context, texture, maxWidth, static (pixels, w, h) =>
                 {
-                    int row = yy * srcW * 4;
-                    for (int xx = x0; xx < x1; xx += 2)
-                    {
-                        int i = row + xx * 4;
-                        b += src[i]; g += src[i + 1]; r += src[i + 2]; n++;
-                    }
-                }
-                int o = (y * w + x) * 4;
-                dst[o] = (byte)(b / n); dst[o + 1] = (byte)(g / n); dst[o + 2] = (byte)(r / n); dst[o + 3] = 255;
-            }
+                    var bitmap = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgr32, null, pixels, w * 4);
+                    bitmap.Freeze();
+                    return bitmap;
+                });
+                result = new(stamp.Generation, stamp.LatestDts, image);
+            }, allowStale: !forReplay);
+            return result;
         }
-        return (dst, w, h);
-    }
+        catch (Exception ex)
+        {
+            long now = Environment.TickCount64, previous = Volatile.Read(ref _lastWarning);
+            if ((previous == 0 || now - previous >= 60_000) &&
+                Interlocked.CompareExchange(ref _lastWarning, now, previous) == previous)
+                Log.Warn("Preview", "Не получена миниатюра кадра: " + ex.Message);
+            return null;
+        }
+    });
 }
 
-/// <summary>
-/// Лента буфера: маленький кадр раз в 15 секунд, пока идёт повтор. По ней на
-/// главном экране видно, что лежит в буфере, и выделяется кусок для сохранения.
-/// Кадры старше длины буфера выбрасываются, при выключении повтора лента пустеет.
-/// </summary>
+/// <summary>Лента хранит метку кодированного буфера, а не время системных часов.</summary>
 public static class ReplayFilmstrip
 {
     public const int IntervalSeconds = 15;
-
-    public sealed record Frame(DateTime At, BitmapSource Image);
-
+    public sealed record Frame(long Generation, long Dts, BitmapSource Image);
     private static readonly object Sync = new();
     private static readonly List<Frame> Frames = [];
     private static System.Threading.Timer? _timer;
@@ -92,38 +61,84 @@ public static class ReplayFilmstrip
 
     public static void Start()
     {
-        _timer ??= new System.Threading.Timer(_ => Tick(), null, TimeSpan.FromSeconds(3),
-                                              TimeSpan.FromSeconds(IntervalSeconds));
-        Services.Engine.StateChanged += state =>
+        if (_timer is not null) return;
+        _timer = new System.Threading.Timer(_ => Tick(), null, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(IntervalSeconds));
+        Services.Engine.StateChanged += OnStateChanged;
+        if (System.Windows.Application.Current is { } app) app.Exit += (_, _) =>
         {
-            if (state != EngineState.Stopped) return;
+            _timer?.Dispose();
+            _timer = null;
+            Services.Engine.StateChanged -= OnStateChanged;
             lock (Sync) Frames.Clear();
-            Changed?.Invoke();
         };
     }
 
+    private static void OnStateChanged(EngineState state)
+    {
+        if (state != EngineState.Stopped) return;
+        lock (Sync) Frames.Clear();
+        Changed?.Invoke();
+    }
+
+    private static bool Contains(Frame frame, (long Generation, long LatestDts, long DurationTicks) window) =>
+        window.LatestDts != long.MinValue && window.DurationTicks > 0 && frame.Generation == window.Generation &&
+        frame.Dts <= window.LatestDts && frame.Dts >= window.LatestDts - window.DurationTicks;
+
     public static List<Frame> Snapshot()
     {
-        lock (Sync) return [.. Frames];
+        var window = Services.Engine.ReplayTimeline;
+        lock (Sync) return Frames.Where(frame => Contains(frame, window)).ToList();
     }
+
+    internal static Frame?[] Slots((long Generation, long LatestDts, long DurationTicks) window)
+    {
+        lock (Sync) return SelectFrames(Frames, window);
+    }
+
+    internal static Frame?[] SelectFrames(IReadOnlyList<Frame> frames,
+        (long Generation, long LatestDts, long DurationTicks) window)
+    {
+        if (window.DurationTicks <= 0 || window.LatestDts == long.MinValue || frames.Count == 0) return [];
+        int count = Math.Clamp((int)Math.Ceiling(window.DurationTicks / (double)TimeSpan.TicksPerSecond / IntervalSeconds), 1, 8);
+        var chosen = new Frame?[count];
+        long first = window.LatestDts - window.DurationTicks;
+        foreach (var frame in frames)
+        {
+            if (!Contains(frame, window)) continue;
+            int slot = Math.Min(count - 1, (int)((frame.Dts - first) * (double)count / window.DurationTicks));
+            double target = count == 1 ? window.LatestDts : first + window.DurationTicks * (double)slot / (count - 1);
+            if (chosen[slot] is not { } other || Math.Abs(frame.Dts - target) < Math.Abs(other.Dts - target))
+                chosen[slot] = frame;
+        }
+        // Пустая ячейка обозначает интервал без кадра. Занятую полосу не растягиваем на всё время.
+        return chosen;
+    }
+
+    internal static int SelectionSeconds(long durationTicks, double start) =>
+        (int)Math.Round(Math.Max(0, durationTicks) / (double)TimeSpan.TicksPerSecond * (1 - Math.Clamp(start, 0, 1)));
+
+    internal static bool ShouldCapture(bool available, bool active, long durationTicks) =>
+        available && active && durationTicks > 0;
 
     private static async void Tick()
     {
         if (Interlocked.Exchange(ref _busy, 1) == 1) return;
         try
         {
-            if (Services.Engine.State == EngineState.Stopped) return;
-            var image = await LivePreview.GrabAsync(240);
-            if (image is null) return;
-            var keep = TimeSpan.FromSeconds(Services.Settings.Current.ReplayLengthSeconds + IntervalSeconds);
+            var engine = Services.Engine;
+            if (!ShouldCapture(engine.ReplayBufferAvailable, engine.ReplayActive, engine.ReplayTimeline.DurationTicks)) return;
+            var frame = await LivePreview.GrabFrameAsync(PreviewReadback.FilmstripWidth, forReplay: true).ConfigureAwait(false);
+            var window = engine.ReplayTimeline;
+            if (!engine.ReplayBufferAvailable || frame is null || !Contains(frame, window)) return;
             lock (Sync)
             {
-                Frames.Add(new Frame(DateTime.UtcNow, image));
-                Frames.RemoveAll(f => DateTime.UtcNow - f.At > keep);
+                Frames.RemoveAll(f => !Contains(f, window));
+                if (Frames.Count > 0 && Frames[^1].Dts >= frame.Dts) return;
+                Frames.Add(frame);
             }
             Changed?.Invoke();
         }
-        catch { }
+        catch (Exception ex) { Log.Warn("Preview", "Лента повтора: " + ex.Message); }
         finally { Volatile.Write(ref _busy, 0); }
     }
 }

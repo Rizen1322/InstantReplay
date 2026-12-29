@@ -3,48 +3,21 @@
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $toolsRoot = Join-Path $repoRoot ".tools"
-$downloads = Join-Path $toolsRoot "downloads"
-$versionRoot = Join-Path $toolsRoot "zig-0.16.0"
-$archive = Join-Path $downloads "zig-x86_64-windows-0.16.0.zip"
-$expandedRoot = Join-Path $versionRoot "zig-x86_64-windows-0.16.0"
-$zigExe = Join-Path $expandedRoot "zig.exe"
+. (Join-Path $PSScriptRoot 'zig_cache.ps1')
 $expectedSha256 = "68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e"
+# 19 546 имён и размеров из этого же проверенного архива. Проверка не требует
+# сети на машинах, где уже распакован весь Zig, а исходного zip больше нет.
+$layoutSha256 = "8ecd6f43e7f3229458effdb6d72a3f29bec87a57909b5a0302da8c603dd80e3f"
 $downloadUrl = "https://ziglang.org/download/0.16.0/zig-x86_64-windows-0.16.0.zip"
 
-if (Test-Path -LiteralPath $zigExe -PathType Leaf) {
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try { & icacls $zigExe /setintegritylevel Medium *> $null } finally { $ErrorActionPreference = $prevEap; $global:LASTEXITCODE = 0 }
-    Write-Output $zigExe
-    exit 0
-}
-
-New-Item -ItemType Directory -Path $downloads -Force | Out-Null
-New-Item -ItemType Directory -Path $versionRoot -Force | Out-Null
-
-if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
-    Write-Host "Загрузка закреплённого Zig 0.16.0..."
-    Invoke-WebRequest -UseBasicParsing -Uri $downloadUrl -OutFile $archive
-}
-
-# Хеш и распаковка через .NET, а не Get-FileHash и Expand-Archive: в CI этот
-# скрипт запускает powershell.exe из шага pwsh, PSModulePath достаётся от pwsh,
-# и командлеты из модулей Windows PowerShell не находятся.
-$stream = [System.IO.File]::OpenRead($archive)
-try { $hashBytes = [System.Security.Cryptography.SHA256]::Create().ComputeHash($stream) }
-finally { $stream.Dispose() }
-$actualSha256 = -join ($hashBytes | ForEach-Object { $_.ToString("x2") })
-if ($actualSha256 -ne $expectedSha256) {
-    throw "SHA-256 архива Zig не совпал: $actualSha256"
-}
-
-if (-not (Test-Path -LiteralPath $expandedRoot -PathType Container)) {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [System.IO.Compression.ZipFile]::ExtractToDirectory($archive, $versionRoot)
-}
-
-if (-not (Test-Path -LiteralPath $zigExe -PathType Leaf)) {
-    throw "После распаковки не найден $zigExe"
+$zigExe = Get-AuraZigCache -ToolsRoot $toolsRoot -Version '0.16.0' -ExpectedSha256 $expectedSha256 -LayoutSha256 $layoutSha256 -Fetch {
+    param($path, $cacheArchive)
+    Write-Host "Загрузка закреплённого Zig 0.16.0 (тайм-аут 600 с)..."
+    $ProgressPreference = 'SilentlyContinue'
+    try { Invoke-WebRequest -UseBasicParsing -Uri $downloadUrl -OutFile $path -TimeoutSec 600 }
+    catch {
+        throw "Не удалось получить Zig 0.16.0. Повторите сборку или положите полный архив в $cacheArchive. $($_.Exception.Message)"
+    }
 }
 
 $prevEap = $ErrorActionPreference

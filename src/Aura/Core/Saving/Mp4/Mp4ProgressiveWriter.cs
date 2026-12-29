@@ -131,10 +131,14 @@ public static class Mp4ProgressiveWriter
                         if (!track.Audio)
                         {
                             var data = _frames.Data(i);
-                            if (scratch.Length < track.Sizes[i] + 64)
+                            int required = checked(track.Sizes[i] + 64);
+                            if (scratch.Length < required)
                             {
+                                // Сначала берём новый массив. Если Rent не удался, finally
+                                // вернёт старый ровно один раз.
+                                var larger = ArrayPool<byte>.Shared.Rent(required);
                                 ArrayPool<byte>.Shared.Return(scratch);
-                                scratch = ArrayPool<byte>.Shared.Rent(track.Sizes[i] + 64);
+                                scratch = larger;
                             }
                             int size = VideoSamples.Write(_video.Codec, data, scratch);
                             if (size != track.Sizes[i])
@@ -168,13 +172,40 @@ public static class Mp4ProgressiveWriter
     {
         if (frames.Count == 0) throw new InvalidOperationException("Нет кадров");
 
-        // ---- 1. Размеры и времена сэмплов ----
+        var tracks = BuildTracks(video, frames, audio, out long dataBytes);
+        var order = InterleaveChunks(tracks);
+
+        bool mdat64 = dataBytes > uint.MaxValue - 16;
+        var ftyp = new BoxWriter();
+        Mp4Boxes.Ftyp(ftyp, fragmented: false, video.Codec);
+
+        long mdatHeader = mdat64 ? 16 : 8;
+        // 32-битные смещения кусков годятся, пока весь файл меньше 4 ГБ.
+        byte[] moov = BuildMoov(tracks, co64: false);
+        bool co64 = ftyp.Length + moov.Length + mdatHeader + dataBytes > uint.MaxValue;
+        if (co64) moov = BuildMoov(tracks, co64: true);
+        long offset = ftyp.Length + moov.Length + mdatHeader;
+        foreach (var (t, c) in order)
+        {
+            var track = tracks[t];
+            track.ChunkOffsets[c] = offset;
+            var (first, count) = track.Chunks[c];
+            for (int i = first; i < first + count; i++) offset += track.Sizes[i];
+        }
+        moov = BuildMoov(tracks, co64);   // размер тот же — ширина полей не зависит от значений
+
+        return new Prepared(video, frames, tracks, order, ftyp.ToArray(), moov, mdat64, dataBytes);
+    }
+
+    private static List<Track> BuildTracks(Mp4VideoFormat video, IMp4VideoSource frames,
+        IReadOnlyList<Mp4AudioInput> audio, out long dataBytes)
+    {
         var vt = new Track { Audio = false, Timescale = video.Timescale, Video = video };
         int n = frames.Count;
         vt.Sizes = new int[n];
         vt.Durations = new uint[n];
         vt.CtsOffsets = new int[n];
-        long dataBytes = 0;
+        dataBytes = 0;
         for (int i = 0; i < n; i++)
         {
             vt.Sizes[i] = VideoSamples.Size(video.Codec, frames.Data(i));
@@ -212,8 +243,11 @@ public static class Mp4ProgressiveWriter
             at.MediaDuration = (long)input.Frames.Count * Mp4AudioFormat.FrameSamples;
             tracks.Add(at);
         }
+        return tracks;
+    }
 
-        // ---- 2. Раскладка по кускам с перемежением по времени ----
+    private static List<(int Track, int Chunk)> InterleaveChunks(List<Track> tracks)
+    {
         var order = new List<(int Track, int Chunk)>();
         var cursor = new int[tracks.Count];
         var mediaTime = new long[tracks.Count];   // в 100-нс тиках от начала видео
@@ -222,7 +256,7 @@ public static class Mp4ProgressiveWriter
         long window = ChunkTicks;
         while (true)
         {
-            bool any = false;
+            long nextStart = long.MaxValue;
             for (int t = 0; t < tracks.Count; t++)
             {
                 var track = tracks[t];
@@ -231,7 +265,7 @@ public static class Mp4ProgressiveWriter
                 while (i < track.Sizes.Length && mediaTime[t] < window)
                 {
                     mediaUnits[t] += track.Durations[i];
-                    mediaTime[t] = track.StartTicks + mediaUnits[t] * 10_000_000 / track.Timescale;
+                    mediaTime[t] = checked(track.StartTicks + mediaUnits[t] * TimeSpan.TicksPerSecond / track.Timescale);
                     i++;
                 }
                 if (i > first)
@@ -240,34 +274,14 @@ public static class Mp4ProgressiveWriter
                     order.Add((t, track.Chunks.Count - 1));
                     cursor[t] = i;
                 }
-                if (cursor[t] < track.Sizes.Length) any = true;
+                if (cursor[t] < track.Sizes.Length) nextStart = Math.Min(nextStart, mediaTime[t]);
             }
-            if (!any) break;
-            window += ChunkTicks;
+            if (nextStart == long.MaxValue) break;
+            // После длинного отсутствия источника пропускаем пустые интервалы за один шаг.
+            window = checked((nextStart / ChunkTicks + 1) * ChunkTicks);
         }
         foreach (var track in tracks) track.ChunkOffsets = new long[track.Chunks.Count];
-
-        // ---- 3. Оглавление: сначала узнаём его размер, потом ставим смещения ----
-        bool mdat64 = dataBytes > uint.MaxValue - 16;
-        var ftyp = new BoxWriter();
-        Mp4Boxes.Ftyp(ftyp, fragmented: false, video.Codec);
-
-        long mdatHeader = mdat64 ? 16 : 8;
-        // 32-битные смещения кусков годятся, пока весь файл меньше 4 ГБ.
-        byte[] moov = BuildMoov(tracks, co64: false);
-        bool co64 = ftyp.Length + moov.Length + mdatHeader + dataBytes > uint.MaxValue;
-        if (co64) moov = BuildMoov(tracks, co64: true);
-        long offset = ftyp.Length + moov.Length + mdatHeader;
-        foreach (var (t, c) in order)
-        {
-            var track = tracks[t];
-            track.ChunkOffsets[c] = offset;
-            var (first, count) = track.Chunks[c];
-            for (int i = first; i < first + count; i++) offset += track.Sizes[i];
-        }
-        moov = BuildMoov(tracks, co64);   // размер тот же — ширина полей не зависит от значений
-
-        return new Prepared(video, frames, tracks, order, ftyp.ToArray(), moov, mdat64, dataBytes);
+        return order;
     }
 
     /// <summary>Записать клип в поток. Возвращает число записанных байт.</summary>
@@ -333,31 +347,8 @@ public static class Mp4ProgressiveWriter
         if (t.Audio) t.AudioFormat!.WriteSampleEntry(w); else t.Video!.WriteSampleEntry(w);
         w.End();
 
-        // stts — длительности подряд одинаковыми отрезками
-        var stts = new List<(uint Count, uint Delta)>();
-        foreach (uint d in t.Durations)
-        {
-            if (stts.Count > 0 && stts[^1].Delta == d) stts[^1] = (stts[^1].Count + 1, d);
-            else stts.Add((1, d));
-        }
-        w.BeginFull("stts", 0, 0);
-        w.U32((uint)stts.Count);
-        foreach (var (count, delta) in stts) { w.U32(count); w.U32(delta); }
-        w.End();
-
-        if (t.HasCts)
-        {
-            var ctts = new List<(uint Count, int Offset)>();
-            foreach (int o in t.CtsOffsets)
-            {
-                if (ctts.Count > 0 && ctts[^1].Offset == o) ctts[^1] = (ctts[^1].Count + 1, o);
-                else ctts.Add((1, o));
-            }
-            w.BeginFull("ctts", 1, 0);
-            w.U32((uint)ctts.Count);
-            foreach (var (count, off) in ctts) { w.U32(count); w.I32(off); }
-            w.End();
-        }
+        Mp4SampleTables.Timing(w, "stts", 0, t.Durations, w.U32);
+        if (t.HasCts) Mp4SampleTables.Timing(w, "ctts", 1, t.CtsOffsets, w.I32);
 
         if (!t.Audio && t.SyncSamples.Count < t.Sizes.Length)
         {
@@ -367,23 +358,8 @@ public static class Mp4ProgressiveWriter
             w.End();
         }
 
-        // stsc — число сэмплов на кусок, одинаковые подряд сворачиваются
-        var stsc = new List<(uint FirstChunk, uint PerChunk)>();
-        for (int c = 0; c < t.Chunks.Count; c++)
-        {
-            uint per = (uint)t.Chunks[c].Count;
-            if (stsc.Count == 0 || stsc[^1].PerChunk != per) stsc.Add(((uint)c + 1, per));
-        }
-        w.BeginFull("stsc", 0, 0);
-        w.U32((uint)stsc.Count);
-        foreach (var (first, per) in stsc) { w.U32(first); w.U32(per); w.U32(1); }
-        w.End();
-
-        w.BeginFull("stsz", 0, 0);
-        w.U32(0);
-        w.U32((uint)t.Sizes.Length);
-        foreach (int s in t.Sizes) w.U32((uint)s);
-        w.End();
+        Mp4SampleTables.Chunks(w, t.Chunks);
+        Mp4SampleTables.Sizes(w, t.Sizes);
 
         if (co64)
         {

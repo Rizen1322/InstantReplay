@@ -17,7 +17,14 @@
         <StackPanel Orientation="Horizontal" Margin="2,0,0,12">
             <TextBlock Text="{l:Tr 'Клипы', 'Clips'}" Style="{StaticResource PageTitle}" Margin="0"/>
             <Button Content="{l:Tr 'Открыть видео…', 'Open video…'}" Click="OpenVideo_Click" Margin="14,0,0,0" ToolTip="{l:Tr 'Открыть стороннее видео для обрезки или несколько видео для сборки', 'Open a video to trim it or several to merge them'}"/>
-            <Button Content="{l:Tr 'Восстановить…', 'Recover…'}" Click="Recover_Click" Margin="8,0,0,0" ToolTip="{l:Tr 'Проверить незавершённые записи после сбоя', 'Check for unfinished recordings after a crash'}"/>
+            <Button x:Name="Recover" Content="{l:Tr 'Восстановить…', 'Recover…'}" Click="Recover_Click" Margin="8,0,0,0" ToolTip="{l:Tr 'Проверить незавершённые записи после сбоя', 'Check for unfinished recordings after a crash'}">
+                <Button.ContextMenu>
+                    <ContextMenu Placement="Bottom">
+                        <MenuItem Header="{l:Tr 'Проверить папку записей', 'Check recording folder'}" Click="CheckRecoveryFolder_Click"/>
+                        <MenuItem Header="{l:Tr 'Выбрать файл .mp4.part…', 'Choose .mp4.part file…'}" Click="ChooseRecoveryFile_Click"/>
+                    </ContextMenu>
+                </Button.ContextMenu>
+            </Button>
             <TextBlock x:Name="Summary" Style="{StaticResource Lede}" Text="{l:Tr 'Считаю записи…', 'Counting clips…'}"
                        Margin="12,0,0,5" VerticalAlignment="Bottom"/>
         </StackPanel>
@@ -162,7 +169,6 @@
                 Background="{DynamicResource PressBrush}" CornerRadius="24" Padding="18,6,6,6"
                 BorderBrush="{DynamicResource HairBrush}" BorderThickness="1"
                 Effect="{DynamicResource ToastShadow}">
-            <Border.RenderTransform><TranslateTransform x:Name="SelectionBarShift"/></Border.RenderTransform>
             <c:AdaptiveRow MinTextWidth="120" Gap="14">
                 <TextBlock x:Name="SelectionText" VerticalAlignment="Center" FontWeight="SemiBold"
                            TextTrimming="CharacterEllipsis"/>

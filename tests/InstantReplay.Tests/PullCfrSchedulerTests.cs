@@ -33,6 +33,39 @@ public sealed class PullCfrSchedulerTests
     }
 
     [Fact]
+    public void First_slow_conversion_still_starts_at_the_first_frame()
+    {
+        var plan = PullCfrScheduler.Plan(BaseTicks + 1_000_000, -1, BaseTicks, Fps, MaxBurst,
+            true, BaseTicks, long.MinValue);
+        Assert.Equal(1, plan.CloseCount);
+        Assert.True(plan.UseCandidate);
+    }
+
+    [Theory]
+    [InlineData(60)]
+    [InlineData(144)]
+    [InlineData(240)]
+    public void Candidate_after_the_batch_waits_for_its_slot(int fps)
+    {
+        long fresh = PullCfrPolicy.SlotPts(6, BaseTicks, fps);
+        var old = PullCfrScheduler.Plan(fresh, 0, BaseTicks, fps, MaxBurst, true, fresh, BaseTicks);
+        Assert.Equal(4, old.CloseCount);
+        Assert.False(old.UseCandidate);
+        var current = PullCfrScheduler.Plan(fresh, 4, BaseTicks, fps, MaxBurst, true, fresh, BaseTicks);
+        Assert.Equal(2, current.CloseCount);
+        Assert.True(current.UseCandidate);
+    }
+
+    [Fact]
+    public void Candidate_exactly_at_the_next_boundary_is_not_eligible()
+    {
+        long next = PullCfrPolicy.SlotPts(MaxBurst + 1, BaseTicks, Fps);
+        Assert.True(PullCfrScheduler.Plan(next, 0, BaseTicks, Fps, MaxBurst, true, next - 1, BaseTicks).UseCandidate);
+        Assert.False(PullCfrScheduler.Plan(next, 0, BaseTicks, Fps, MaxBurst, true, next, BaseTicks).UseCandidate);
+        Assert.False(PullCfrScheduler.Plan(next, MaxBurst, BaseTicks, Fps, MaxBurst, true, next + 1, BaseTicks).UseCandidate);
+    }
+
+    [Fact]
     public void Fresh_frame_goes_to_the_last_slot_of_a_catch_up()
     {
         // Пейсер не заглядывал 3 слота: закрываем три, свежий кадр — только в третий.

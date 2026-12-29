@@ -30,7 +30,7 @@
                         <StackPanel Grid.Column="1" Margin="14,0,14,0" VerticalAlignment="Center">
                             <TextBlock x:Name="GpuName" Text="{l:Tr 'Определяю…', 'Detecting…'}" FontFamily="{DynamicResource DispFont}"
                                        FontSize="16" FontWeight="SemiBold"/>
-                            <TextBlock x:Name="GpuSub" Style="{StaticResource RowSub}" TextTrimming="CharacterEllipsis"/>
+                            <TextBlock x:Name="GpuSub" Style="{StaticResource RowSub}" TextWrapping="Wrap"/>
                         </StackPanel>
                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                             <Border x:Name="DriverPill" Style="{StaticResource Pill}" Margin="0,0,10,0"
@@ -51,6 +51,11 @@
                     <Border BorderBrush="{DynamicResource SepBrush}" BorderThickness="0,1,0,0">
                         <UniformGrid x:Name="Load" Rows="0" Columns="5"/>
                     </Border>
+                    <StackPanel x:Name="LoadDetails" Margin="16,0,16,12" Visibility="Collapsed">
+                        <TextBlock x:Name="PipelineDetails" Style="{StaticResource RowSub}" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="BufferDetails" Style="{StaticResource RowSub}" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="HostDetails" Style="{StaticResource RowSub}" TextWrapping="Wrap"/>
+                    </StackPanel>
                 </StackPanel>
             </Border>
             <TextBlock x:Name="DriverStatus" Style="{StaticResource RowSub}" Margin="4,8,0,0"/>
@@ -58,7 +63,7 @@
             <!-- Компьютер -->
             <Grid Margin="4,10,4,7">
                 <TextBlock Text="{l:Tr 'Компьютер', 'Computer'}" Style="{StaticResource GroupLabel}" Margin="0"/>
-                <TextBlock x:Name="LoadHint" Style="{StaticResource Caption3}" HorizontalAlignment="Right" Visibility="Collapsed"/>
+                <TextBlock x:Name="LoadHint" Style="{StaticResource Caption3}" HorizontalAlignment="Right"/>
             </Grid>
             <Border Style="{StaticResource Card}">
                 <StackPanel x:Name="Specs"/>

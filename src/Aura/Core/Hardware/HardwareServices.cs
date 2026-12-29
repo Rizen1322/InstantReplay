@@ -1,8 +1,5 @@
 using Aura.Core.Settings;
-using System.Net.Http;
 using System.Management;
-using System.Net.Http.Json;
-using System.Text.Json;
 using Aura.Core.Logging;
 
 namespace Aura.Core.Hardware;
@@ -13,15 +10,22 @@ public sealed record HardwareInfo(
     string RamTotal, List<string> RamModules,
     string Motherboard, string Os, string Display);
 
-public sealed record GpuInfo(string Name, string DriverVersion, string Vram);
-
-public sealed record NvidiaDriverStatus(
-    string InstalledVersion, string LatestVersion, bool UpdateAvailable, string DownloadUrl);
-
 /// <summary>Сбор характеристик ПК через WMI (CPU/GPU/RAM/материнская плата/ОС).</summary>
 public static class HardwareInfoService
 {
-    public static Task<HardwareInfo> CollectAsync() => Task.Run(Collect);
+    private static readonly object Sync = new();
+    private static Task<HardwareInfo>? _collecting;
+
+    public static Task<HardwareInfo> CollectAsync() => CollectAsync(Collect);
+
+    internal static Task<HardwareInfo> CollectAsync(Func<HardwareInfo> collect)
+    {
+        lock (Sync)
+        {
+            if (_collecting is { IsCompleted: false }) return _collecting;
+            return _collecting = Task.Run(collect);
+        }
+    }
 
     private static HardwareInfo Collect()
     {
@@ -99,8 +103,7 @@ public static class HardwareInfoService
             foreach (ManagementObject o in s.Get())
                 os = (Loc.English ? $"{(o["Caption"] as string)?.Trim()} (build {o["BuildNumber"]})" : $"{(o["Caption"] as string)?.Trim()} (сборка {o["BuildNumber"]})");
         }
-        catch { }
-
+        catch (Exception ex) { Log.Warn("HW", $"Система WMI: {ex.Message}"); }
         string display = "—";
         try
         {
@@ -109,175 +112,9 @@ public static class HardwareInfoService
             if (Interop.NativeMethods.EnumDisplaySettingsW(null, Interop.NativeMethods.ENUM_CURRENT_SETTINGS, ref dm))
                 display = (Loc.English ? $"{dm.dmPelsWidth}×{dm.dmPelsHeight} @ {dm.dmDisplayFrequency} Hz" : $"{dm.dmPelsWidth}×{dm.dmPelsHeight} @ {dm.dmDisplayFrequency} Гц");
         }
-        catch { }
+        catch (Exception ex) { Log.Warn("HW", $"Параметры экрана: {ex.Message}"); }
 
         string ram = (Loc.English ? $"{ramTotal / (1024.0 * 1024 * 1024):0} GB" : $"{ramTotal / (1024.0 * 1024 * 1024):0} ГБ") + (ramSpeed > 0 ? (Loc.English ? $" · {ramSpeed} MHz" : $" · {ramSpeed} МГц") : "");
         return new HardwareInfo(cpu, cores, threads, gpus, ram, modules, mb, os, display);
-    }
-}
-
-/// <summary>
-/// Проверка драйвера NVIDIA через официальный GeForce driver lookup API
-/// (gfwsl.geforce.com/services_toolkit). pfid карты определяется по имени GPU
-/// через gpu-data.json из репозитория ZenitH-AT/nvidia-data (тот же источник,
-/// что использует NVCleanstall/TinyNvidiaUpdateChecker).
-/// </summary>
-public sealed class NvidiaDriverService
-{
-    private static readonly HttpClient Http = new()
-    {
-        // Общий таймаут щедрый; на каждый запрос ставим свой через CancellationToken.
-        Timeout = TimeSpan.FromSeconds(60),
-        DefaultRequestHeaders =
-        {
-            // Обычный браузерный UA: с кастомным NVIDIA-эндпоинт иногда рвёт соединение
-            { "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Aura/1.0" }
-        }
-    };
-
-    // Для скачивания установщика (сотни МБ): без 15-сек таймаута основного клиента
-    private static readonly HttpClient DownloadHttp = new()
-    {
-        Timeout = Timeout.InfiniteTimeSpan,
-        DefaultRequestHeaders = { { "User-Agent", "Aura" } }
-    };
-
-    private const string GpuDataUrl = "https://raw.githubusercontent.com/ZenitH-AT/nvidia-data/main/gpu-data.json";
-
-    public async Task<NvidiaDriverStatus?> CheckAsync(GpuInfo gpu)
-    {
-        if (!gpu.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase)) return null;
-        try
-        {
-            // 1) pfid по имени карты (gpu-data.json из nvidia-data)
-            int? pfid = await ResolvePfidAsync(gpu.Name);
-            if (pfid is null) { Log.Warn("Nvidia", $"pfid не найден для '{gpu.Name}'"); return null; }
-
-            // 2) osID по версии ОС (без отдельного запроса — os-data только добавляет
-            //    точку отказа). Win11 = build >= 22000.
-            int osId = Environment.OSVersion.Version.Build >= 22000 ? 135 : 57;
-
-            // 3) Официальный lookup (psid не нужен — достаточно pfid). Эндпоинт
-            //    NVIDIA часто отвечает пусто/000 — ретраим несколько раз.
-            string url = "https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php" +
-                         $"?func=DriverManualLookup&pfid={pfid}&osID={osId}&languageCode=1033" +
-                         "&dch=1&upCRD=0&qnf=0&sort1=0&numberOfResults=1";
-
-            JsonDocument? resp = await GetJsonWithRetryAsync(url, attempts: 4, perAttemptSeconds: 10);
-            if (resp is null) { Log.Warn("Nvidia", "Lookup-эндпоинт не ответил (сеть/таймаут)"); return null; }
-
-            using (resp)
-            {
-                if (!resp.RootElement.TryGetProperty("IDS", out var ids) ||
-                    ids.ValueKind != JsonValueKind.Array || ids.GetArrayLength() == 0)
-                {
-                    Log.Warn("Nvidia", "В ответе нет драйверов для этой карты/ОС");
-                    return null;
-                }
-                if (!ids[0].TryGetProperty("downloadInfo", out var info)) return null;
-                string latest = info.TryGetProperty("Version", out var v) ? v.GetString() ?? "" : "";
-                string download = info.TryGetProperty("DownloadURL", out var u) ? u.GetString() ?? "" : "";
-                if (latest.Length == 0) return null;
-
-                string installed = WmiToGeforceVersion(gpu.DriverVersion);
-                bool update = CompareVersions(installed, latest) < 0;
-                return new NvidiaDriverStatus(installed, latest, update, download);
-            }
-        }
-        catch (Exception ex)
-        {
-            Log.Warn("Nvidia", $"Проверка драйвера не удалась: {ex.Message}");
-            return null;
-        }
-    }
-
-    /// <summary>pfid карты из gpu-data.json (с ретраями — GitHub raw тоже бывает флапает).</summary>
-    private static async Task<int?> ResolvePfidAsync(string gpuName)
-    {
-        JsonDocument? gpuData = await GetJsonWithRetryAsync(GpuDataUrl, attempts: 3, perAttemptSeconds: 10);
-        if (gpuData is null) return null;
-        using (gpuData)
-        {
-            // gpu-data.json: { "desktop": { "GeForce RTX 3070": 933, ... }, "notebook": {...} }
-            // Значение — сразу pfid. Сначала ТОЧНОЕ совпадение по очищенному имени,
-            // иначе "GeForce RTX 3070" по подстроке зацепит "GeForce RTX 3070 Ti".
-            string clean = CleanGpuName(gpuName);
-            foreach (bool exact in new[] { true, false })
-            {
-                foreach (var type in gpuData.RootElement.EnumerateObject())
-                {
-                    if (type.Value.ValueKind != JsonValueKind.Object) continue;
-                    foreach (var entry in type.Value.EnumerateObject())
-                    {
-                        bool match = exact
-                            ? string.Equals(entry.Name, clean, StringComparison.OrdinalIgnoreCase)
-                            : gpuName.Contains(entry.Name, StringComparison.OrdinalIgnoreCase);
-                        if (!match) continue;
-                        int? pfid = entry.Value.ValueKind switch
-                        {
-                            JsonValueKind.Number when entry.Value.TryGetInt32(out int n) => n,
-                            JsonValueKind.String when int.TryParse(entry.Value.GetString(), out int n) => n,
-                            JsonValueKind.Object => ReadFlexibleInt(entry.Value, "id"),
-                            _ => null
-                        };
-                        if (pfid is not null) return pfid;
-                    }
-                }
-            }
-        }
-        return null;
-    }
-
-    /// <summary>GET + разбор JSON с ретраями и таймаутом на попытку. null, если все попытки провалились.</summary>
-    private static async Task<JsonDocument?> GetJsonWithRetryAsync(string url, int attempts, int perAttemptSeconds)
-    {
-        for (int i = 0; i < attempts; i++)
-        {
-            try
-            {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(perAttemptSeconds));
-                string body = await Http.GetStringAsync(url, cts.Token);
-                if (!string.IsNullOrWhiteSpace(body))
-                    return JsonDocument.Parse(body);
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("Nvidia", $"Попытка {i + 1}/{attempts} не удалась: {ex.Message}");
-            }
-            if (i < attempts - 1) await Task.Delay(1200);
-        }
-        return null;
-    }
-
-
-    /// <summary>WMI-версия "32.0.15.6603" → GeForce-версия "566.03" (последние 5 цифр).</summary>
-    public static string WmiToGeforceVersion(string wmiVersion)
-    {
-        string digits = new(wmiVersion.Where(char.IsDigit).ToArray());
-        if (digits.Length < 5) return wmiVersion;
-        string last5 = digits[^5..];
-        return $"{last5[..3]}.{last5[3..]}";
-    }
-
-    private static int CompareVersions(string a, string b)
-    {
-        double.TryParse(a, System.Globalization.CultureInfo.InvariantCulture, out double va);
-        double.TryParse(b, System.Globalization.CultureInfo.InvariantCulture, out double vb);
-        return va.CompareTo(vb);
-    }
-
-    private static string CleanGpuName(string name) =>
-        name.Replace("NVIDIA", "", StringComparison.OrdinalIgnoreCase).Trim();
-
-    /// <summary>id/series в nvidia-data встречаются и числом, и строкой — читаем оба варианта.</summary>
-    private static int? ReadFlexibleInt(JsonElement obj, string prop)
-    {
-        if (!obj.TryGetProperty(prop, out var v)) return null;
-        return v.ValueKind switch
-        {
-            JsonValueKind.Number when v.TryGetInt32(out int n) => n,
-            JsonValueKind.String when int.TryParse(v.GetString(), out int n) => n,
-            _ => null
-        };
     }
 }

@@ -24,5 +24,12 @@
 
   <ItemGroup>
     <Compile Include="../Aura/Core/Tools/ExecutableTrust.cs" Link="ExecutableTrust.cs" />
+    <Compile Include="../Aura/Core/System/InstallShutdown.cs" Link="InstallShutdown.cs" />
+    <Compile Include="../Aura/Core/System/StartupTaskPolicy.cs" Link="StartupTaskPolicy.cs" />
+    <EmbeddedResource Include="../InstantReplaySetup/LegacyPackageFiles.txt" LogicalName="InstantReplaySetup.LegacyPackageFiles.txt" />
+    <Compile Include="../InstantReplaySetup/InstalledFiles.cs" Link="InstalledFiles.cs" />
+    <Compile Include="../InstantReplaySetup/InstallOperation.cs" Link="InstallOperation.cs" />
+    <Compile Include="../InstantReplaySetup/InstallRemoval.cs" Link="InstallRemoval.cs" />
+    <Compile Include="../InstantReplaySetup/InstallComponents.cs" Link="InstallComponents.cs" />
   </ItemGroup>
 </Project>

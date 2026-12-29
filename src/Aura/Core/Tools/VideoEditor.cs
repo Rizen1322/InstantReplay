@@ -17,33 +17,56 @@ public static class VideoEditor
 {
     internal static Task PrepareMixedAudioAsync(string input, string output, int tracks, string? ffmpeg, CancellationToken ct) => Task.Run(async () =>
     {
+        string part = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(output))!, $".aura-mix-{Guid.NewGuid():N}.m4a");
         try
         {
-            Saving.Mp4.Mp4Trim.MixAudio(input, output, audio => Audio.AudioMixdown.Mix(audio, ct), ct);
+            try
+            {
+                Saving.Mp4.Mp4Trim.MixAudio(input, part, audio => Audio.AudioMixdown.Mix(audio, ct), ct);
+            }
+            catch (Exception ex) when (ex is not (OperationCanceledException or IOException or UnauthorizedAccessException) && ffmpeg is not null)
+            {
+                ct.ThrowIfCancellationRequested();
+                Log.Info("Editor", $"Не удалось свести звук штатным кодеком, пробую FFmpeg: {ex.Message}");
+                await Ffmpeg.MixAudioAsync(ffmpeg, input, output, tracks, ct);
+                return;
+            }
+            ct.ThrowIfCancellationRequested();
+            File.Move(part, output);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException && ffmpeg is not null)
-        {
-            File.Delete(output);
-            await Ffmpeg.MixAudioAsync(ffmpeg, input, output, tracks, ct);
-        }
+        finally { VideoAssembly.DeleteTemporary(part); }
     }, ct);
 
     internal static uint WindowsAudioTrackIndex(string input, int count, int requested)
     {
-        if (count <= 1) return 0;
-        requested = Math.Clamp(requested, 0, count - 1);
+        RequireAudioTrack(requested, count);
+        if (count == 1) return 0;
         using var file = File.OpenRead(input);
         // Проверено звуком: Windows разворачивает дорожки MP4, но сохраняет порядок MKV.
         bool mp4 = Saving.Mp4.Mp4Keyframes.ReadTopLevel(file, "ftyp") is not null;
         return (uint)(mp4 ? count - 1 - requested : requested);
     }
 
+    internal static void RequireAudioTrack(int index, int count)
+    {
+        if (index < 0 || index >= count)
+            throw new InvalidDataException(Loc.Text("Выбранная звуковая дорожка отсутствует.", "Selected audio track missing."));
+    }
+
+    // У прямой обрезки MP4 -1 означает все дорожки, -2 — без звука.
+    // На шкале монтажа отсутствие звука задаётся отсоединёнными пустыми событиями.
+    private static VideoSegment TrimSegment(string input, TimeSpan start, TimeSpan end, int audioTrackIndex) =>
+        audioTrackIndex switch
+        {
+            < -2 => throw new ArgumentOutOfRangeException(nameof(audioTrackIndex)),
+            -2 => new(input, start, end) { AudioDetached = true, AudioLinked = false },
+            _ => new(input, start, end, audioTrackIndex)
+        };
+
     public static string CreateOutputPath(string input)
     {
-        string desired = Path.Combine(
-            Path.GetDirectoryName(input)!,
-            Path.GetFileNameWithoutExtension(input) + Loc.Text(" (фрагмент).mp4", " (clip).mp4"));
-        return FileNaming.NextAvailablePath(desired, File.Exists);
+        string desired = Path.ChangeExtension(input, ".mp4");
+        return FileNaming.NextAvailablePath(desired, suffix: Loc.Text(" (фрагмент)", " (clip)"));
     }
 
     public static async Task<TimeSpan> ReadDurationAsync(string input)
@@ -81,18 +104,26 @@ public static class VideoEditor
         {
             await Task.Run(() => Saving.Mp4.Mp4Trim.Cut(
                 input, tempPath, start.TotalSeconds, end.TotalSeconds, audioTrackIndex,
-                p => progress?.Report(p), ct, mixAudio ? Audio.AudioMixdown.Mix : null), ct);
+                p => RenderProgress.ReportSafely(progress, p), ct, mixAudio ? Audio.AudioMixdown.Mix : null), ct);
             if (File.Exists(output)) output = CreateOutputPath(input);
             ct.ThrowIfCancellationRequested();
             File.Move(tempPath, output);
-            progress?.Report(1);
+            RenderProgress.ReportSafely(progress, 1);
             return output;
         }
         catch
         {
-            try { File.Delete(tempPath); } catch { }
+            VideoAssembly.DeleteTemporary(tempPath);
             throw;
         }
+    }
+
+    public static Task<string> TrimAutoAsync(string input, TimeSpan start, TimeSpan end,
+        int audioTrackIndex = -1, IProgress<double>? progress = null, CancellationToken ct = default, string? ffmpeg = null)
+    {
+        ValidateRange(start, end);
+        return VideoAssembly.RenderAsync([TrimSegment(input, start, end, audioTrackIndex)],
+            CreateOutputPath(input), ffmpeg, progress: progress, ct: ct);
     }
 
     public static async Task<string> TrimPreciseAsync(
@@ -108,10 +139,9 @@ public static class VideoEditor
         var info = await VideoAssembly.ReadInfoAsync(input, ct);
         if (end > info.Duration) end = info.Duration;
         ValidateRange(start, end);
-        int track = audioTrackIndex < 0 || info.AudioTracks == 0 ? -1 :
-            Math.Clamp(audioTrackIndex, 0, info.AudioTracks - 1);
+        if (audioTrackIndex >= 0) RequireAudioTrack(audioTrackIndex, info.AudioTracks);
         Log.Info("Editor", $"Точный экспорт {Path.GetFileName(input)}: {start} — {end}");
-        return await VideoAssembly.RenderAsync([new VideoSegment(input, start, end, track)],
+        return await VideoAssembly.RenderAsync([TrimSegment(input, start, end, audioTrackIndex)],
             CreateOutputPath(input), ffmpeg, progress: progress, ct: ct, forceRender: true);
     }
 

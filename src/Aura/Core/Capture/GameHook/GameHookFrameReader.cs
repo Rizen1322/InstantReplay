@@ -31,7 +31,14 @@ internal readonly record struct GameHookFrameSnapshot(
     int Height,
     int Stride,
     int ByteCount,
-    bool CursorVisible);
+    bool CursorVisible,
+    int CursorClientX,
+    int CursorClientY,
+    uint CursorHandle)
+{
+    public bool CursorInsideClient => CursorVisible && CursorHandle != 0 &&
+                                     (uint)CursorClientX < (uint)Width && (uint)CursorClientY < (uint)Height;
+}
 
 internal interface IGameHookMemoryView
 {
@@ -102,7 +109,10 @@ internal sealed class GameHookFrameReader
         in GameHookFrameExpectedIdentity expected,
         Span<byte> destination,
         out GameHookFrameSnapshot frame,
-        out GameHookFrameReadResult result)
+        out GameHookFrameReadResult result,
+        int destinationPitch = 0,
+        int destinationWidth = 0,
+        int destinationHeight = 0)
     {
         ArgumentNullException.ThrowIfNull(view);
         frame = default;
@@ -167,10 +177,18 @@ internal sealed class GameHookFrameReader
             return Reject(GameHookFrameReadResult.StaleEpoch, out result);
         if (!SlotIsValid(slot, header, sequence))
             return Reject(GameHookFrameReadResult.InvalidSlot, out result);
-        if (destination.Length < slot.ByteCount)
+        int pitch = destinationPitch == 0 ? slot.Stride : destinationPitch;
+        if ((destinationWidth != 0 && destinationWidth != slot.Width) ||
+            (destinationHeight != 0 && destinationHeight != slot.Height) ||
+            pitch < slot.Stride || destination.Length < (long)pitch * (slot.Height - 1) + slot.Stride)
             return Reject(GameHookFrameReadResult.DestinationTooSmall, out result);
 
-        view.CopyTo(payloadOffset, destination[..slot.ByteCount]);
+        if (pitch == slot.Stride)
+            view.CopyTo(payloadOffset, destination[..slot.ByteCount]);
+        else
+            for (int row = 0; row < slot.Height; ++row)
+                view.CopyTo(payloadOffset + (long)row * slot.Stride, destination.Slice(row * pitch, slot.Stride));
+
 
         Interlocked.MemoryBarrier();
         long secondLock = view.ReadInt64Volatile(slotOffset);
@@ -186,7 +204,10 @@ internal sealed class GameHookFrameReader
             slot.Height,
             slot.Stride,
             slot.ByteCount,
-            slot.CursorVisible != 0);
+            slot.CursorVisible != 0,
+            slot.CursorClientX,
+            slot.CursorClientY,
+            slot.CursorHandle);
         result = GameHookFrameReadResult.Success;
         return true;
     }

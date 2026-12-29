@@ -119,9 +119,17 @@ public sealed record Mp4AudioFormat(
 
     /// <summary>
     /// Кадр тишины этого же кодера — им писатель заполняет разрывы в звуке
-    /// (перезапуск звука при смене устройства). null — разрывы не заполняются.
+    /// при смене устройства. Для стандартного AAC-LC есть запасной пакет.
     /// </summary>
     public byte[]? SilentFrame { get; init; }
+
+    internal ReadOnlySpan<byte> SilenceForGap()
+    {
+        if (SilentFrame is { Length: > 0 }) return SilentFrame;
+        if (Channels is 1 or 2 && AudioSpecificConfig.AsSpan().StartsWith(AacLcConfig(SampleRate, Channels)))
+            return Audio.AacSilence.Packet(Channels);
+        throw new InvalidDataException("Невозможно заполнить разрыв звука для этого формата AAC.");
+    }
 
     internal void WriteSampleEntry(BoxWriter w)
     {
@@ -215,7 +223,8 @@ internal static class Mp4Boxes
         w.End();
     }
 
-    public static void Tkhd(BoxWriter w, int trackId, ulong durationMovie, bool audio, int width, int height)
+    public static void Tkhd(BoxWriter w, int trackId, ulong durationMovie, bool audio, int width, int height,
+        ReadOnlySpan<byte> display = default)
     {
         w.BeginFull("tkhd", 1, 0x000003); // enabled | in_movie
         w.U64(0); w.U64(0);
@@ -230,9 +239,18 @@ internal static class Mp4Boxes
         w.U16(0);
         w.U16(audio ? (ushort)0x0100 : (ushort)0);
         w.U16(0);
-        w.UnityMatrix();
-        w.U32((uint)width << 16);
-        w.U32((uint)height << 16);
+        if (display.IsEmpty)
+        {
+            w.UnityMatrix();
+            w.U32((uint)width << 16);
+            w.U32((uint)height << 16);
+        }
+        else
+        {
+            // Матрица 3×3 и оба размера 16.16 хранятся вместе в конце tkhd.
+            if (display.Length != 44) throw new InvalidDataException("Неверная матрица отображения MP4.");
+            w.Bytes(display);
+        }
         w.End();
     }
 

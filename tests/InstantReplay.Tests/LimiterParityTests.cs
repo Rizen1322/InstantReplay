@@ -7,6 +7,40 @@ namespace InstantReplay.Tests;
 public sealed class LimiterParityTests
 {
     [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    [InlineData(6)]
+    [InlineData(8)]
+    [InlineData(10)]
+    public void Isolated_peak_has_linked_stereo_gain_and_never_exceeds_pcm_ceiling(float peak)
+    {
+        float[] block = new float[960];
+        block[200] = peak;
+        block[201] = -.25f * peak;
+        var limiter = new Limiter(2);
+        limiter.Process(block, 480);
+        int at = 2 * (100 + Limiter.LookaheadFrames);
+        Assert.InRange(block[at], .89099f, .891f);
+        Assert.InRange(Math.Abs(block[at + 1] + block[at] / 4), 0, 1e-6f);
+        Assert.Equal(2, block.Count(sample => sample != 0));
+        Assert.InRange(limiter.MinGain, 0, .891f / peak);
+    }
+
+    [Fact]
+    public void Nonfinite_input_does_not_poison_later_audio()
+    {
+        var samples = new float[240];
+        samples[0] = float.PositiveInfinity;
+        samples[1] = float.NegativeInfinity;
+        samples[2] = float.NaN;
+        samples[3] = 0.5f;
+        new Limiter(1).Process(samples, samples.Length);
+        Assert.All(samples, x => Assert.True(float.IsFinite(x)));
+        Assert.Equal(.5f, samples[Limiter.LookaheadFrames + 3]);
+    }
+
+    [Theory]
     [InlineData(1, 44100)]
     [InlineData(1, 48000)]
     [InlineData(2, 48000)]
@@ -51,11 +85,12 @@ public sealed class LimiterParityTests
             for (int i = Math.Max(0, f + 1 - window); i <= f; i++)
                 if (required[i] < target) target = required[i];
             gain += (target - gain) * (target < gain ? attack : release);
+            if (f >= window) gain = Math.Min(gain, required[f - window]);
             min = Math.Min(min, gain);
             for (int c = 0; c < channels; c++)
             {
                 int i = f * channels + c;
-                if (f >= window) expected[i] = Math.Clamp(source[i - window * channels] * gain, -1f, 1f);
+                if (f >= window) expected[i] = Math.Clamp(source[i - window * channels] * gain, -threshold, threshold);
             }
         }
 

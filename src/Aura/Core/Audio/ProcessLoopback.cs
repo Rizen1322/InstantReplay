@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.Diagnostics;
+using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
@@ -58,39 +60,91 @@ internal static class ProcessLoopback
         }
     }
 
-    /// <summary>
-    /// Процесс для записи по имени exe (без «.exe»). У игр часто несколько процессов
-    /// с одним именем (лаунчер, помощник), поэтому берём тот, у кого есть окно,
-    /// а среди них самый ранний: его дети попадут в запись и так.
-    /// </summary>
-    public static int? FindProcess(string name)
+    /// <summary>Один снимок на все имена. Время запуска читаем только для кандидатов и их предков.</summary>
+    internal static AudioProcess[] Targets(string[] names)
     {
-        Process[] all = [];
+        var selected = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
+        var entries = new Dictionary<int, (int Parent, string Name)>();
+        const uint snapshotsProcesses = 2;
+        using var snapshot = CreateToolhelp32Snapshot(snapshotsProcesses, 0);
+        if (snapshot.IsInvalid) throw new Win32Exception();
+        var entry = new ProcessEntry { Size = Marshal.SizeOf<ProcessEntry>() };
+        if (!Process32FirstW(snapshot, ref entry)) throw new Win32Exception();
+        do
+        {
+            if (entry.Id > 0) entries[entry.Id] = (entry.ParentId, Path.GetFileNameWithoutExtension(entry.FileName));
+        }
+        while (Process32NextW(snapshot, ref entry));
+        const int noMoreFiles = 18;
+        if (Marshal.GetLastWin32Error() != noMoreFiles) throw new Win32Exception();
+
+        var candidates = new Dictionary<int, AudioProcess>();
+        foreach (var (pid, info) in entries)
+        {
+            if (!selected.Contains(info.Name)) continue;
+            int id = pid;
+            while (!candidates.ContainsKey(id) && entries.TryGetValue(id, out var item))
+            {
+                if (!TryStarted(id, item.Name, out long? started)) break;
+                candidates.Add(id, new AudioProcess(id, item.Parent, started, item.Name));
+                id = item.Parent;
+            }
+        }
+        return ProcessAudioPlan.Select(candidates.Values, selected);
+    }
+
+    private static readonly int CurrentSession = GetSession();
+
+    private static int GetSession()
+    {
+        using var current = Process.GetCurrentProcess();
+        return current.SessionId;
+    }
+
+    internal static bool StillRunning(AudioProcess target) =>
+        target.Started.HasValue && TryStarted(target.Id, target.Name, out var started) && started == target.Started;
+
+    private static bool TryStarted(int id, string name, out long? started)
+    {
+        started = null;
         try
         {
-            all = Process.GetProcessesByName(name);
-            return all
-                .OrderByDescending(p => SafeHasWindow(p))
-                .ThenBy(p => SafeStart(p))
-                .Select(p => (int?)p.Id)
-                .FirstOrDefault();
+            using var process = Process.GetProcessById(id);
+            if (process.SessionId != CurrentSession ||
+                !StringComparer.OrdinalIgnoreCase.Equals(process.ProcessName, name)) return false;
+            started = process.StartTime.ToUniversalTime().Ticks;
+            return true;
         }
-        catch { return null; }
-        finally
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 5)
         {
-            foreach (var p in all) p.Dispose();
+            // Можно пройти по снимку дальше, но открывать непроверенный PID нельзя.
+            return true;
+        }
+        // Приложение могло завершиться между снимком и чтением. Чужой сеанс и
+        // непроверяемый PID нельзя подключать вместо выбранной программы.
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception)
+        {
+            return false;
         }
     }
 
-    private static bool SafeHasWindow(Process p)
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ProcessEntry
     {
-        try { return p.MainWindowHandle != IntPtr.Zero; } catch { return false; }
+        internal int Size, Usage, Id;
+        internal nuint Heap;
+        internal int Module, Threads, ParentId, Priority, Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] internal string FileName;
     }
 
-    private static DateTime SafeStart(Process p)
-    {
-        try { return p.StartTime; } catch { return DateTime.MaxValue; }
-    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeFileHandle CreateToolhelp32Snapshot(uint flags, uint processId);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool Process32FirstW(SafeFileHandle snapshot, ref ProcessEntry entry);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool Process32NextW(SafeFileHandle snapshot, ref ProcessEntry entry);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ActivationParams

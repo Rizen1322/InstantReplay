@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Text;
+using Aura.Core.SystemIntegration;
+using InstantReplaySetup;
 using Microsoft.Win32;
 
 namespace AuraUninstall;
@@ -11,15 +12,13 @@ internal static class Program
     private const string OldAppName = "Instant Replay";
     private const string ProcessName = "Aura";
     private const string OldProcessName = "InstantReplay";
-    private const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Aura";
-    private const string OldUninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\InstantReplay";
+
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string IdentityPackageName = "Rizen1322.Aura";
-    private const string InstallMarkerName = ".aura-install-root";
+
 
     private const uint MbOk = 0;
     private const uint MbOkCancel = 1;
-    private const uint MbIconInformation = 0x40;
+
     private const uint MbIconWarning = 0x30;
     private const int IdOk = 1;
 
@@ -38,8 +37,10 @@ internal static class Program
                 {
                     var psi = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true, Verb = "runas" };
                     foreach (string arg in args) psi.ArgumentList.Add(arg);
-                    Process.Start(psi);
-                    return 0;
+                    using var elevated = Process.Start(psi);
+                    if (elevated is null) return 3;
+                    elevated.WaitForExit();
+                    return elevated.ExitCode;
                 }
                 catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
                 {
@@ -47,15 +48,17 @@ internal static class Program
                 }
             }
 
+        bool silent = args.Any(arg => arg.Equals("/silent", StringComparison.OrdinalIgnoreCase) ||
+                                      arg.Equals("--silent", StringComparison.OrdinalIgnoreCase));
         if (!UninstallLayout.TryResolveInstallRoot(Environment.ProcessPath, out string root) ||
             !UninstallLayout.IsSafeInstallRoot(root, Environment.ProcessPath))
         {
-            MessageBoxW(0, "Не удалось определить безопасную папку установки.", "Aura", MbOk | MbIconWarning);
+            const string error = "Не удалось определить безопасную папку установки.";
+            InstallRemoval.Log(error);
+            if (!silent) MessageBoxW(0, error, "Aura", MbOk | MbIconWarning);
             return 2;
         }
 
-        bool silent = args.Any(arg => arg.Equals("/silent", StringComparison.OrdinalIgnoreCase) ||
-                                      arg.Equals("--silent", StringComparison.OrdinalIgnoreCase));
         if (!silent && MessageBoxW(
                 0,
                 "Удалить Aura?\n\nЗаписи и настройки останутся на месте.",
@@ -65,52 +68,51 @@ internal static class Program
 
         try
         {
-            StopProcesses();
-            DeleteShortcuts();
-            DeleteRegistration();
-            DeleteScheduledTasks();
-            UnregisterIdentityPackage();
-            ScheduleDirectoryRemoval(root);
-
-            if (!silent)
-                MessageBoxW(0, "Aura удалена. Записи и настройки сохранены.", "Aura", MbOk | MbIconInformation);
+            using var exclusive = InstallOperation.AcquireExclusive();
+            string app = Path.Combine(root, "app");
+            InstalledFiles.Inspect(app);
+            InstallShutdown.Close([root]);
+            InstallShutdown.EnsureClosed([root]);
+            string? pending = null;
+            InstallRemoval.Apply(root, Environment.ProcessPath, () =>
+            {
+                DeleteShortcuts();
+                DeleteLegacyRunEntries();
+                DeleteScheduledTasks();
+                InstallComponents.RemoveIdentityPackage(InstallComponents.RunPowerShell);
+                DeleteBundledFfmpeg(root);
+            }, () => InstallRemoval.Unregister(root), file =>
+            {
+                InstallRemoval.ScheduleCleanup(file, silent);
+                pending = file;
+            });
+            // Здесь 0 подтверждает передачу последнего шага. Помощник ждёт выхода
+            // именно этого процесса и пишет окончательный результат в setup.log.
+            if (pending is not null) InstallRemoval.Log($"Очистка передана помощнику. Файл {pending}");
             return 0;
         }
         catch (Exception ex)
         {
-            MessageBoxW(0, $"Не удалось удалить Aura:\n\n{ex.Message}", "Aura", MbOk | MbIconWarning);
+            InstallRemoval.Log($"Ошибка удаления Aura: {ex.Message}");
+            if (!silent) MessageBoxW(0, $"Не удалось удалить Aura:\n\n{ex.Message}", "Aura", MbOk | MbIconWarning);
             return 3;
         }
     }
 
-    private static void StopProcesses()
+    private static void DeleteBundledFfmpeg(string root)
     {
-        bool asked = false;
-        try
+        string standardRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Aura");
+        if (!Path.TrimEndingDirectorySeparator(root).Equals(standardRoot, StringComparison.OrdinalIgnoreCase)) return;
+        string folder = Path.Combine(root, "ffmpeg");
+        if (!Directory.Exists(folder) || UninstallLayout.HasReparsePoint(folder)) return;
+        // Установщик FFmpeg кладёт сюда только исполняемый файл. Остальное может
+        // принадлежать пользователю, включая записи и скриншоты.
+        TryDelete(Path.Combine(folder, "ffmpeg.exe"));
+        try { Directory.Delete(folder, recursive: false); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            if (EventWaitHandle.TryOpenExisting(@"Global\Aura.Quit", out var quit))
-                using (quit) asked = quit.Set();
+            InstallRemoval.Log($"Папка ffmpeg оставлена на диске: {ex.Message}");
         }
-        catch { }
-
-        int current = Environment.ProcessId;
-        foreach (string name in new[] { ProcessName, OldProcessName, "Aura.EncoderHost" })
-            foreach (Process process in Process.GetProcessesByName(name))
-            {
-                using (process)
-                {
-                    if (process.Id == current) continue;
-                    try
-                    {
-                        if (!process.WaitForExit(asked ? 5000 : 0))
-                        {
-                            process.Kill();
-                            process.WaitForExit(3000);
-                        }
-                    }
-                    catch { }
-                }
-            }
     }
 
     private static void DeleteShortcuts()
@@ -131,97 +133,22 @@ internal static class Program
         }
     }
 
-    private static void DeleteRegistration()
+    private static void DeleteLegacyRunEntries()
     {
-        try { Registry.LocalMachine.DeleteSubKeyTree(UninstallKey, throwOnMissingSubKey: false); } catch { }
-        try { Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, throwOnMissingSubKey: false); } catch { }
-        try { Registry.CurrentUser.DeleteSubKeyTree(OldUninstallKey, throwOnMissingSubKey: false); } catch { }
-        try
-        {
-            using RegistryKey? run = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
-            run?.DeleteValue(ProcessName, throwOnMissingValue: false);
-            run?.DeleteValue(OldProcessName, throwOnMissingValue: false);
-        }
-        catch { }
+        using RegistryKey? run = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
+        run?.DeleteValue(ProcessName, throwOnMissingValue: false);
+        run?.DeleteValue(OldProcessName, throwOnMissingValue: false);
     }
 
     private static void DeleteScheduledTasks()
     {
-        foreach (string task in new[] { AppName, OldProcessName })
-            Run("schtasks.exe", $"/Delete /TN \"{task}\" /F", 5000);
-    }
-
-    private static void UnregisterIdentityPackage()
-    {
-        Run(
-            "powershell.exe",
-            $"-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass " +
-            $"-Command \"Get-AppxPackage -Name '{IdentityPackageName}' | Remove-AppxPackage -ErrorAction SilentlyContinue\"",
-            60000);
-    }
-
-    private static void ScheduleDirectoryRemoval(string root)
-    {
-        string fullRoot = Path.GetFullPath(root);
-        string appDir = Path.Combine(fullRoot, "app");
-        string marker = Path.Combine(fullRoot, InstallMarkerName);
-        string legacyUninstaller = Path.Combine(fullRoot, "Uninstall.exe");
-        string ffmpegDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Aura", "ffmpeg");
-
-        TryDelete(legacyUninstaller);
-        TryDelete(marker);
-
-        string escapedRoot = fullRoot.Replace("'", "''", StringComparison.Ordinal);
-        string escapedApp = appDir.Replace("'", "''", StringComparison.Ordinal);
-        string escapedMarker = marker.Replace("'", "''", StringComparison.Ordinal);
-        string escapedLegacy = legacyUninstaller.Replace("'", "''", StringComparison.Ordinal);
-        string escapedFfmpeg = ffmpegDir.Replace("'", "''", StringComparison.Ordinal);
-        string script =
-            "Start-Sleep -Seconds 2; " +
-            $"$root = '{escapedRoot}'; $app = '{escapedApp}'; $ffmpeg = '{escapedFfmpeg}'; " +
-            "function Test-NoReparse([string]$p) { " +
-            "  if (-not (Test-Path -LiteralPath $p)) { return $true } " +
-            "  $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; " +
-            "  return ($null -ne $item) -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) " +
-            "}; " +
-            "if ((Test-NoReparse $root) -and (Test-NoReparse $app)) { " +
-            "  if (Test-Path -LiteralPath $app) { Remove-Item -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue }; " +
-            "  if ((Test-NoReparse $ffmpeg) -and (Test-Path -LiteralPath $ffmpeg)) { Remove-Item -LiteralPath $ffmpeg -Recurse -Force -ErrorAction SilentlyContinue }; " +
-            $"  Remove-Item -LiteralPath '{escapedMarker}' -Force -ErrorAction SilentlyContinue; " +
-            $"  Remove-Item -LiteralPath '{escapedLegacy}' -Force -ErrorAction SilentlyContinue; " +
-            "  if ((Test-Path -LiteralPath $root) -and ((Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)) { " +
-            "    Remove-Item -LiteralPath $root -Force -ErrorAction SilentlyContinue " +
-            "  } " +
-            "}";
-        string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-        Process.Start(new ProcessStartInfo(
-            "powershell.exe",
-            $"-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {encoded}")
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WindowStyle = ProcessWindowStyle.Hidden
-        });
-    }
-
-    private static void Run(string fileName, string arguments, int timeoutMs)
-    {
-        try
-        {
-            using Process? process = Process.Start(new ProcessStartInfo(fileName, arguments)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden
-            });
-            if (process is null) return;
-            if (!process.WaitForExit(timeoutMs)) process.Kill();
-        }
-        catch { }
+        using var current = System.Security.Principal.WindowsIdentity.GetCurrent();
+        string sid = current.User?.Value ?? throw new IOException("Не удалось определить пользователя задачи автозапуска.");
+        InstallComponents.RemoveStartupTask(sid, InstallComponents.RunPowerShell);
     }
 
     private static void TryDelete(string path)
     {
-        try { if (File.Exists(path)) File.Delete(path); } catch { }
+        if (File.Exists(path)) File.Delete(path);
     }
 }

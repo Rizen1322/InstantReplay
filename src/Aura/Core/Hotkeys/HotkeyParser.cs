@@ -27,7 +27,7 @@ public static class HotkeyParser
     /// <summary>Кнопка мыши, а не клавиша: по такому биндy нужен хук мыши.</summary>
     public static bool IsMouseButton(uint vk) => vk is 0x04 or 0x05 or 0x06;
 
-    public static bool TryParse(string combo, out (uint vk, bool ctrl, bool shift, bool alt, bool win) result)
+    public static bool TryParse(string? combo, out (uint vk, bool ctrl, bool shift, bool alt, bool win) result)
     {
         result = default;
         if (string.IsNullOrWhiteSpace(combo)) return false;
@@ -35,18 +35,20 @@ public static class HotkeyParser
         bool ctrl = false, shift = false, alt = false, win = false;
         uint vk = 0;
 
-        foreach (var raw in combo.Split('+', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+        foreach (var raw in combo.Split('+', StringSplitOptions.TrimEntries))
         {
             switch (raw.ToLowerInvariant())
             {
-                case "ctrl" or "control": ctrl = true; break;
-                case "shift": shift = true; break;
-                case "alt": alt = true; break;
-                case "win" or "windows": win = true; break;
+                case "ctrl" or "control" when !ctrl: ctrl = true; break;
+                case "shift" when !shift: shift = true; break;
+                case "alt" when !alt: alt = true; break;
+                case "win" or "windows" when !win: win = true; break;
                 default:
-                    if (raw.Length == 1 && char.IsLetterOrDigit(raw[0]))
+                    if (vk != 0) return false;
+                    if (raw.Length == 1 && char.IsAsciiLetterOrDigit(raw[0]))
                         vk = char.ToUpperInvariant(raw[0]);
-                    else if (raw.Length is 2 or 3 && (raw[0] is 'F' or 'f') && int.TryParse(raw[1..], out int f) && f is >= 1 and <= 24)
+                    else if (raw.Length is 2 or 3 && (raw[0] is 'F' or 'f') &&
+                             raw[1..].All(char.IsAsciiDigit) && int.TryParse(raw[1..], out int f) && f is >= 1 and <= 24)
                         vk = (uint)(0x70 + f - 1); // VK_F1..F24
                     else if (Special.TryGetValue(raw, out var s))
                         vk = s;
@@ -63,7 +65,7 @@ public static class HotkeyParser
     /// Нормализованная запись сочетания: "alt + shift+f10" и "Shift+Alt+F10" — одно и то же.
     /// Пустая строка, если разобрать не удалось.
     /// </summary>
-    public static string Normalize(string combo)
+    public static string Normalize(string? combo)
     {
         if (!TryParse(combo, out var key)) return "";
         var parts = new List<string>(4);

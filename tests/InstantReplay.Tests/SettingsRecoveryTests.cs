@@ -34,12 +34,11 @@ public sealed class SettingsRecoveryTests
     public void Task_command_is_xml_decoded_before_path_comparison()
     {
         const string path = @"C:\Игры & приложения\Aura\app\Aura.exe";
-        string xml = """
-            <Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-              <Actions><Exec><Command>"C:\Игры &amp; приложения\Aura\app\Aura.exe"</Command></Exec></Actions>
-            </Task>
-            """;
-        Assert.True(StartupManager.TaskMatches(xml, path));
-        Assert.False(StartupManager.TaskMatches(xml, @"C:\other\Aura.exe"));
+        const string user = "S-1-5-21-99";
+        var store = new DesktopStartupTests.Store();
+        StartupTaskPolicy.Apply(store, user, path, true, id => id == user);
+        Assert.Contains("Игры &amp; приложения", store.Tasks[StartupTaskPolicy.Name(user)]);
+        Assert.True(StartupTaskPolicy.IsEnabled(store, user, path, id => id == user));
+        Assert.False(StartupTaskPolicy.IsEnabled(store, user, @"C:\other\Aura.exe", id => id == user));
     }
 }

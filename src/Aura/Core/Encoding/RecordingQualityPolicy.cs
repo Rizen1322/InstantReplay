@@ -26,6 +26,15 @@ internal static class RecordingQualityPolicy
     public const int MinimumMbps = 4;
     public const int MaximumMbps = 150;
 
+    public static RecordingQualityTier? SelectedTier(AppSettings settings)
+    {
+        if (settings.ManualBitrate) return null;
+        foreach (var tier in Enum.GetValues<RecordingQualityTier>())
+            if (BitrateMbps(tier, settings.VerticalResolution, settings.Fps, settings.Codec) == settings.BitrateMbps)
+                return tier;
+        return null;
+    }
+
     public static int BitrateMbps(
         RecordingQualityTier tier,
         int height,

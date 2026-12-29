@@ -37,6 +37,8 @@
                             <TextBlock Text="{l:Tr 'Запускать вместе с Windows', 'Start with Windows'}" Style="{StaticResource RowLabel}" VerticalAlignment="Center" Margin="0,0,16,0"/>
                             <c:Switch x:Name="AutoStart" Click="System_Changed"/>
                         </c:AdaptiveRow>
+                        <TextBlock x:Name="StartupWarning" Margin="16,0,16,10" TextWrapping="Wrap" Visibility="Collapsed"
+                                   Foreground="{DynamicResource Tx2Brush}"/>
                         <c:AdaptiveRow Margin="16,12,16,12">
                             <TextBlock Text="{l:Tr 'Стартовать свёрнутым в трей', 'Start minimized to tray'}" Style="{StaticResource RowLabel}" VerticalAlignment="Center" Margin="0,0,16,0"/>
                             <c:Switch x:Name="StartInTray" Click="System_Changed"/>

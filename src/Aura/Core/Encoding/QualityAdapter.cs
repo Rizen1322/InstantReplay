@@ -40,9 +40,9 @@ internal sealed class QualityAdapter
     private readonly CodecApi? _codecApi;
     private readonly int _fps;
 
-    private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
+    private long _lastCheckMs;
     private long _nextCheckMs = WindowMs;
-    private long _lastEncoded, _lastSubmitted, _lastBlocked, _lastDropped;
+    private long _lastEncoded, _lastSubmitted, _lastBlocked, _lastDropped, _lastDeferred;
     private int _calmWindows;
     private int _recoveryNeeded = RecoveryWindows;
     private bool _recoveryAttempted;
@@ -92,18 +92,28 @@ internal sealed class QualityAdapter
         // Диапазон зависит от MFT. Стандартный энкодер допускает 0–100, а
         // NVIDIA HEVC на RTX 3070 сообщает 0–33 и молча зажимает 50/75 до 33.
         // Берём реальный максимум вместо фиктивного универсального числа.
-        if (codecApi.TryGetUIntRange(CodecApiGuids.AVEncCommonQualityVsSpeed, out uint min, out uint max))
+        var key = CodecApiGuids.AVEncCommonQualityVsSpeed;
+        bool hasRange = codecApi.TryGetUIntRange(key, out uint min, out uint max);
+        if (hasRange) _qualityPreset = Math.Clamp(_qualityPreset, min, max);
+        bool applied = codecApi.SetDirect(key, _qualityPreset, out var error);
+        if (codecApi.TryReadUInt(key, out uint accepted))
+            _qualityPreset = accepted;
+        else if (!applied)
         {
-            _qualityPreset = max >= 75 ? 75 : max;
-            _fallbackPreset = Math.Clamp((uint)Math.Round(_qualityPreset * 0.75), min, _qualityPreset);
+            _unavailable = true;
+            Log.Warn("Encoder", $"Пресет качества не установлен и не прочитан: {error}");
+            return;
         }
-        codecApi.Set(CodecApiGuids.AVEncCommonQualityVsSpeed, _qualityPreset);
-        if (codecApi.TryReadUInt(CodecApiGuids.AVEncCommonQualityVsSpeed, out uint accepted))
-            Preset = _qualityPreset = accepted;
-        else
-            Preset = _qualityPreset;
-        if (_fallbackPreset == 0 || _fallbackPreset >= _qualityPreset)
-            _fallbackPreset = (uint)Math.Round(_qualityPreset * 0.75);
+
+        Preset = _qualityPreset;
+        if (hasRange || _fallbackPreset >= Preset)
+            _fallbackPreset = Math.Max(min, (uint)Math.Round(Preset * 0.75));
+        if (_fallbackPreset >= Preset)
+        {
+            _unavailable = true;
+            Log.Info("Encoder", $"Текущий пресет {Preset} уже минимальный");
+            return;
+        }
 
         Log.Info("Encoder", $"Пресет качества: {Preset} (аварийный {_fallbackPreset})");
     }
@@ -119,33 +129,41 @@ internal sealed class QualityAdapter
     /// Слабая видеокарта попадает сюда сама собой: у неё окно «не справляется»
     /// наступает в первые же секунды записи.
     /// </summary>
-    public void Tick(long encoded, long submitted, long pacerBlocked, long dropped)
+    public void Tick(long nowMs, long encoded, long submitted, long pacerBlocked, long dropped, long deferred)
     {
-        if (_clock.ElapsedMilliseconds < _nextCheckMs) return;
-        _nextCheckMs = _clock.ElapsedMilliseconds + WindowMs;
+        if (nowMs < _nextCheckMs) return;
+        double seconds = (nowMs - _lastCheckMs) / 1000.0;
+        _lastCheckMs = nowMs;
+        _nextCheckMs = nowMs + WindowMs;
 
         long dEncoded = encoded - _lastEncoded;
         long dSubmitted = submitted - _lastSubmitted;
         long dBlocked = pacerBlocked - _lastBlocked;
         long dDropped = dropped - _lastDropped;
+        long dDeferred = deferred - _lastDeferred;
         _lastEncoded = encoded; _lastSubmitted = submitted;
         _lastBlocked = pacerBlocked; _lastDropped = dropped;
+        _lastDeferred = deferred;
 
-        double target = _fps * (WindowMs / 1000.0);
+        // Полная очередь останавливает преобразование ещё до SubmitFrame.
+        // Учитываем разные отложенные кадры отдельно, так как тот же кадр
+        // может позднее попасть в submitted. Повторные попытки не суммируем.
+        double target = _fps * seconds;
+        bool fed = dSubmitted >= target * 0.9;
+        bool pressure = Math.Max(dDeferred, dDropped) >= Math.Max(3, target * .05);
+        bool encoderBound = dEncoded < target * 0.9 &&
+                            (pressure || (fed && (dBlocked > 0 || dDropped > 0)));
+        bool calm = fed && dEncoded >= target * 0.95 && dDropped == 0 && dDeferred == 0 && dBlocked == 0;
+        if (!encoderBound && !calm)
+        {
+            // Редкие обновления экрана ничего не говорят о запасе производительности.
+            _calmWindows = 0;
+            _lowLatencyCalmWindows = 0;
+            return;
+        }
 
-        // Условие «упирается ЭНКОДЕР» требует, чтобы кадры до энкодера вообще ДОШЛИ.
-        //
-        // ЗАЧЕМ. В логе 14 сентября окно с отставанием было засчитано энкодеру, хотя
-        // виноват был захват: WGC перестала присылать кадры («поток кадров
-        // остановился»), подача упала до 35.8 из 60 кадров в секунду, и счётчик
-        // молчания пейсера вырос вместе с ней. Итогом стали два неверных решения
-        // разом — пресет упал до аварийного и попытка отдать режим низкой задержки
-        // была потрачена впустую. Если пейсер не подал целевое число кадров, энкодер
-        // этой работы и не получал, и спрашивать с него нечего.
-        bool fedEnough = dSubmitted >= target * 0.9;
-        bool encoderBound = fedEnough && dEncoded < target * 0.9 && (dBlocked > 0 || dDropped > 0);
-
-        TickLowLatency(encoderBound, dEncoded);
+        double encodedFps = dEncoded / seconds;
+        TickLowLatency(encoderBound, encodedFps);
         if (_unavailable) return;
 
         if (encoderBound)
@@ -163,7 +181,7 @@ internal sealed class QualityAdapter
                     Log.Info("Encoder", $"Возврат к качеству не удержался — следующая попытка " +
                                         $"через {_recoveryNeeded * WindowMs / 1000} с");
                 }
-                Apply(_fallbackPreset, $"энкодер не успевает ({dEncoded / (WindowMs / 1000.0):F0} из {_fps} fps)");
+                Apply(_fallbackPreset, $"энкодер не успевает ({encodedFps:F0} из {_fps} fps)");
                 _recoveryAttempted = false;
             }
         }
@@ -186,7 +204,7 @@ internal sealed class QualityAdapter
     /// Одна попытка за сеанс отдать качество вместо низкой задержки, и немедленный
     /// возврат, если энкодер после этого не справляется.
     /// </summary>
-    private void TickLowLatency(bool encoderBound, long encodedInWindow)
+    private void TickLowLatency(bool encoderBound, double encodedFps)
     {
         if (_codecApi is null || !_lowLatencyStartsOn) return;
 
@@ -199,7 +217,7 @@ internal sealed class QualityAdapter
             _lowLatencyTrialDone = true;
             if (SetLowLatency(true))
                 Log.Info("Encoder", "Без режима низкой задержки энкодер не успевает " +
-                                    $"({encodedInWindow / (WindowMs / 1000.0):F0} из {_fps} fps) — " +
+                                    $"({encodedFps:F0} из {_fps} fps) — " +
                                     "режим возвращён, качество определяется битрейтом");
             return;
         }
@@ -237,6 +255,13 @@ internal sealed class QualityAdapter
         string failure = "интерфейс недоступен";
         if (_codecApi is not null && _codecApi.SetDirect(CodecApiGuids.AVEncCommonQualityVsSpeed, value, out failure))
         {
+            if (_codecApi.TryReadUInt(CodecApiGuids.AVEncCommonQualityVsSpeed, out var accepted) && accepted != value)
+            {
+                Preset = accepted;
+                _unavailable = true;
+                Log.Warn("Encoder", $"Запрошен пресет {value}, драйвер оставил {accepted}. Адаптация приостановлена");
+                return;
+            }
             Preset = value;
             Log.Info("Encoder", $"Пресет качества → {value} ({reason})");
             return;

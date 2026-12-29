@@ -20,20 +20,14 @@ internal static class EncoderQueueAdmissionPolicy
         bool incomingDuplicate,
         int queueDepth,
         int maximumDepth,
-        bool encoderBehind,
-        int firstDuplicateIndex,
-        double oldestAgeMs = 0)
+        int firstDuplicateIndex)
     {
         if (queueDepth < 0) throw new ArgumentOutOfRangeException(nameof(queueDepth));
         if (maximumDepth <= 0) throw new ArgumentOutOfRangeException(nameof(maximumDepth));
         if (queueDepth > maximumDepth) throw new ArgumentOutOfRangeException(nameof(queueDepth));
 
-        if (incomingDuplicate)
-            return queueDepth < maximumDepth
-                ? EncoderQueueAdmission.Append
-                : EncoderQueueAdmission.RejectDuplicate;
-
         if (queueDepth < maximumDepth) return EncoderQueueAdmission.Append;
+        if (incomingDuplicate) return EncoderQueueAdmission.RejectDuplicate;
         return firstDuplicateIndex >= 0
             ? EncoderQueueAdmission.EvictDuplicate
             : EncoderQueueAdmission.EvictOldestReal;

@@ -5,6 +5,10 @@ public sealed record AudioEvent(int Track, TimeSpan Start, TimeSpan End, double 
 {
     public TimeSpan? Position { get; init; }
     public string? SourcePath { get; init; }
+    // У отделённого звука позиция абсолютна. После G отсчитываем сдвиг
+    // от места владельца в момент привязки, не меняя исходные снимки отмены.
+    internal TimeSpan? OwnerStart { get; init; }
+    internal Guid? OwnerId { get; init; }
     public double Gain => Muted || Removed ? 0 : Volume;
 }
 
@@ -83,15 +87,40 @@ public static class AssemblyAudio
         };
     }
 
+    internal static bool BelongsTo(VideoSegment part, AudioEvent audio) =>
+        (!audio.OwnerId.HasValue || audio.OwnerId.Value == part.Id) &&
+        (audio.SourcePath is null || string.Equals(audio.SourcePath, part.Path, StringComparison.OrdinalIgnoreCase));
+
+    internal static TimeSpan PositionAt(VideoSegment part, AudioEvent audio, TimeSpan offset)
+    {
+        var position = audio.Position ?? throw new InvalidOperationException("Не задана позиция звука.");
+        if (!part.AudioLinked || audio.OwnerStart is not TimeSpan anchor || !BelongsTo(part, audio)) return position;
+        var shifted = position + (offset - anchor);
+        return shifted < TimeSpan.Zero ? TimeSpan.Zero : shifted;
+    }
+
+    public static VideoSegment Relink(VideoSegment part, double offset) => part with
+    {
+        AudioLinked = true,
+        AudioEvents = part.AudioEvents.Select(e => e.Position.HasValue && BelongsTo(part, e)
+            ? e with { OwnerStart = TimeSpan.FromSeconds(offset), OwnerId = part.Id } : e).ToArray()
+    };
+
     public static VideoSegment Unlink(VideoSegment part, double offset, int count)
     {
-        if (part.AudioDetached) return part with { AudioLinked = false };
+        var at = TimeSpan.FromSeconds(offset);
+        if (part.AudioDetached) return part with
+        {
+            AudioLinked = false,
+            AudioEvents = part.AudioEvents.Select(e => e.Position.HasValue && BelongsTo(part, e)
+                ? e with { Position = PositionAt(part, e, at), OwnerStart = at, OwnerId = part.Id } : e).ToArray()
+        };
         return part with
         {
             AudioLinked = false, AudioDetached = true,
             AudioEvents = part.AudioEvents.Where(e => e.Position is not null).Concat(Enumerable.Range(0, count)
                 .Where(t => part.AudioTrack < 0 || part.AudioTrack == t).SelectMany(t => Events(part, t).Select(e => e with
-                { Position = TimeSpan.FromSeconds(offset) + e.Start - part.Start, SourcePath = part.Path }))).ToArray()
+                    { Position = at + e.Start - part.Start, SourcePath = part.Path, OwnerStart = at, OwnerId = part.Id }))).ToArray()
         };
     }
 
@@ -99,18 +128,23 @@ public static class AssemblyAudio
     {
         var left = part.AudioEvents.Where(a => a.Position is null).ToList();
         var right = left.ToList();
-        TimeSpan cut = TimeSpan.FromSeconds(offset) + at - part.Start;
-        foreach (var audio in part.AudioEvents.Where(a => a.Position is not null))
+        var start = TimeSpan.FromSeconds(offset);
+        TimeSpan cut = start + at - part.Start;
+        var rightId = Guid.NewGuid();
+        foreach (var original in part.AudioEvents.Where(a => a.Position is not null))
         {
-            if (!part.AudioLinked || audio.SourcePath is not null && audio.SourcePath != part.Path || audio.Position + audio.End - audio.Start <= cut) left.Add(audio);
-            else if (audio.Position >= cut) right.Add(audio);
+            if (!part.AudioLinked || !BelongsTo(part, original)) { left.Add(original); continue; }
+            var audio = original with { Position = PositionAt(part, original, start), OwnerStart = start, OwnerId = part.Id };
+            if (audio.Position + audio.End - audio.Start <= cut) left.Add(audio);
+            else if (audio.Position >= cut) right.Add(audio with { OwnerStart = cut, OwnerId = rightId });
             else
             {
                 TimeSpan source = audio.Start + cut - audio.Position!.Value;
-                left.Add(audio with { End = source }); right.Add(audio with { Start = source, Position = cut });
+                left.Add(audio with { End = source });
+                right.Add(audio with { Start = source, Position = cut, OwnerStart = cut, OwnerId = rightId });
             }
         }
-        return (part with { End = at, AudioEvents = left.ToArray() }, part with { Id = Guid.NewGuid(), Start = at, Gap = TimeSpan.Zero, AudioEvents = right.ToArray() });
+        return (part with { End = at, AudioEvents = left.ToArray() }, part with { Id = rightId, Start = at, Gap = TimeSpan.Zero, AudioEvents = right.ToArray() });
     }
 
     public static IReadOnlyList<AssemblySound> Sounds(IReadOnlyList<VideoSegment> parts, Func<string, int> trackCount)
@@ -124,8 +158,9 @@ public static class AssemblyAudio
             for (int e = 0; e < part.AudioEvents.Count; e++)
             {
                 var audio = part.AudioEvents[e];
-                if (audio.Position is TimeSpan position)
-                    result.Add(new(i, e, audio.SourcePath ?? part.Path, audio.Track, audio.Start, audio.End, position, audio.Gain, audio.Removed));
+                if (audio.Position.HasValue)
+                    result.Add(new(i, e, audio.SourcePath ?? part.Path, audio.Track, audio.Start, audio.End,
+                        PositionAt(part, audio, offset), audio.Gain, audio.Removed));
             }
             if (!part.AudioDetached)
             for (int track = 0; track < trackCount(part.Path); track++)

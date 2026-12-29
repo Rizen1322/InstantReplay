@@ -13,10 +13,13 @@ if (args is ["--recovery", var input])
     RecoveryCheck.Run(input);
     return;
 }
-bool accelerated = args is [_, _, "--accelerated"];
-if ((!accelerated && args.Length != 2) || !int.TryParse(args[1], out int seconds) || seconds is < 12 or > 86400 ||
+bool accelerated = args.Skip(2).Contains("--accelerated");
+bool disk = args.Skip(2).Contains("--disk");
+if (args.Length != 2 + (accelerated ? 1 : 0) + (disk ? 1 : 0) ||
+    !int.TryParse(args[1], out int seconds) || seconds is < 12 or > 86400 ||
     seconds % 60 is > 0 and < 12)
-    throw new ArgumentException("ReplaySoak.SelfCheck <fixture-directory> <seconds: 12..86400, stop at a minute boundary or after the 12 s cycle> [--accelerated]");
+    throw new ArgumentException("ReplaySoak.SelfCheck <fixture-directory> <seconds: 12..86400, stop at a minute boundary or after the 12 s cycle> [--accelerated] [--disk]");
+if (disk && !OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Disk replay requires Windows.");
 const long Second = TimeSpan.TicksPerSecond;
 const int Fps = 60, Length = 20;
 var root = Path.GetFullPath(args[0]);
@@ -47,7 +50,8 @@ var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 640, 360, [],
 Log.Init(Path.Combine(output, "logs"));
 using var self = Process.GetCurrentProcess();
 using var csv = new StreamWriter(Path.Combine(output, "metrics.csv")) { AutoFlush = true };
-csv.WriteLine("frames,elapsed_s,cpu_s,rss_bytes,handles,managed_bytes,allocated_bytes,ring_bytes,audio_bytes,drops,max_add_us,max_late_ms,finish_ms,save_ms,after_gc_bytes,committed_bytes,gen2");
+csv.WriteLine("frames,elapsed_s,cpu_s,rss_bytes,handles,managed_bytes,allocated_bytes,ring_bytes,audio_bytes,drops,max_add_us,max_late_ms,finish_ms,save_ms,after_gc_bytes,committed_bytes,gen2," +
+              "disk,arena_resident_bytes,arena_reserved_bytes,flush_backlog,flush_errors,unlock_errors,max_wake_late_ms");
 var video = OperatingSystem.IsWindows() ? new ReplayVideoBuffer() : new ReplayVideoBuffer((size, _) => new TestArena(size));
 var audio = new ReplayAudioBuffer();
 ManualRecorder? writer = null;
@@ -55,17 +59,22 @@ video.MaxDurationTicks = audio.MaxDurationTicks = Length * Second;
 var clock = Stopwatch.StartNew();
 try
 {
-    video.Allocate(6_000_000, Length);
+    video.Allocate(6_000_000, Length, disk ? output : null);
+    if (video.OnDisk != disk) throw new InvalidDataException("Unexpected replay storage.");
     audio.Allocate(Length, game: true, mic: true);
     int audioIndex = 0;
-    double addUs = 0, lateMs = 0, finishMs = 0, saveMs = 0;
+    double addUs = 0, lateMs = 0, wakeLateMs = 0, finishMs = 0, saveMs = 0;
     for (int i = 0; i < seconds * Fps; i++)
     {
         long pts = i * Second / Fps, end = (i + 1L) * Second / Fps;
         if (!accelerated)
         {
             long wait = pts - clock.Elapsed.Ticks;
-            if (wait > 0) Thread.Sleep(TimeSpan.FromTicks(wait));
+            if (wait > 0)
+            {
+                Thread.Sleep(TimeSpan.FromTicks(wait));
+                wakeLateMs = Math.Max(wakeLateMs, (clock.Elapsed.Ticks - pts) / 10000.0);
+            }
             lateMs = Math.Max(lateMs, (clock.Elapsed.Ticks - pts) / 10000.0);
         }
         int phase = i % (60 * Fps);
@@ -119,7 +128,7 @@ try
             try
             {
                 if (snapshot.Count != 5 * Fps || !snapshot[0].IsKeyframe) throw new InvalidDataException("Bad replay boundary.");
-                var sound = audio.Snapshot(snapshot[0].PtsTicks, end, null, tracks.Select(t => t.Kind).ToArray());
+                var sound = audio.SnapshotForClip(snapshot[0].PtsTicks, end, null, tracks.Select(t => t.Kind).ToArray());
                 string file = ReplaySaver.Save(Path.Combine(output, $"replay-{i}.mp4"), snapshot, format, sound, tracks);
                 if (!Mp4Defragment.IsCompleteProgressive(file)) throw new InvalidDataException("Bad replay.");
                 video.CommitReplay(token);
@@ -131,17 +140,25 @@ try
         // Только для отдельного ускоренного теста достижимых объектов.
         // В часовом прогоне с реальным темпом сборщиком управляет сама среда .NET.
         long live = accelerated && (i + 1) % (600 * Fps) == 0 ? GC.GetTotalMemory(true) : 0;
+        var arena = video.GetMemoryStats();
         self.Refresh();
         csv.WriteLine($"{i+1},{clock.Elapsed.TotalSeconds:F4},{self.TotalProcessorTime.TotalSeconds:F4},{self.WorkingSet64}," +
             $"{self.HandleCount},{GC.GetTotalMemory(false)},{GC.GetTotalAllocatedBytes()},{video.TotalBytes},{audio.TotalBytes},{video.DroppedFrames}," +
-            $"{addUs:F2},{lateMs:F2},{finishMs:F3},{saveMs:F3},{live},{GC.GetGCMemoryInfo().TotalCommittedBytes},{GC.CollectionCount(2)}");
-        addUs = lateMs = finishMs = saveMs = 0;
+            $"{addUs:F2},{lateMs:F2},{finishMs:F3},{saveMs:F3},{live},{GC.GetGCMemoryInfo().TotalCommittedBytes},{GC.CollectionCount(2)}," +
+            $"{(arena.OnDisk ? 1 : 0)},{arena.ResidentBytes},{arena.ReservedAddressBytes},{arena.FlushBacklog},{arena.FlushErrors},{arena.UnlockErrors},{wakeLateMs:F2}");
+        addUs = lateMs = wakeLateMs = finishMs = saveMs = 0;
         if ((i + 1) % (60 * Fps) == 0) Console.WriteLine($"{i+1} frames, {video.DroppedFrames} drops");
     }
     if (video.DroppedFrames != 0 || Directory.EnumerateFiles(output, "*.part").Any())
         throw new InvalidDataException("Drops or unfinished files.");
+    if (disk)
+    {
+        var stats = video.GetMemoryStats();
+        if (stats.FlushErrors > 0 || stats.UnlockErrors > 0)
+            throw new IOException($"Disk buffer failed to flush {stats.FlushErrors} or unlock {stats.UnlockErrors} times.");
+    }
     Console.WriteLine($"PASS: {seconds * Fps} packets, {seconds} media s, {clock.Elapsed.TotalSeconds:F3} elapsed s, " +
-        $"{(OperatingSystem.IsWindows() ? "Win32" : "test arena")}, capacity {video.CapacityBytes}");
+                      $"{(disk ? "Win32 disk" : OperatingSystem.IsWindows() ? "Win32 RAM" : "test arena")}, capacity {video.CapacityBytes}");
 }
 finally
 {
@@ -150,6 +167,8 @@ finally
     audio.Release();
     Log.Shutdown();
 }
+if (disk && !SpinWait.SpinUntil(() => !Directory.EnumerateFiles(output, "*.buffer").Any(), 5000))
+    throw new IOException("Replay file left open after release.");
 
 static byte[][] ReadAac(string path)
 {

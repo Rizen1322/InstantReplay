@@ -68,9 +68,45 @@ public class ReplaySaverTests
         Assert.ThrowsAny<IOException>(() => ReplaySaver.Save(path, video, format, AudioSnapshot.Empty, []));
         Assert.Equal("previous recording", File.ReadAllText(path + ".part"));
         File.Delete(path + ".part");
-        ReplaySaver.Save(path, video, format, AudioSnapshot.Empty, []);
+        int reports = 0;
+        ReplaySaver.Save(path, video, format, AudioSnapshot.Empty, [], _ =>
+        {
+            reports++;
+            throw new InvalidOperationException("Broken progress UI");
+        });
+        Assert.Equal(1, reports);
         Mp4Trim.Verify(path, 1, 0);
         root.Delete(true);
+    }
+
+    [Fact]
+    public void Failed_verification_does_not_publish_or_consume_the_source()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        var arena = new ReplayVideoBuffer { MaxDurationTicks = 10 * TimeSpan.TicksPerSecond };
+        try
+        {
+            var frames = MakeClip(60);
+            var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 1920, 1080, [], frames[0].Data);
+            var aac = new Mp4AudioFormat(48000, 2, Mp4AudioFormat.AacLcConfig(48000, 2), 192000, "Game");
+            string path = Path.Combine(root.FullName, "short.mp4");
+            arena.Allocate(1_000_000, 10);
+            for (int i = 0; i < frames.Count; i++)
+                arena.Add(new EncodedFrame(frames[i].Data, 0, frames[i].Data.Length, i * FrameTicks, FrameTicks, frames[i].Key));
+            using (var video = arena.PinReplay(long.MaxValue, long.MaxValue, out long token))
+            {
+                var half = new AudioSnapshot([new AudioTrackSnapshot(AudioTrackKind.Game,
+                    Enumerable.Repeat(new byte[] { 1, 2 }, 23).ToArray(), 0)]);
+                Assert.Throws<InvalidDataException>(() => ReplaySaver.Save(path, video, format, half, [(AudioTrackKind.Game, aac)]));
+                arena.ReleaseSnapshot(token);
+            }
+            Assert.False(File.Exists(path));
+            Assert.True(File.Exists(path + ".part"));
+            using var again = arena.PinReplay(long.MaxValue, long.MaxValue, out long next);
+            Assert.Equal(60, again.Count);
+            arena.ReleaseSnapshot(next);
+        }
+        finally { arena.Release(); root.Delete(true); }
     }
 
     [Fact]
@@ -133,7 +169,7 @@ public class ReplaySaverTests
                 var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 1920, 1080, [], snapshot[0].Span)
                              with { FrameRate = 60 };
                 var aac = new Mp4AudioFormat(48000, 2, Mp4AudioFormat.AacLcConfig(48000, 2), 192000, "Game");
-                var audioFrames = Enumerable.Range(0, 20).Select(i => new byte[] { 0x21, (byte)i, 0x10 }).ToList();
+                var audioFrames = Enumerable.Range(0, 24).Select(i => new byte[] { 0x21, (byte)i, 0x10 }).ToList();
                 var audio = new AudioSnapshot([new AudioTrackSnapshot(AudioTrackKind.Game, audioFrames, 0)]);
                 var tracks = new[] { (AudioTrackKind.Game, aac) };
 

@@ -278,14 +278,18 @@ public sealed class Keyframe : IAuraPlugin
         if (dirty) Render();
     }
 
+    private readonly DrawingVisual scene = new();
+    private RenderTargetBitmap? bitmap;
+
     private void Render()
     {
-        var scene = new DrawingVisual();
         using (var dc = scene.RenderOpen())
             foreach (var part in parts) dc.DrawDrawing(part.Down ? part.Lit : part.Idle);
-        var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        if (bitmap == null || bitmap.PixelWidth != width || bitmap.PixelHeight != height)
+            bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        else
+            bitmap.Clear();
         bitmap.Render(scene);
-        bitmap.Freeze();
         app.SetOverlay(bitmap, Corner.BottomLeft, 28);
     }
 

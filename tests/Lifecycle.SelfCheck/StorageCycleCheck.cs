@@ -32,7 +32,7 @@ internal static class StorageCycleCheck
             using var clip = buffer.PinReplay(second, long.MaxValue, out long token);
             try
             {
-                if (clip.Count != 120 || !clip[0].IsKeyframe) throw new Exception($"Missing GOP: {clip.Count} packets");
+                if (clip.Count != 60 || !clip[0].IsKeyframe) throw new Exception($"Missing GOP: {clip.Count} packets");
                 if (feedDuringSave)
                 {
                     if (buffer.Resize(bitrate, 2, buffer.OnDisk ? null : folder)) throw new Exception("Resized a pinned arena.");

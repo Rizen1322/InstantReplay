@@ -199,17 +199,8 @@ public partial class VideoAssemblyWindow
         if (_export is not null || index == target || index < 0 || target < 0 || index >= _segments.Count || target >= _segments.Count) return;
         _fitTimeline = false;
         RememberAssembly();
-        double before = VideoTimeline.Offset(_segments, index);
-        var moving = _segments[index];
         _changingAssembly = true; _segments.Move(index, target); Segments.SelectedIndex = target; _changingAssembly = false;
         InvalidatePlacedAudio();
-        if (moving.AudioLinked && moving.AudioDetached)
-        {
-            double delta = VideoTimeline.Offset(_segments, target) - before;
-            _changingAssembly = true;
-            _segments[target] = moving with { AudioEvents = moving.AudioEvents.Select(a => a.Position is TimeSpan at && (a.SourcePath is null || a.SourcePath == moving.Path) ? a with { Position = TimeSpan.FromSeconds(Math.Max(0, at.TotalSeconds + delta)) } : a).ToArray() };
-            Segments.SelectedIndex = target; _changingAssembly = false;
-        }
         _ = SelectAssemblyClipAsync();
         RefreshTimeline();
     }
@@ -219,15 +210,6 @@ public partial class VideoAssemblyWindow
         var part = _segments[index];
         if (part.Gap == gap) return;
         var placed = part with { Gap = gap };
-        if (part.AudioLinked && part.AudioDetached && part.AudioEvents.Count > 0)
-        {
-            double delta = (gap - part.Gap).TotalSeconds;
-            placed = placed with
-            {
-                AudioEvents = part.AudioEvents.Select(a => a.Position is TimeSpan at && (a.SourcePath is null || string.Equals(a.SourcePath, part.Path, StringComparison.OrdinalIgnoreCase))
-                    ? a with { Position = TimeSpan.FromSeconds(Math.Max(0, at.TotalSeconds + delta)) } : a).ToArray()
-            };
-        }
         placed.Validate();
         RememberAssembly();
         _fitTimeline = false;
@@ -414,7 +396,7 @@ public partial class VideoAssemblyWindow
             _segments.Insert(insertion, new VideoSegment(path, TimeSpan.Zero, info.Duration));
             Segments.SelectedIndex = insertion;
         }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) { Status.Text = ex.Message; }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { return; }
+        catch (Exception ex) { Status.Text = ex.Message; Aura.Core.Logging.Log.Error("Editor", ex); }
     }
 }

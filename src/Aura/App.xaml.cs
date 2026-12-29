@@ -47,7 +47,6 @@ public static class Services
             Engine.SuspendForSystem,
             Engine.ResumeAfterSystem,
             Engine.RebuildAfterDisplayChange);
-        Activity.SessionUnlocked += Engine.NotifySessionUnlocked;
     }
 }
 
@@ -55,7 +54,7 @@ public partial class App : Application
 {
     private const string InstanceMutexName = @"Global\Aura.SingleInstance";
     private const string ShowWindowEventName = @"Global\Aura.ShowWindow";
-    private const string QuitEventName = @"Global\Aura.Quit";
+    private const string QuitEventName = InstallShutdown.LegacyQuit;
 
     private static Mutex? _singleInstance;
     private static EventWaitHandle? _showWindowSignal;
@@ -63,6 +62,7 @@ public partial class App : Application
     private static readonly CancellationTokenSource _autostartCts = new();
     private static readonly DesktopWakeSignal _autostartWake = new();
     private MainWindow? _main;
+    private string _startPage = "overview";
     private TaskbarIcon? _tray;
     private MenuItem? _trayToggle, _traySave;
 
@@ -70,68 +70,118 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        RunUtilityCommand(e.Args);
+        bool dev = _devInstance = e.Args.Contains("--dev");
+        AcquireInstance(e.Args, dev);
+        if (dev) ConfigureDevelopmentCapture(e.Args);
+        bool separateProfile = dev && e.Args.Contains("--data-dir");
+        InitializeLogging(dev, separateProfile);
+        RaiseGpuPriority();
+        AppTheme theme = LoadProfile(e.Args, separateProfile);
+        InitializeServices();
+        bool headless = dev && IsHeadlessCheck(e.Args);
+        ConfigureUserIntegration(dev, headless);
+        bool minimized = InitializeDesktop(e.Args, dev, headless, theme);
+        if (dev && StartDiagnostics(e.Args)) return;
+        StartDesktopServices(!headless, minimized);
+    }
+
+    private static void RunUtilityCommand(string[] args)
+    {
         // Даже ошибочный запуск файлового теста должен завершиться до единственного
         // экземпляра, настроек, автозапуска экрана/микрофона и проверки обновлений.
-        if (e.Args.Contains(Core.Diagnostics.EncodeFileInput.Switch))
+        if (args.Contains(Core.Diagnostics.EncodeFileInput.Switch))
         {
-            Environment.Exit(Core.Diagnostics.EncodeFileSelfTest.RunCommand(e.Args));
+            Environment.Exit(Core.Diagnostics.EncodeFileSelfTest.RunCommand(args));
             return;
         }
 
         // --dump PID ФАЙЛ: помощник, пишет дамп зависшей Aura и выходит (см. StallDump)
-        int dumpArg = Array.IndexOf(e.Args, "--dump");
-        if (dumpArg >= 0 && dumpArg + 2 < e.Args.Length && int.TryParse(e.Args[dumpArg + 1], out int dumpPid))
+        int dumpArg = Array.IndexOf(args, "--dump");
+        if (dumpArg >= 0 && dumpArg + 2 < args.Length && int.TryParse(args[dumpArg + 1], out int dumpPid))
         {
-            Environment.Exit(Core.Diagnostics.StallDump.Write(dumpPid, e.Args[dumpArg + 2]));
+            Environment.Exit(Core.Diagnostics.StallDump.Write(dumpPid, args[dumpArg + 2]));
             return;
         }
 
         // --capture-host SESSION: дочерний процесс изолированного захвата экрана.
         // Ветка стоит до mutex, Services, трея и настроек: это не вторая Aura, а
         // рабочий процесс одного источника кадров (см. RemoteDesktopDuplicationSource).
-        int captureHostArg = Array.IndexOf(e.Args, "--capture-host");
-        if (captureHostArg >= 0 && captureHostArg + 1 < e.Args.Length)
+        int captureHostArg = Array.IndexOf(args, "--capture-host");
+        if (captureHostArg >= 0 && captureHostArg + 1 < args.Length)
         {
-            Environment.Exit(Core.Capture.Host.CaptureHostServer.Run(e.Args[captureHostArg + 1]));
+            Environment.Exit(Core.Capture.Host.CaptureHostServer.Run(args[captureHostArg + 1]));
             return;
         }
+    }
 
+    private static void AcquireInstance(string[] args, bool dev)
+    {
         // Одна копия: вторая не умирает молча, а просит первую показать окно.
         // --dev поднимает отдельную копию рядом с рабочей (проверка вёрстки).
-        bool dev = _devInstance = e.Args.Contains("--dev");
         // --quit: попросить работающую копию выйти штатно (закрыть NVENC и запись).
         // Убийство процесса с живой сессией NVENC роняло видеокарту вместе с игрой.
-        bool quit = e.Args.Contains("--quit");
+        bool quit = args.Contains("--quit");
         bool isNew;
         _singleInstance = dev ? new Mutex(true, InstanceMutexName + ".dev", out isNew) :
             AppSignals.CreateMutex(InstanceMutexName, out isNew);
         if (!isNew || quit)
         {
+            bool delivered = isNew;
             try
             {
                 string name = quit ? (dev ? QuitEventName + ".dev" : QuitEventName) : ShowWindowEventName;
-                if ((quit || !dev) && !isNew && EventWaitHandle.TryOpenExisting(name, out var signal))
-                    using (signal) signal.Set();
+                if ((quit || !dev) && !isNew)
+                {
+                    // При раннем --quit мьютекс уже есть, а слушатель ещё запускается.
+                    var clock = Stopwatch.StartNew();
+                    do
+                    {
+                        if (EventWaitHandle.TryOpenExisting(name, out var signal))
+                        {
+                            using (signal) delivered = signal.Set();
+                            break;
+                        }
+                        if (!quit) break;
+                        Thread.Sleep(100);
+                    }
+                    while (clock.Elapsed < TimeSpan.FromSeconds(5));
+                }
             }
-            catch { }
-            Environment.Exit(0);
+            catch (Exception ex) { Trace.TraceError($"Сигнал запущенной Aura: {ex.Message}"); }
+            int exitCode = 0;
+            if (quit && !isNew)
+            {
+                if (!delivered) exitCode = 2;
+                else if (!InstallShutdown.ConfirmQuit(_singleInstance, TimeSpan.FromSeconds(10))) exitCode = 3;
+            }
+            Environment.Exit(exitCode);
             return;
         }
+    }
 
+    private static void ConfigureDevelopmentCapture(string[] args)
+    {
         // --dev --capture wgc|dda: источник захвата для проверки. Переменная окружения
         // INSTANTREPLAY_CAPTURE до копии с правами администратора не доходит.
-        int captureArg = Array.IndexOf(e.Args, "--capture");
-        if (dev && captureArg >= 0 && captureArg + 1 < e.Args.Length)
-            Environment.SetEnvironmentVariable("INSTANTREPLAY_CAPTURE", e.Args[captureArg + 1]);
+        int captureArg = Array.IndexOf(args, "--capture");
+        if (captureArg >= 0 && captureArg + 1 < args.Length)
+            Environment.SetEnvironmentVariable("INSTANTREPLAY_CAPTURE", args[captureArg + 1]);
 
         // --dev --force-mft: кодировать через MFT (проверка запасного пути)
-        if (dev && e.Args.Contains("--force-mft")) Core.Encoding.VideoEncoder.DirectNvencDisabled = true;
+        if (args.Contains("--force-mft")) Core.Encoding.VideoEncoder.DirectNvencDisabled = true;
         // --dev --nvenc-host: NVENC в отдельном процессе-хосте (старый путь, для проверок)
-        if (dev && e.Args.Contains("--nvenc-host")) Environment.SetEnvironmentVariable("AURA_NVENC_HOST", "1");
+        if (args.Contains("--nvenc-host")) Environment.SetEnvironmentVariable("AURA_NVENC_HOST", "1");
+    }
 
+    private void InitializeLogging(bool dev, bool separateProfile)
+    {
         // Копия --dev пишет в свой файл: она работает рядом с обычной, а лог открыт
         // на общий доступ — в один файл две копии писали бы вперемешку.
-        Log.Init(fileSuffix: dev ? "-dev" : "");
+        // При запуске через UAC переменные окружения могут не перейти в новый процесс.
+        string? directory = separateProfile && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AURA_LOG_DIR"))
+            ? Path.Combine(SettingsManager.Dir, "logs") : null;
+        Log.Init(directory, fileSuffix: dev ? "-dev" : "");
 
         // Ловим падения ВСЕХ потоков, а не только интерфейсного. Конвейер записи
         // живёт в своих потоках (события MFT, питатель, пейсер, писатель файла), и
@@ -158,64 +208,53 @@ public partial class App : Application
             Log.Fatal("App", $"Исключение в фоновой задаче: {args.Exception}");
             args.SetObserved();
         };
-        // timeBeginPeriod(1) на весь процесс больше не нужен: потоки, которым важна
-        // точность (пейсер энкодера, захват DDA, микшер звука), ждут на собственном
-        // высокоточном таймере (Core/Interop/PreciseTimer.cs). Глобальный 1-мс тик
-        // держал систему в режиме повышенного энергопотребления даже тогда, когда
-        // повтор выключен и приложение просто лежит в трее.
-        RaiseGpuPriority();
+    }
 
-        Services.Settings.Load();
-        // Отладочная копия со своей папкой данных пишет только туда же. Если её
-        // settings.json пропал, настройки по умолчанию указали бы на настоящую
-        // папку записей человека, и тестовые ролики смешались бы с его клипами.
-        if (e.Args.Contains("--dev") && e.Args.Contains("--data-dir"))
-        {
-            string sandbox = Path.Combine(SettingsManager.Dir, "out");
-            var current = Services.Settings.Current;
-            if (!current.SaveRootPath.StartsWith(SettingsManager.Dir, StringComparison.OrdinalIgnoreCase) ||
-                !current.ScreenshotFolder.StartsWith(SettingsManager.Dir, StringComparison.OrdinalIgnoreCase))
-            {
-                Directory.CreateDirectory(sandbox);
-                current.SaveRootPath = sandbox;
-                current.ScreenshotFolder = sandbox;
-                current.AutoStartReplayBuffer = false;
-                Log.Info("App", $"Отладочная копия: записи только в {sandbox}");
-            }
-        }
+    private static AppTheme LoadProfile(string[] args, bool separateProfile)
+    {
+        Services.Settings.Load(restrictOutputToProfile: separateProfile);
         Loc.Lang = Services.Settings.Current.Language;
         // --theme dark|deep|light|system — примерить тему, не трогая настройки.
         // Рядом с --page и --dev: примерка оформления не должна переписывать
         // settings.json пользователя.
-        var theme = ThemeArg(e.Args) ?? Services.Settings.Current.Theme;
+        var theme = ThemeArg(args) ?? Services.Settings.Current.Theme;
         ApplyTheme(theme);
+        return theme;
+    }
 
+    private void InitializeServices()
+    {
         MediaFactory.MFStartup(); // Media Foundation — один раз на процесс
-        // Файл буфера на диске удаляет сама система при закрытии, но после отказа
-        // питания он может остаться — убираем хвосты прошлых запусков.
+        // Задать пути буфера и миниатюр до создания движка.
         Core.Buffering.ReplayVideoBuffer.DiskDirectory = Path.Combine(SettingsManager.Dir, "ReplayBuffer");
-        _ = Task.Run(() => Core.Buffering.FileArenaStorage.CleanupStale(Core.Buffering.ReplayVideoBuffer.DiskDirectory));
+        Core.Library.ClipThumbnails.Configure(Services.Settings);
 
         Services.Init();
         Views.ClipCommands.Register();
         WireEvents();
         Views.ReplayFilmstrip.Start();
         GuardCodec();
+    }
 
+    private static void ConfigureUserIntegration(bool dev, bool headless)
+    {
         // Отладочная копия автозапуск не трогает: раньше каждый запуск с --dev
         // переписывал задачу Планировщика на свой путь, и после перезагрузки
         // стартовала копия из папки сборки вместо установленной Aura.
-        if (!dev && StartupManager.Reconcile(Services.Settings.Current.AutoStartWithWindows) &&
+        if (!dev && Services.Settings.WindowsStartupPreference is { } wanted && StartupManager.Reconcile(wanted) &&
             !Services.Settings.Current.StartMinimizedToTray)
             Services.Settings.Update(s => s.StartMinimizedToTray = true, "app");
+        if (StartupManager.Error is { } error)
+            Services.Notifications.Show(NotificationKind.Warning,
+                Loc.Text("Проверьте автозапуск Aura", "Check Aura startup settings"), error);
         // Снимок вёрстки и самопроверка идут рядом с настоящей Aura: перехватывать
         // её сочетания клавиш им нельзя.
-        bool headless = e.Args.Contains("--snapshot") || e.Args.Contains("--selftest-record") ||
-                        e.Args.Contains("--selftest-replay") || e.Args.Contains("--whatsnew-test") || e.Args.Contains("--selftest-saves") ||
-                        e.Args.Contains("--editor-seek-test");
-        if (!(dev && headless)) Services.Hotkeys.Start();
+        if (!headless) Services.Hotkeys.Start();
         else Services.Notifications.Muted = true;
+    }
 
+    private bool InitializeDesktop(string[] args, bool dev, bool headless, AppTheme theme)
+    {
         // Приложение живёт в трее, но выходить обязано только по своей команде.
         // Иначе, если значок не создался, а окно спрятано, WPF гасит процесс сам
         // по правилу «закрылось последнее окно» — именно так оно и исчезало.
@@ -232,246 +271,31 @@ public partial class App : Application
         // Переключатель «Стартовать свёрнутым в трей» относится к запуску вместе с
         // Windows (--autostart от задачи Планировщика). Запуск руками окно показывает
         // всегда. --minimized оставлен для задач прежних версий.
-        bool minimized = !dev &&
-            (e.Args.Contains("--minimized") ||
-             (e.Args.Contains("--autostart") && Services.Settings.Current.StartMinimizedToTray));
-        _main = new MainWindow();
-        int pageArg = Array.IndexOf(e.Args, "--page");
-        if (pageArg >= 0 && pageArg + 1 < e.Args.Length) _main.StartPage = e.Args[pageArg + 1];
-        MainWindow = _main;
-        Services.Plugins.Initialize(e.Args.Contains("--no-plugins") || (dev && headless && !e.Args.Contains("--data-dir")));
+        bool minimized = StartInTray(args, dev, Services.Settings.Current.StartMinimizedToTray);
+        int pageArg = Array.IndexOf(args, "--page");
+        if (pageArg >= 0 && pageArg + 1 < args.Length) _startPage = args[pageArg + 1];
+        if (Services.Settings.AudioNeedsReview)
+            Services.Notifications.Show(NotificationKind.Warning,
+                Loc.Text("Проверьте настройки звука", "Check audio settings"),
+                Loc.Text("Выбранный источник отключён. До выбора дорожки в разделе «Звук» запись идёт без звука.",
+                    "The selected source is off. Recording is muted until you select a track in Audio."));
+        ReportProfileWarnings();
+        Services.Plugins.Initialize(args.Contains("--no-plugins") || (headless && !args.Contains("--data-dir")));
 
-        // Значки под тему — здесь, а не в ApplyTheme выше: там окна ещё не было,
-        // а кнопку на панели задач рисует именно иконка окна.
-        ApplyThemeIcons(theme);
+        // Главное окно получит свой значок при создании, в том числе из трея.
+        if (_tray is not null && ThemeIcon(theme, 32) is { } icon) _tray.IconSource = icon;
+        return minimized;
+    }
 
-        // --selftest-freeze N: через N секунд остановить все потоки процесса на 7 с,
-        // как при зависании системы (сторож энкодера не должен принять это за NVENC)
-        int freezeArg = Array.IndexOf(e.Args, "--selftest-freeze");
-        if (dev && freezeArg >= 0 && freezeArg + 1 < e.Args.Length &&
-            int.TryParse(e.Args[freezeArg + 1], out int freezeAfter))
-            new Thread(() => Core.Diagnostics.ProcessFreeze.Run(freezeAfter * 1000, 7000)) { IsBackground = true }.Start();
+    internal static bool StartInTray(string[] args, bool dev, bool minimizeOnLaunch) =>
+        !dev && (args.Contains("--minimized") || (args.Contains("--autostart") && minimizeOnLaunch));
 
-        // --selftest-encoder-stall N: через N секунд NVENC молчит 8 с (сторож энкодера)
-        int stallArg = Array.IndexOf(e.Args, "--selftest-encoder-stall");
-        if (dev && stallArg >= 0 && stallArg + 1 < e.Args.Length &&
-            int.TryParse(e.Args[stallArg + 1], out int stallAfter))
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(stallAfter * 1000);
-                Log.Info("SelfTest", "NVENC замолкает на 8 с");
-                Core.Encoding.VideoEncoder.TestStallMs = 8000;
-            });
-
-        // --selftest-kill-encoder N: через N секунд убить хост NVENC снаружи, как при
-        // падении драйвера: повтор обязан продолжиться с новым хостом
-        int killArg = Array.IndexOf(e.Args, "--selftest-kill-encoder");
-        if (dev && killArg >= 0 && killArg + 1 < e.Args.Length &&
-            int.TryParse(e.Args[killArg + 1], out int killAfter))
-            _ = Task.Run(async () =>
-            {
-                // --selftest-kill-repeat K: убить K раз с тем же шагом
-                int repeatArg = Array.IndexOf(e.Args, "--selftest-kill-repeat");
-                int repeats = repeatArg >= 0 && repeatArg + 1 < e.Args.Length && int.TryParse(e.Args[repeatArg + 1], out int r) ? r : 1;
-                for (int k = 0; k < repeats; k++)
-                {
-                await Task.Delay(killAfter * 1000);
-                GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
-                using (var self = System.Diagnostics.Process.GetCurrentProcess())
-                    Log.Info("SelfTest", $"перед убийством {k + 1}: частная память Aura {self.PrivateMemorySize64 >> 20} МБ, " +
-                                         $"куча {GC.GetTotalMemory(false) >> 20} МБ");
-                Core.Diagnostics.MemoryMap.Log($"перед убийством {k + 1}");
-                foreach (var host in System.Diagnostics.Process.GetProcessesByName("Aura.EncoderHost"))
-                    try
-                    {
-                        // Только свой хост: у рабочей Aura рядом может быть свой
-                        if (host.MainModule?.FileName is { } file &&
-                            file.StartsWith(AppContext.BaseDirectory, StringComparison.OrdinalIgnoreCase))
-                        {
-                            Log.Info("SelfTest", $"убиваю хост NVENC PID {host.Id}");
-                            host.Kill();
-                        }
-                    }
-                    catch { }
-                }
-            });
-
-        // --selftest-record N: записать N секунд в файл без повтора и выйти. Только
-        // для проверки конвейера записи без рук (--dev и своя папка данных).
-        int selfTestArg = Array.IndexOf(e.Args, "--selftest-record");
-        if (dev && selfTestArg >= 0 && selfTestArg + 1 < e.Args.Length &&
-            int.TryParse(e.Args[selfTestArg + 1], out int selfTestSeconds))
-        {
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(1000);
-                // Из потока интерфейса, как при нажатии кнопки: из пула потоков
-                // (MTA) проверка не ловила ошибки, которые бывают только в STA.
-                Current.Dispatcher.Invoke(SafeStartRecording);
-                Log.Info("SelfTest", $"запись идёт: {Services.Engine.IsRecordingToFile}, повтор: {Services.Engine.ReplayActive}, " +
-                                     $"конвейер: {Services.Engine.State}");
-                if (e.Args.Contains("--selftest-replay-during"))
-                {
-                    await Task.Delay(selfTestSeconds * 500);
-                    Current.Dispatcher.Invoke(SafeStartEngine);
-                    Log.Info("SelfTest", $"включил повтор посреди записи: повтор {Services.Engine.ReplayActive}");
-                    await Task.Delay(selfTestSeconds * 500);
-                }
-                else if (e.Args.Contains("--selftest-replay-toggle"))
-                {
-                    // Повтор включили и выключили посреди записи: запись обязана идти дальше
-                    await Task.Delay(selfTestSeconds * 333);
-                    Current.Dispatcher.Invoke(ToggleEngine);
-                    Log.Info("SelfTest", $"повтор включён: {Services.Engine.ReplayActive}");
-                    await Task.Delay(selfTestSeconds * 333);
-                    Current.Dispatcher.Invoke(ToggleEngine);
-                    Current.Dispatcher.Invoke(() => Services.Engine.SaveReplay());
-                    Log.Info("SelfTest", $"повтор выключен: повтор {Services.Engine.ReplayActive}, " +
-                                         $"запись идёт {Services.Engine.IsRecordingToFile}");
-                    await Task.Delay(selfTestSeconds * 333);
-                }
-                else if (e.Args.Contains("--selftest-reconfig"))
-                {
-                    // Контроллер нагрузки NVENC: посреди записи снять второй проход, потом AQ
-                    await Task.Delay(selfTestSeconds * 333);
-                    Services.Engine.ReconfigureNvencForTest(0, true);
-                    await Task.Delay(selfTestSeconds * 333);
-                    Services.Engine.ReconfigureNvencForTest(0, false);
-                    await Task.Delay(selfTestSeconds * 334);
-                }
-                else if (e.Args.Contains("--selftest-discard"))
-                {
-                    // Выход ради обновления: запись выбрасывается, файла быть не должно
-                    await Task.Delay(selfTestSeconds * 1000);
-                    Current.Dispatcher.Invoke(() => Services.Engine.DiscardRecordingForExit());
-                    Log.Info("SelfTest", $"запись выброшена: запись идёт {Services.Engine.IsRecordingToFile}");
-                    Current.Dispatcher.Invoke(ExitApp);
-                    return;
-                }
-                else if (e.Args.Contains("--selftest-format-change"))
-                {
-                    // Смена разрешения посреди записи: запись продолжается новым файлом
-                    await Task.Delay(selfTestSeconds * 500);
-                    Services.Settings.Update(s => s.VerticalResolution = s.VerticalResolution == 720 ? 1080 : 720, "video");
-                    Log.Info("SelfTest", $"сменил разрешение: запись идёт {Services.Engine.IsRecordingToFile}, " +
-                                         $"конвейер {Services.Engine.State}");
-                    await Task.Delay(selfTestSeconds * 500);
-                }
-                else await Task.Delay(selfTestSeconds * 1000);
-                string? file = Current.Dispatcher.Invoke(() => Services.Engine.StopRecordingToFile(wait: true));
-                await Task.Delay(1500);
-                Log.Info("SelfTest", $"файл: {file}; конвейер после записи: {Services.Engine.State}");
-                Current.Dispatcher.Invoke(ExitApp);
-            });
-        }
-
-        // --selftest-saves N: повтор и N сохранений подряд раз в 4 с; после каждого
-        // память процесса и хоста NVENC — проверка, что сохранения выходят на плато
-        int savesArg = Array.IndexOf(e.Args, "--selftest-saves");
-        if (dev && savesArg >= 0 && savesArg + 1 < e.Args.Length &&
-            int.TryParse(e.Args[savesArg + 1], out int saveCount))
-        {
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(1000);
-                Current.Dispatcher.Invoke(SafeStartEngine);
-                await Task.Delay(8000);
-                int saved = 0;
-                Services.Engine.ReplaySaved += (_, _) => Interlocked.Increment(ref saved);
-                for (int i = 1; i <= saveCount; i++)
-                {
-                    Current.Dispatcher.Invoke(() => Services.Engine.SaveReplay());
-                    await Task.Delay(4000);
-                    GC.Collect();
-                    using var self = System.Diagnostics.Process.GetCurrentProcess();
-                    long hostBytes = System.Diagnostics.Process.GetProcessesByName("Aura.EncoderHost")
-                        .Sum(h => { try { return h.PrivateMemorySize64; } catch { return 0L; } });
-                    Log.Info("SelfTest", $"сохранение {i}: сохранено {saved}, частная память Aura {self.PrivateMemorySize64 >> 20} МБ, " +
-                                         $"рабочий набор {self.WorkingSet64 >> 20} МБ, хост NVENC {hostBytes >> 20} МБ, " +
-                                         $"управляемая куча {GC.GetTotalMemory(false) >> 20} МБ");
-                }
-                Current.Dispatcher.Invoke(ExitApp);
-            });
-        }
-
-        // --selftest-replay N: включить повтор, через N секунд сохранить клип и выйти
-        int replayTestArg = Array.IndexOf(e.Args, "--selftest-replay");
-        if (dev && replayTestArg >= 0 && replayTestArg + 1 < e.Args.Length &&
-            int.TryParse(e.Args[replayTestArg + 1], out int replayTestSeconds))
-        {
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(1000);
-                Current.Dispatcher.Invoke(SafeStartEngine);
-                await Task.Delay(replayTestSeconds * 1000);
-                // Продолжение не в потоке сохранения: иначе выход ждал бы сохранение,
-                // которое само ждёт выход
-                var saved = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-                Services.Engine.ReplaySaved += (file, _) => saved.TrySetResult(file);
-                Services.Engine.SaveFailed += msg => saved.TrySetResult("ошибка: " + msg);
-                Current.Dispatcher.Invoke(() => Services.Engine.SaveReplay());
-                string result = await Task.WhenAny(saved.Task, Task.Delay(30_000)) == saved.Task ? saved.Task.Result : "таймаут";
-                Log.Info("SelfTest", $"повтор сохранён: {result}");
-                Current.Dispatcher.Invoke(ExitApp);
-            });
-        }
-
-        // --editor-seek-test файл папка: перемотки в редакторе за пределами экрана
-        int seekTest = Array.IndexOf(e.Args, "--editor-seek-test");
-        if (dev && seekTest >= 0 && seekTest + 2 < e.Args.Length)
-        {
-            string clip = e.Args[seekTest + 1], outDir = e.Args[seekTest + 2];
-            Services.Ui.Enqueue(() =>
-            {
-                try { Views.ClipEditorWindow.RunSeekSelfTest(clip, outDir); }
-                catch (Exception ex) { Log.Error("SelfTest", ex); }
-                ExitApp();
-            });
-            return;
-        }
-
-        // --whatsnew-test: проиграть ролик «что нового» за пределами экрана без звука
-        if (dev && e.Args.Contains("--whatsnew-test"))
-        {
-            Services.Ui.Enqueue(() =>
-            {
-                if (Views.WhatsNewVideo.FileFor(Core.SystemIntegration.UpdateService.CurrentVersion) is { } clip)
-                {
-                    var started = DateTime.UtcNow;
-                    var w = Views.WhatsNewVideo.Create(clip, offscreenTest: true);
-                    w.ShowDialog();
-                    Log.Info("SelfTest", $"ролик закрыт через {(DateTime.UtcNow - started).TotalSeconds:F1} с");
-                }
-                else Log.Info("SelfTest", "ролика нет");
-                ExitApp();
-            });
-            return;
-        }
-
-        // --snapshot файл.png — снимок вёрстки без экрана: окно открывается за его
-        // пределами и без фокуса (не мешает игре или работе), рисуется в картинку,
-        // и приложение закрывается. Только вместе с --dev.
-        int snapArg = Array.IndexOf(e.Args, "--snapshot");
-        if (dev && snapArg >= 0 && snapArg + 1 < e.Args.Length)
-        {
-            int clipArg = Array.IndexOf(e.Args, "--editor");
-            Window target = clipArg >= 0 && clipArg + 1 < e.Args.Length
-                ? Views.ClipEditorWindow.CreateForSnapshot(e.Args[clipArg + 1])
-                : e.Args.Contains("--toast") ? SnapshotToast()
-                : e.Args.Contains("--whatsnew") && Views.WhatsNewVideo.FileFor(Core.SystemIntegration.UpdateService.CurrentVersion) is { } whatsNew
-                    ? Views.WhatsNewVideo.Create(whatsNew)
-                : e.Args.Contains("--changelog")
-                    ? Views.Dialogs.CreateChangelogWindow(Core.SystemIntegration.Changelog.Entries.Take(1).ToList())
-                    : _main;
-            SnapshotAndExit(target, e.Args[snapArg + 1]);
-            return;
-        }
-
+    private void StartDesktopServices(bool windows, bool minimized)
+    {
         // Самопроверки (--selftest-*) идут без окон: их запускают, пока человек
         // может быть в игре, и ни главное окно, ни список изменений не должны
         // всплывать у него на экране.
-        bool windows = !(dev && headless);
-        if (windows && !minimized) _main.Show();
+        if (windows && !minimized) EnsureMainWindow().Show();
 
         Services.DriverWatch.UpdateFound += version => Services.Notifications.Show(
             NotificationKind.Warning, Loc.T("driver_found", version));
@@ -506,9 +330,14 @@ public partial class App : Application
         try
         {
             var s = Services.Settings.Current;
-            var library = Core.Library.ClipLibrary.ScanAll(s.SaveRootPath, s.ScreenshotFolder, out bool complete);
-            if (complete) Core.Library.ClipThumbnails.PruneOrphans(library);
-            Core.Storage.UserFileAccess.Run(() => PruneUnfinishedFiles(s.SaveRootPath));
+            string root = s.SaveRootPath, shots = s.ScreenshotFolder;
+            if (Services.Settings.CanPruneThumbnails(root, shots))
+            {
+                var library = Core.Library.ClipLibrary.ScanAll(root, shots, out bool complete);
+                if (complete && Services.Settings.CanPruneThumbnails(root, shots))
+                    Core.Library.ClipThumbnails.PruneOrphans(library);
+            }
+            Core.Storage.UserFileAccess.Run(() => PruneUnfinishedFiles(root));
         }
         catch (Exception ex) { Log.Warn("App", $"Уборка кэша: {ex.Message}"); }
     });
@@ -542,7 +371,7 @@ public partial class App : Application
             var (_, codecs) = Core.Encoding.HardwareEncoders.ProbeSupport();
             if (codecs.Contains(Core.Settings.VideoCodec.HEVC)) fallback = Core.Settings.VideoCodec.HEVC;
         }
-        catch { }
+        catch (Exception ex) { Log.Warn("App", $"Не удалось проверить HEVC, использую H.264: {ex.Message}"); }
 
         Log.Warn("App", $"{settings.Codec} нельзя сохранить в MP4 на этой Windows — переключаю на {fallback}");
         Services.Settings.Update(s => s.Codec = fallback, "video");
@@ -576,7 +405,7 @@ public partial class App : Application
             Log.Info("App", st == 0 ? $"GPU-приоритет процесса: {(realtime ? "REALTIME" : "HIGH")} ({hags})"
                                     : $"GPU-приоритет не применился (0x{st:X8}, {hags})");
         }
-        catch { }
+        catch (Exception ex) { Log.Warn("App", $"Не удалось повысить приоритет GPU: {ex.Message}"); }
     }
 
     // ---------------- Тема ----------------
@@ -698,6 +527,8 @@ public partial class App : Application
         return Enum.TryParse<AppTheme>(args[i + 1], ignoreCase: true, out var theme) ? theme : null;
     }
 
+    private static string? _appliedPalette;
+
     public static void ApplyTheme(AppTheme theme)
     {
         string file = theme switch
@@ -706,9 +537,11 @@ public partial class App : Application
             AppTheme.Light => "Theme/Palette.Light.xaml",
             _ => IsSystemDark() ? "Theme/Palette.Dark.xaml" : "Theme/Palette.Light.xaml"
         };
-        var uri = new Uri(file, UriKind.Relative);
+        if (file == _appliedPalette) return;
+        var uri = new Uri("/Aura;component/" + file, UriKind.Relative);
         var dictionaries = Current.Resources.MergedDictionaries;
         dictionaries[0] = new ResourceDictionary { Source = uri };
+        _appliedPalette = file;
 
         // Значки живут вне словарей ресурсов — меняем их руками
         (Current as App)?.ApplyThemeIcons(theme);
@@ -722,132 +555,34 @@ public partial class App : Application
                 @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
             return (key?.GetValue("AppsUseLightTheme") as int?) == 0;
         }
-        catch { return true; }
+        catch (Exception ex)
+        {
+            Log.Warn("App", $"Тема Windows недоступна, использую тёмную: {ex.Message}");
+            return true;
+        }
     }
 
-    // ---------------- События конвейера ----------------
+    // ---------------- Уведомления при запуске ----------------
 
-    private void WireEvents()
+    private static void ReportProfileWarnings()
     {
-        var n = Services.Notifications;
-        var engine = Services.Engine;
-
-        n.PreviewSource = engine.TryUseLiveFrame;
-
-        var plugins = Services.Plugins;
-        engine.StateChanged += state => plugins.Publish(new(EventKind.EngineState, Detail: state.ToString()));
-        engine.RecordingChanged += active => plugins.Publish(new(active ? EventKind.RecordingStarted : EventKind.RecordingStopped));
-        engine.ReplaySaved += (file, seconds) => plugins.Publish(new(EventKind.ReplaySaved, file, seconds));
-        engine.RecordingSaved += (file, seconds) => plugins.Publish(new(EventKind.RecordingSaved, file, seconds));
-        engine.RecordingPartSaved += file => plugins.Publish(new(EventKind.RecordingPartSaved, file));
-        engine.Warning += text => plugins.Publish(new(EventKind.Warning, Detail: text));
-        engine.SaveFailed += text => plugins.Publish(new(EventKind.SaveFailed, Detail: text));
-        Services.Hotkeys.HotkeyPressed += key => plugins.Publish(new(EventKind.Hotkey, Detail: key.ToString()));
-
-        engine.StateChanged += _ => Services.Ui.Enqueue(UpdateTray);
-        engine.RecordingChanged += _ => Services.Ui.Enqueue(UpdateTray);
-        // Уведомляем о самом повторе, а не о конвейере: запись в файл без повтора
-        // тоже поднимает конвейер, но «Повтор включён» при этом было бы враньём.
-        bool wasActive = false;
-        engine.StateChanged += state =>
-        {
-            // Терминальная блокировка — не «повтор выключен»: человека уже
-            // предупреждает Warning с объяснением, что клип можно сохранить.
-            if (state == EngineState.CaptureBlocked)
-            {
-                wasActive = false;
-                return;
-            }
-            bool active = engine.ReplayActive && state == EngineState.Running;
-            if (active && !wasActive)
-                n.Show(NotificationKind.ReplayOn, Loc.Text("Повтор включён", "Replay on"));
-            else if (!engine.ReplayActive && wasActive)
-                n.Show(NotificationKind.Stopped, Loc.Text("Повтор выключен", "Replay off"));
-            if (active || !engine.ReplayActive) wasActive = active;
-        };
-
-        // Сохранение показывается в два этапа: снимок буфера — уже гарантия клипа,
-        // диск догоняет в фоне, и карточка дорисовывается по факту записи файла.
-        engine.ReplayCaptured += _ => n.ShowSaving(Loc.Text("Момент зафиксирован · сохраняю…", "Moment captured · saving…"));
-        engine.ReplaySaved += (file, seconds) =>
-        {
-            int limit = Math.Max(2, Services.Settings.Current.AttachmentSizeMb);
-            n.CompleteSaving(Loc.Text("Повтор сохранён", "Replay saved"), $"{Loc.Duration(seconds)} · {Describe(file)}",
-                             (Loc.English ? $"To {limit} MB" : $"В {limit} МБ"), () => Views.ClipCommands.CompressPath(file));
-            Views.ClipCommands.NotifyClipAdded(file);
-        };
-        engine.SaveFailed += msg => n.Show(NotificationKind.Warning, Loc.Text("Не удалось сохранить", "Could not save"), msg);
-        engine.Warning += msg => n.Show(NotificationKind.Warning, msg);
-
-        engine.RecordingChanged += rec => { if (rec) n.Show(NotificationKind.Recording, Loc.Text("Запись началась", "Recording started")); };
-        engine.RecordingPartSaved += file => Services.Ui.Enqueue(() => Views.ClipCommands.NotifyClipAdded(file));
-        engine.RecordingSaved += (file, seconds) =>
-        {
-            int limit = Math.Max(2, Services.Settings.Current.AttachmentSizeMb);
-            n.Show(NotificationKind.Saved, Loc.Text("Запись сохранена", "Recording saved"), $"{Loc.Duration(seconds)} · {Describe(file)}",
-                   (Loc.English ? $"To {limit} MB" : $"В {limit} МБ"), () => Views.ClipCommands.CompressPath(file));
-            Views.ClipCommands.NotifyClipAdded(file);
-        };
-
-        Services.Hotkeys.PushToTalkChanged += (held, ticks) => engine.SetPushToTalk(held, ticks);
-        Services.Hotkeys.HotkeyPressed += action => Services.Ui.Enqueue(() =>
-        {
-            switch (action)
-            {
-                case HotkeyAction.SaveReplay: engine.SaveReplay(); break;
-                case HotkeyAction.SaveLast30: engine.SaveReplay(30); break;
-                case HotkeyAction.StartRecording: SafeStartRecording(); break;
-                case HotkeyAction.StopRecording: SafeStopRecording(); break;
-                case HotkeyAction.ToggleInstantReplay: ToggleEngine(); break;
-                case HotkeyAction.Screenshot: _ = TakeScreenshotAsync(); break;
-                case HotkeyAction.ScreenshotRegion: _ = TakeRegionScreenshotAsync(); break;
-                case HotkeyAction.OpenFolder: OpenRecordingsFolder(); break;
-            }
-        });
-
-        // Итог работы оверлея выделения: уведомления показывает приложение, а не окно —
-        // оно к моменту показа уже закрыто.
-        Views.RegionCaptureWindow.Saved += (file, copied) => Services.Ui.Enqueue(() =>
-        {
-            n.Show(NotificationKind.Screenshot,
-                file is null ? Loc.Text("Скриншот в буфере обмена", "Screenshot copied") : Loc.Text("Скриншот сохранён", "Screenshot saved"),
-                file is null ? null : (copied ? Loc.Text("и скопирован", "and copied") : Describe(file)));
-            if (file is not null)
-            {
-                plugins.Publish(new(EventKind.ScreenshotSaved, file));
-                Views.ClipCommands.NotifyClipAdded(file);
-            }
-        });
-        Views.RegionCaptureWindow.Failed += ex =>
-            n.Show(NotificationKind.Warning, Loc.Text("Не удалось сделать скриншот", "Screenshot failed"), ex.Message);
-
-        bool autostart = Services.Settings.Current.AutoStartWithWindows;
-        Services.Settings.Changed += group =>
-        {
-            bool wanted = Services.Settings.Current.AutoStartWithWindows;
-            if ((group is "" or "system") && wanted != autostart)
-            {
-                autostart = wanted;
-                if (!Environment.GetCommandLineArgs().Contains("--dev"))
-                    StartupManager.SetEnabled(wanted);
-            }
-            if (group is "" or "ui" or "language")
-            {
-                Services.Ui.Enqueue(() =>
-                {
-                    var previous = Loc.Lang;
-                    Loc.Lang = Services.Settings.Current.Language;
-                    if (group != "language") ApplyTheme(Services.Settings.Current.Theme);
-                    if (previous != Loc.Lang)
-                    {
-                        _main?.RefreshLanguage();
-                        UpdateTray();
-                    }
-                    plugins.Publish(new(EventKind.SettingsChanged, Detail: group));
-                });
-            }
-            else plugins.Publish(new(EventKind.SettingsChanged, Detail: group));
-        };
+        var settings = Services.Settings;
+        if (settings.Current.InvalidPushToTalk)
+            Services.Notifications.Show(NotificationKind.Warning,
+                Loc.Text("Проверьте сочетание микрофона", "Check the microphone shortcut"),
+                Loc.Text("До исправления на странице «Клавиши» микрофон выключен.",
+                         "The microphone is muted until Push to talk is fixed in Hotkeys."));
+        if (settings.RecordingFolderError is not null)
+            Services.Notifications.Show(NotificationKind.Warning,
+                Loc.Text("Папка записей недоступна", "Recording folder unavailable"),
+                settings.Current.TemporarySaveRoot is { } fallback
+                    ? Loc.Text("Временно сохраняю в ", "Temporarily saving to ") + fallback
+                    : settings.RecordingFolderError);
+        if (settings.ReadFailed)
+            Services.Notifications.Show(NotificationKind.Warning,
+                Loc.Text("Не удалось прочитать профиль", "Could not read settings"),
+                Loc.Text("Автозахват и звук отключены. Повторите загрузку в окне Aura или сбросьте настройки.",
+                    "Automatic capture and audio are off. Retry loading your profile in Aura or reset settings."));
     }
 
     /// <summary>
@@ -887,10 +622,8 @@ public partial class App : Application
             return;
         }
 
-        // Окна нет — ничего не отмечаем и ждём: проверку повторит ShowMainWindow,
-        // когда человек откроет приложение. Подписываться на события этого окна
-        // бесполезно: показ спрятанного окна пересоздаёт его заново (см. IsClosed),
-        // и обработчик остался бы на выброшенном экземпляре.
+        // При старте в трее окно ещё не создано. ShowMainWindow повторит
+        // проверку при первом открытии.
         if (_main is null || !_main.IsVisible) return;
 
         Services.Ui.Enqueue(() => PresentChangelog(entries, current));
@@ -1116,19 +849,30 @@ public partial class App : Application
         Core.Capture.CaptureAccess.OpenPermissionSettings();
     }
 
-    public static void SafeStartRecording()
-    {
-        _ = RunEngineCommandAsync(() => Services.Engine.StartRecordingToFile());
-    }
+    public static void SafeStartRecording() => QueueRecordingStart(Services.Engine.CaptureRecordingStart());
+    public static void SafeStopRecording() => QueueRecordingStop(Services.Engine.RequestRecordingStop());
 
-    public static void SafeStopRecording() =>
-        _ = RunEngineCommandAsync(() => Services.Engine.StopRecordingToFile(), waitForPending: true);
+    private static void QueueRecordingStart(ReplayEngine.RecordingStart request) =>
+        _ = RunEngineCommandAsync(() => Services.Engine.StartRequestedRecording(request));
+
+    private static void QueueRecordingStop(ReplayEngine.RecordingStop request) =>
+        _ = RunEngineCommandAsync(() => Services.Engine.StopRequestedRecording(request), waitForPending: true);
 
     private static readonly SemaphoreSlim _engineCommandGate = new(1, 1);
+    internal static readonly UpdateGate Installation = new(_engineCommandGate,
+        () => Services.Engine.HasPendingWrites || Views.RegionCaptureWindow.HasOpenSelection);
+    private readonly ShutdownCoordinator _shutdown = new();
     internal static bool EngineCommandPending => _engineCommandGate.CurrentCount == 0;
+
+    internal static void SaveReplay(int? seconds = null)
+    {
+        using var saving = Installation.TryBeginWrite();
+        if (saving is not null) Services.Engine.SaveReplay(seconds);
+    }
 
     private static async Task RunEngineCommandAsync(Action command, bool waitForPending = false)
     {
+        if (Installation.Closing) return;
         if (waitForPending) await _engineCommandGate.WaitAsync();
         else if (!await _engineCommandGate.WaitAsync(0)) return;
         try { await Task.Run(command); }
@@ -1158,28 +902,33 @@ public partial class App : Application
     /// </summary>
     public static async Task TakeScreenshotAsync()
     {
+        using var saving = Installation.TryBeginWrite();
+        if (saving is null) return;
         var s = Services.Settings.Current;
         try
         {
-            string file = Core.Capture.ScreenshotService.NextFilePath(s.ScreenshotFolder);
+            string folder = s.ScreenshotFolder;
             var (monitor, live) = ScreenshotTarget();
 
-            await Task.Run(() => Core.Capture.ScreenshotService.CaptureAsync(
-                monitor, file, s.RecordCursor, live));
+            string file = await Task.Run(() => Core.Capture.ScreenshotService.CaptureToFolderAsync(
+                monitor, folder, s.RecordCursor, live));
             Services.Plugins.Publish(new(EventKind.ScreenshotSaved, file));
-            Services.Notifications.Show(NotificationKind.Screenshot, Loc.Text("Скриншот сохранён", "Screenshot saved"), Describe(file));
+            Services.Notifications.Show(NotificationKind.Screenshot, Loc.Text("Скриншот сохранён", "Screenshot saved"),
+                Describe(file), thumbnailPath: file);
             Services.Ui.Enqueue(() => Views.ClipCommands.NotifyClipAdded(file));
         }
         catch (Exception ex)
         {
             Log.Error("Screenshot", ex);
-            Services.Notifications.Show(NotificationKind.Warning, Loc.Text("Не удалось сделать скриншот", "Screenshot failed"));
+            Services.Notifications.Show(NotificationKind.Warning, Loc.Text("Не удалось сделать скриншот", "Screenshot failed"), ex.Message);
         }
     }
 
     /// <summary>Скриншот выделенной области: оверлей с рисованием, копированием и сохранением.</summary>
     public static async Task TakeRegionScreenshotAsync()
     {
+        using var saving = Installation.TryBeginWrite();
+        if (saving is null) return;
         var s = Services.Settings.Current;
         try
         {
@@ -1232,16 +981,17 @@ public partial class App : Application
         Process.Start(new ProcessStartInfo("explorer.exe", $"\"{path}\"") { UseShellExecute = true });
     }
 
-    private static async Task CheckUpdatesAsync()
+    private async Task CheckUpdatesAsync()
     {
         try
         {
-            var info = await Services.Updates.CheckAsync();
-            if (info is null) return;
+            var info = await Services.Updates.CheckForNoticeAsync();
+            if (info is null || !Services.Settings.Current.CheckForUpdates) return;
+            _main?.RefreshUpdateCard();
             Services.Notifications.Show(NotificationKind.Warning, (Loc.English ? $"Version {info.Version} available" : $"Есть версия {info.Version}"),
                                         Loc.Text("Обновить можно в разделе «Приложение»", "Update from the App section"));
         }
-        catch (Exception ex) { Log.Warn("Update", ex.Message); }
+        catch (Exception ex) { Log.Warn("Update", $"Уведомление о новой версии: {ex.Message}"); }
     }
 
     // ---------------- Трей ----------------
@@ -1273,7 +1023,7 @@ public partial class App : Application
 
         Add(new TrExtension("Открыть Aura", "Open Aura"), "Ico.Aura", ShowMainWindow);
         _trayToggle = Add(new TrExtension("Включить повтор", "Enable replay"), "Ico.Rec", ToggleEngine);
-        _traySave = Add(new TrExtension("Сохранить повтор", "Save replay"), "Ico.Save", () => Services.Engine.SaveReplay());
+        _traySave = Add(new TrExtension("Сохранить повтор", "Save replay"), "Ico.Save", () => SaveReplay());
         Add(new TrExtension("Скриншот", "Screenshot"), "Ico.Camera", () => _ = TakeScreenshotAsync());
         Add(new TrExtension("Скриншот области", "Capture region"), "Ico.Camera", () => _ = TakeRegionScreenshotAsync());
         Add(new TrExtension("Папка с записями", "Recordings folder"), "Ico.FolderOpen", OpenRecordingsFolder);
@@ -1450,67 +1200,89 @@ public partial class App : Application
             {
                 while (true)
                 {
-                    try { _showWindowSignal.WaitOne(); } catch { return; }
+                    try { _showWindowSignal.WaitOne(); }
+                    catch (Exception ex) { Log.Warn("App", $"Ожидание сигнала показа окна: {ex.Message}"); return; }
                     Services.Ui.Enqueue(ShowMainWindow);
                 }
             })
             { IsBackground = true, Name = "ShowWindowSignal" }.Start();
         }
 
-        // Штатный выход по просьбе снаружи (Aura.exe --quit): установщик и проверки
+        // Адресный сигнал установщика отделён от --quit и старых версий.
+        // Отказ при записи не выключает слушатель, можно повторить после сохранения.
+        EventWaitHandle? install = null, busy = null;
         EventWaitHandle quit;
-        try { quit = _devInstance ? new EventWaitHandle(false, EventResetMode.AutoReset, QuitEventName + ".dev") : AppSignals.CreateEvent(QuitEventName); }
+        try
+        {
+            if (!_devInstance)
+            {
+                busy = AppSignals.CreateEvent(InstallShutdown.Busy(Environment.ProcessId));
+                install = AppSignals.CreateEvent(InstallShutdown.Request(Environment.ProcessId));
+            }
+            quit = _devInstance ? new EventWaitHandle(false, EventResetMode.AutoReset, QuitEventName + ".dev")
+                                : AppSignals.CreateEvent(QuitEventName);
+        }
         catch (Exception ex) { Log.Warn("App", $"Сигнал выхода недоступен: {ex.Message}"); return; }
         new Thread(() =>
         {
-            try { quit.WaitOne(); } catch { return; }
-            Log.Info("App", "Выход по просьбе снаружи (--quit)");
-            Services.Ui.Enqueue(ExitApp);
+            WaitHandle[] signals = install is null ? [quit] : [quit, install];
+            while (true)
+            {
+                int index;
+                try { index = WaitHandle.WaitAny(signals); }
+                catch (Exception ex) { Log.Warn("App", $"Ожидание сигнала выхода: {ex.Message}"); return; }
+                Services.Ui.Enqueue(() =>
+                {
+                    if (Installation.Closing) return;
+                    if (Installation.TryPrepareExit())
+                    {
+                        Log.Info("App", "Штатный выход по внешнему запросу");
+                        ExitApp();
+                        return;
+                    }
+                    if (index == 1) busy?.Set();
+                    Log.Info("App", "Выход отложен до завершения записи и сохранения файлов");
+                    Services.Notifications.Show(NotificationKind.Warning, Loc.Text(
+                        "Завершите запись или сохранение файла и повторите.", "Finish recording or saving and try again."));
+                });
+            }
         })
         { IsBackground = true, Name = "QuitSignal" }.Start();
     }
 
+    private MainWindow EnsureMainWindow()
+    {
+        if (_main is not null) return _main;
+        var window = new MainWindow { StartPage = _startPage };
+        window.Closed += (_, _) => { if (_main == window) _main = null; };
+        _main = window;
+        MainWindow = window;
+        if (ThemeIcon(Services.Settings.Current.Theme, 64) is { } icon) window.Icon = icon;
+        return window;
+    }
+
     public void ShowMainWindow() => Services.Ui.Enqueue(() =>
     {
-        // Страховка на случай, если окно всё же оказалось закрытым: показать такое
-        // нельзя, WPF бросает исключение прямо из обработчика сообщения окна — оно
-        // не проходит через диспетчер и убивает процесс. Проверяем и пересоздаём.
-        if (_main is not null && IsClosed(_main)) _main = null;
-
-        _main ??= new MainWindow();
-        MainWindow = _main;
-        _main.Show();
-        if (_main.WindowState == WindowState.Minimized) _main.WindowState = WindowState.Normal;
-        _main.Activate();
+        if (Installation.Closing) return;
+        var window = EnsureMainWindow();
+        window.Show();
+        if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;
+        window.Activate();
 
         // Спрятанное окно после Activate остаётся за активным (обычно за игрой) —
         // поднимаем его явно.
         try
         {
-            var hwnd = new System.Windows.Interop.WindowInteropHelper(_main).Handle;
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(window).Handle;
             Core.Interop.NativeMethods.ShowWindow(hwnd, Core.Interop.NativeMethods.SW_RESTORE);
             Core.Interop.NativeMethods.SetForegroundWindow(hwnd);
         }
-        catch { }
+        catch (Exception ex) { Log.Warn("App", $"Не удалось вывести окно на первый план: {ex.Message}"); }
 
         // Запуск свёрнутым в трей — обычное дело (автозапуск вместе с Windows), и
         // «что нового» ждёт здесь: показывать список поверх игры незачем.
         ShowChangelogIfUpdated();
     });
-
-    /// <summary>Закрыто ли окно: у WPF нет публичного признака, спрашиваем по-другому.</summary>
-    private static bool IsClosed(Window window)
-    {
-        try
-        {
-            // У закрытого окна источник представления уже уничтожен, а хендл сброшен.
-            var source = System.Windows.PresentationSource.FromVisual(window);
-            if (source is not null) return false;
-            return new System.Windows.Interop.WindowInteropHelper(window).Handle == IntPtr.Zero
-                   && !window.IsLoaded;
-        }
-        catch { return true; }
-    }
 
     /// <summary>Когда в последний раз показывали уведомление о сбое интерфейса.</summary>
     private static DateTime _lastUiFailureShown = DateTime.MinValue;
@@ -1546,15 +1318,38 @@ public partial class App : Application
     /// оставалось жить с полуразобранным движком, а «Выход» переставал работать вовсе.
     /// Выход обязан доводиться до конца, чем бы ни закончился любой отдельный шаг.
     /// </summary>
-    public void ExitApp()
+    public async void ExitApp()
     {
+        if (Installation.Closing)
+        {
+            _shutdown.RequestConfirmation();
+            return;
+        }
+        Task drained = Installation.DrainForShutdownAsync();
         Step("автозапуск", () => _autostartCts.Cancel());
-        Step("плагины", Services.Plugins.Dispose);
-        Step("настройки", () => Services.Settings.FlushDeferred());
+        if (Services.Engine.IsRecordingToFile) Step("граница записи", () => Services.Engine.RequestRecordingStop());
+        Step("команды плагинов", Services.Plugins.BeginShutdown);
+        Step("подписки команд", DisconnectCommands);
         Step("события системы", () => Services.Activity.Dispose());
-        Step("слежение за папкой", () => Services.Storage.Dispose());
         Step("хоткеи", () => Services.Hotkeys.Dispose());
-        Step("движок", () => Services.Engine.Dispose());
+        if (_main is not null) _main.IsEnabled = false;
+        // Продолжения PNG и буфера обмена возвращаются в UI. Stop ограничивает
+        // своё ожидание, поэтому отдельно дожидаемся окончания фоновых записей.
+        bool saved = await _shutdown.WaitForWritersAsync(FinishWrites(),
+            () => Step("ожидание записи", () => Services.Notifications.Show(NotificationKind.Info,
+                Loc.Text("Завершаю сохранение", "Finishing saves"),
+                Loc.Text("Aura закроется после записи файлов.", "Aura will close once files have been saved."))),
+            ConfirmInterruptedSave);
+        if (!saved)
+        {
+            Log.Warn("App", "Пользователь подтвердил выход до окончания сохранения.");
+            Step("лог", Log.Shutdown);
+            Environment.Exit(4);
+            return;
+        }
+        Step("слежение за папкой", () => Services.Storage.Dispose());
+        Step("настройки", Services.Settings.Dispose);
+        Step("подписки сохранений и настроек", DisconnectObservers);
         Step("значок в трее", () =>
         {
             _tray?.Dispose();
@@ -1564,12 +1359,40 @@ public partial class App : Application
                 _trayIconHandle = 0;
             }
         });
+        var plugins = Dispatcher.InvokeAsync(() => Step("плагины", Services.Plugins.Dispose),
+            System.Windows.Threading.DispatcherPriority.Send).Task;
+        // Не возвращаться в Dispatcher после тайм-аута стороннего кода.
+        bool delivered = await ShutdownCoordinator.FinishPluginsAsync(plugins, TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        if (!delivered) Log.Warn("App", "Плагины не завершили обработку итоговых событий за 5 секунд.");
         Step("Media Foundation", () => MediaFactory.MFShutdown());
 
         // Environment.Exit убивает фоновый поток лога на месте — сначала даём ему
         // дописать хвост, иначе итоги остановки конвейера до диска не доезжают.
         Step("лог", Log.Shutdown);
         Environment.Exit(0);
+
+        async Task FinishWrites()
+        {
+            await drained;
+            await Task.Run(() =>
+            {
+                if (Services.Engine.IsRecordingToFile) Step("граница записи", () => Services.Engine.RequestRecordingStop());
+                Step("движок", Services.Engine.Dispose);
+            });
+            while (Services.Engine.HasPendingWrites) await Task.Delay(150);
+        }
+
+        static bool ConfirmInterruptedSave(Task work)
+        {
+            try { return Views.Dialogs.ConfirmInterruptedSave(work); }
+            catch (Exception ex)
+            {
+                Log.Error("App", $"Не удалось показать вопрос о сохранении: {ex}");
+                return MessageBox.Show(Loc.Text("Прервать сохранение? Незавершённые файлы могут потеряться.",
+                        "Interrupt saving? Unfinished files may be lost."), "Aura", MessageBoxButton.YesNo,
+                        MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
+            }
+        }
 
         static void Step(string what, Action action)
         {

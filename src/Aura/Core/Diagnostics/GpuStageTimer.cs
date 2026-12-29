@@ -73,9 +73,9 @@ public sealed class GpuStageTimer : IDisposable
                 {
                     Disjoint = device.CreateQuery(new QueryDescription(QueryType.TimestampDisjoint))
                 };
+                _slots[i] = measurement;
                 for (int mark = 0; mark < MarkCount; mark++)
                     measurement.Marks[mark] = device.CreateQuery(new QueryDescription(QueryType.Timestamp));
-                _slots[i] = measurement;
             }
         }
         catch (Exception ex)
@@ -83,7 +83,7 @@ public sealed class GpuStageTimer : IDisposable
             // Запросы времени не обязаны поддерживаться. Без них конвейер работает
             // как работал, просто в логе не будет времён видеокарты.
             Logging.Log.Info("Probe", $"Таймеры видеокарты недоступны: {ex.Message}");
-            _unavailable = true;
+            Dispose();
         }
     }
 
@@ -98,21 +98,15 @@ public sealed class GpuStageTimer : IDisposable
 
         lock (_sync)
         {
-            // Прошлый замер не закрыли: между метками бросило исключение, и кадр
-            // ушёл в обработчик ошибок мимо EndFrame. Слот освобождаем и начинаем
-            // заново — иначе один сбой выключил бы замеры до конца сеанса.
-            if (_open is not null)
-            {
-                _open.InFlight = false;
-                _open = null;
-            }
-
-            Measurement slot = _slots[_next];
-            if (slot.InFlight) return false;       // ещё не забрали прошлый ответ
-            _next = (_next + 1) % Slots;
-
+            if (_unavailable || _open is not null) return false;
             try
             {
+                Measurement slot = _slots[_next];
+                // При занятом кольце EndFrame не вызовут. Проверяем готовность здесь,
+                // иначе после одной долгой задержки замеры прекратятся до перезапуска.
+                if (slot.InFlight) CollectLocked(context);
+                if (slot.InFlight) return false;
+                _next = (_next + 1) % Slots;
                 context.Begin(slot.Disjoint!);
                 context.End(slot.Marks[0]!);
                 slot.Filled = 1;
@@ -133,13 +127,17 @@ public sealed class GpuStageTimer : IDisposable
     {
         lock (_sync)
         {
-            if (_unavailable || _open is null || _open.Filled >= MarkCount) return;
+            if (_unavailable || _open is null || _open.Filled is < 0 or >= MarkCount) return;
             try
             {
                 context.End(_open.Marks[_open.Filled]!);
                 _open.Filled++;
             }
-            catch { _open = null; }
+            catch (Exception ex)
+            {
+                _open.Filled = -1; // Закроем парный Disjoint в EndFrame и отбросим этот замер.
+                Logging.Log.Warn("Probe", $"Метка времени видеокарты недоступна: {ex.Message}");
+            }
         }
     }
 
@@ -149,19 +147,30 @@ public sealed class GpuStageTimer : IDisposable
         lock (_sync)
         {
             if (_unavailable) return;
-            if (_open is not null)
+            try
             {
-                try
+                if (_open is not null)
                 {
                     context.End(_open.Disjoint!);
+                    if (_open.Filled < 0) { _unavailable = true; return; }
                     _open.InFlight = _open.Filled == MarkCount;
                 }
-                catch { }
-                _open = null;
+                CollectLocked(context);
             }
-
-            CollectLocked(context);
+            catch (Exception ex)
+            {
+                // Не прерываем саму запись из-за необязательного измерения.
+                _unavailable = true;
+                Logging.Log.Warn("Probe", $"Замеры видеокарты отключены: {ex.Message}");
+            }
+            finally { _open = null; }
         }
+    }
+
+    private static bool Ready(SharpGen.Runtime.Result result)
+    {
+        result.CheckError();
+        return result == SharpGen.Runtime.Result.Ok; // S_FALSE — результат ещё не готов.
     }
 
     private unsafe void CollectLocked(ID3D11DeviceContext context)
@@ -176,9 +185,9 @@ public sealed class GpuStageTimer : IDisposable
             QueryDataTimestampDisjoint disjoint;
             // DoNotFlush: ждать видеокарту нельзя, мы на горячем пути. Ответ ещё не
             // готов — это S_FALSE, а не ошибка; заберём в следующий раз.
-            if (context.GetData(slot.Disjoint!, new IntPtr(&disjoint),
+            if (!Ready(context.GetData(slot.Disjoint!, new IntPtr(&disjoint),
                                 (uint)sizeof(QueryDataTimestampDisjoint),
-                                AsyncGetDataFlags.DoNotFlush) != SharpGen.Runtime.Result.Ok)
+                                AsyncGetDataFlags.DoNotFlush)))
                 continue;
 
             slot.InFlight = false;
@@ -189,8 +198,8 @@ public sealed class GpuStageTimer : IDisposable
             for (int i = 0; i < MarkCount && complete; i++)
             {
                 ulong value;
-                complete = context.GetData(slot.Marks[i]!, new IntPtr(&value), sizeof(ulong),
-                                           AsyncGetDataFlags.DoNotFlush) == SharpGen.Runtime.Result.Ok;
+                complete = Ready(context.GetData(slot.Marks[i]!, new IntPtr(&value), sizeof(ulong),
+                                           AsyncGetDataFlags.DoNotFlush));
                 marks[i] = value;
             }
             if (!complete) continue;
@@ -244,6 +253,7 @@ public sealed class GpuStageTimer : IDisposable
                 slot.Disjoint?.Dispose();
                 for (int i = 0; i < MarkCount; i++) slot.Marks[i]?.Dispose();
             }
+            Array.Clear(_slots);
         }
     }
 }

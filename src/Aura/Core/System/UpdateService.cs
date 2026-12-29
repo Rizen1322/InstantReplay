@@ -1,6 +1,7 @@
 using Aura.Core.Settings;
 using System.Net.Http;
 using System.Diagnostics;
+using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using Aura.Core.Interop;
@@ -106,7 +107,11 @@ public sealed class UpdateService
         return client;
     }
 
-    private readonly UpdateReleaseResolver _resolver = new(NoRedirectHttp, Http);
+    private readonly UpdateReleaseResolver _resolver;
+
+    public UpdateService() : this(new UpdateReleaseResolver(NoRedirectHttp, Http)) { }
+
+    internal UpdateService(UpdateReleaseResolver resolver) => _resolver = resolver;
 
     /// <summary>
     /// Официальный репозиторий проекта — единственный источник обновлений.
@@ -125,10 +130,25 @@ public sealed class UpdateService
     public UpdateInfo? Available { get; private set; }
 
     private readonly object _checkSync = new();
+    private Task<UpdateInfo?>? _noticeCheck;
     private long _checkId;
     private long _lastCompleted;
 
-    public async Task<UpdateInfo?> CheckAsync(string repo = Repo, bool manual = false)
+    public Task<UpdateInfo?> CheckAsync(string repo = Repo, bool manual = false) =>
+        CheckAsync(repo, manual, background: false);
+
+    // Автоматическая проверка обслуживает только карточку и уведомление.
+    // Ошибка остаётся в журнале. Явная проверка должна показать причину в UI.
+    internal Task<UpdateInfo?> CheckForNoticeAsync()
+    {
+        lock (_checkSync)
+        {
+            if (_noticeCheck is { IsCompleted: false }) return _noticeCheck;
+            return _noticeCheck = CheckAsync(Repo, manual: false, background: true);
+        }
+    }
+
+    private async Task<UpdateInfo?> CheckAsync(string repo, bool manual, bool background)
     {
         if (repo != Repo) throw new ArgumentException(Loc.Text("Источник обновлений должен быть официальным репозиторием.", "Updates must come from the official repository."), nameof(repo));
         try
@@ -150,6 +170,7 @@ public sealed class UpdateService
         catch (Exception ex)
         {
             Log.Warn("Update", $"Проверка обновлений не удалась: {ex.Message}");
+            if (background) return null;
             throw;
         }
     }
@@ -167,6 +188,7 @@ public sealed class UpdateService
     /// запускать его будут с правами администратора, и оставлять такой файл на диске
     /// незачем.
     /// </summary>
+    [SupportedOSPlatform("windows")]
     public async Task<VerifiedInstaller> DownloadAsync(UpdateInfo update, IProgress<double>? progress, CancellationToken ct = default)
     {
         if (!UpdateVerification.IsTrustedHost(update.DownloadUrl))
@@ -179,8 +201,10 @@ public sealed class UpdateService
         // Имя файла прежнее — под ним установщик лежит в релизе, и по нему
         // обновляются установленные версии 1.0.x
         string file = Path.Combine(dir, "InstantReplaySetup.exe");
-        // Файл мог остаться от прошлой попытки
-        try { if (File.Exists(file)) File.Delete(file); } catch { }
+        // Если прежний файл занят, не начинаем сетевой запрос и не пытаемся
+        // удалить его повторно из обработчика ошибки текущей загрузки.
+        DeleteInstaller(file);
+        bool created = false;
 
         try
         {
@@ -191,7 +215,8 @@ public sealed class UpdateService
                 long total = response.Content.Headers.ContentLength ?? -1;
                 if (total > 0) Aura.Core.Storage.DiskSpace.Require(dir, total, Loc.Text("обновления", "the update"));
                 await using var source = await response.Content.ReadAsStreamAsync(ct);
-                await using var target = File.Create(file);
+                await using var target = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                created = true;
                 var buffer = new byte[128 * 1024];
                 long read = 0;
                 int n;
@@ -213,10 +238,21 @@ public sealed class UpdateService
             Log.Info("Update", $"Установщик скачан и проверен: {file} ({installer.Length / (1024 * 1024)} МБ)");
             return installer;
         }
-        catch
+        catch (Exception failure)
         {
-            try { File.Delete(file); } catch { }
+            if (created) DeleteInstaller(file, failure);
             throw;
+        }
+    }
+
+    internal static void DeleteInstaller(string path, Exception? failure = null)
+    {
+        try { File.Delete(path); }
+        catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException)
+        {
+            string message = Loc.Text("Не удалось удалить файл обновления: ", "Could not delete the update file: ") + path;
+            if (failure is not null) message = failure.Message + Environment.NewLine + message;
+            throw new IOException(message, failure is null ? cleanup : new AggregateException(failure, cleanup));
         }
     }
 
@@ -233,6 +269,7 @@ public sealed class UpdateService
     /// допускает, но мало ли), честно откатываемся на %TEMP% и пишем в лог: обновление
     /// важнее идеального DACL, а подмену всё равно ловит замок.
     /// </summary>
+    [SupportedOSPlatform("windows")]
     private static string CreateDownloadDirectory()
     {
         string dir = Path.Combine(
@@ -268,6 +305,7 @@ public sealed class UpdateService
     /// а папка, созданная когда-то от обычного пользователя, так и остаётся в его
     /// владении. Поэтому выставляем и владельца.
     /// </summary>
+    [SupportedOSPlatform("windows")]
     private static void Harden(string path)
     {
         var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
@@ -325,61 +363,45 @@ public sealed class UpdateService
     }
 
     /// <summary>
-    /// Запускает проверенный установщик в тихом режиме обновления и возвращает true,
-    /// если он стартовал. Установщик сам закроет приложение, обновит файлы в той же
-    /// папке и запустит новую версию — поэтому вызывающий должен просто выйти.
-    ///
-    /// Замок с файла снимается только ПОСЛЕ <c>Process.Start</c>: до этого момента
-    /// подменённый установщик стартовал бы с правами администратора без запроса UAC.
-    /// Чтение под <see cref="FileShare.Read"/> запуску не мешает — образу нужен
-    /// как раз доступ на чтение и выполнение.
+    /// Запускает проверенный установщик. В норме он попросит Aura выйти и дождётся
+    /// закрытия приложения. Если сам завершится раньше, оставляем Aura работающей.
     /// </summary>
-    public static bool LaunchInstaller(VerifiedInstaller installer, string installRoot)
+    public static async Task LaunchInstallerAsync(VerifiedInstaller installer, string installRoot)
     {
-        try
-        {
-            // Последняя сверка перед запуском: замок держит файл, но каталог над ним
-            // могли подменить переименованием — см. StillPointsToVerifiedFile
-            if (!installer.StillPointsToVerifiedFile())
-            {
-                Log.Error("Update", "Путь к установщику больше не указывает на проверенный файл — " +
-                                    "запуск отменён");
-                return false;
-            }
+        if (!installer.StillPointsToVerifiedFile())
+            throw new InvalidOperationException(Loc.Text(
+                "Путь к проверенному установщику изменился.", "The verified installer path has changed."));
 
-            // CreateProcess, а не ShellExecute. У Aura есть package identity, и
-            // ShellExecute из такого процесса запускает программу через проводник,
-            // с его обычными правами, а не с правами Aura. Установщик тогда не мог
-            // даже прочитать собственный файл (папка загрузки открыта только
-            // администраторам) и молча падал: «Failed to resolve full path of the
-            // current executable». CreateProcess передаёт ему права Aura как есть.
-            var psi = new ProcessStartInfo(installer.Path)
-            {
-                UseShellExecute = false,
-                WorkingDirectory = Path.GetDirectoryName(installer.Path)!
-            };
-            psi.ArgumentList.Add("/update");
-            psi.ArgumentList.Add(installRoot);
-            using var process = Process.Start(psi)
-                ?? throw new InvalidOperationException(Loc.Text("процесс установщика не создан", "Could not start the installer"));
-            // Упал сразу — говорим об этом, а не закрываемся молча
-            if (process.WaitForExit(2500))
-            {
-                Log.Error("Update", $"Установщик завершился сразу, код {process.ExitCode}");
-                return false;
-            }
-            Log.Info("Update", $"Запущен установщик обновления для {installRoot}");
-            return true;
-        }
-        catch (Exception ex)
+        // CreateProcess, а не ShellExecute. У Aura есть package identity, и
+        // ShellExecute из такого процесса запускает программу через проводник,
+        // с его обычными правами, а не с правами Aura. Установщик тогда не мог
+        // даже прочитать собственный файл (папка загрузки открыта только
+        // администраторам) и молча падал: «Failed to resolve full path of the
+        // current executable». CreateProcess передаёт ему права Aura как есть.
+        var psi = new ProcessStartInfo(installer.Path)
         {
-            Log.Error("Update", $"Не удалось запустить установщик: {ex.Message}");
-            return false;
-        }
-        finally
+            UseShellExecute = false,
+            WorkingDirectory = Path.GetDirectoryName(installer.Path)!
+        };
+        psi.ArgumentList.Add("/update");
+        psi.ArgumentList.Add(installRoot);
+        using var process = Process.Start(psi)
+            ?? throw new InvalidOperationException(Loc.Text("процесс установщика не создан", "Could not start the installer"));
+        // Файл должен оставаться заблокированным до успешного Process.Start.
+        installer.Dispose();
+        Log.Info("Update", $"Запущен установщик обновления для {installRoot}");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        try { await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
         {
-            installer.Dispose();
+            throw new TimeoutException(Loc.Text(
+                "Установщик не запросил выход Aura. Проверьте окно установщика.",
+                "The installer did not request shutdown. Check the installer window."));
         }
+        Log.Warn("Update", $"Установщик завершился до закрытия Aura, код {process.ExitCode}");
+        throw new InvalidOperationException(Loc.Text(
+            "Установщик завершился до закрытия Aura. Проверьте журнал установки.",
+            "The installer exited before Aura closed. Check the installation log."));
     }
 
     /// <summary>
@@ -391,6 +413,7 @@ public sealed class UpdateService
     /// ВНУТРИ неё ещё одну подпапку app — появлялась вложенная копия, которая
     /// никогда не обновлялась, а запись в реестре начинала указывать на неё.
     /// </summary>
+    [SupportedOSPlatform("windows")]
     public static string? InstallRoot
     {
         get
@@ -406,17 +429,18 @@ public sealed class UpdateService
             // Смотрим и прежний ключ: после переезда с Instant Replay установка
             // может остаться в старой папке, а запись — под старым именем.
             foreach (string name in new[] { "Aura", "InstantReplay" })
-                try
-                {
-                    foreach (var hive in new[] { Microsoft.Win32.Registry.LocalMachine, Microsoft.Win32.Registry.CurrentUser })
+                foreach (var hive in new[] { Microsoft.Win32.Registry.LocalMachine, Microsoft.Win32.Registry.CurrentUser })
+                    try
                     {
                         using var key = hive.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + name);
                         if (key?.GetValue("InstallLocation") is string root && root.Length > 0
                             && File.Exists(Path.Combine(root, "app", "Aura.exe")))
                             return root;
                     }
-                }
-                catch { }
+                    catch (Exception ex)
+                    {
+                        Log.Warn("Update", $"Не удалось прочитать расположение {name} в {hive.Name}: {ex.Message}");
+                    }
 
             return null;
         }

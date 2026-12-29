@@ -6,7 +6,7 @@
 
 #define AURA_GAME_HOOK_MAGIC UINT32_C(0x48475541)
 #define AURA_GAME_HOOK_BOOTSTRAP_MAGIC UINT32_C(0x42475541)
-#define AURA_GAME_HOOK_VERSION UINT16_C(2)
+#define AURA_GAME_HOOK_VERSION UINT16_C(3)
 #define AURA_GAME_HOOK_BOOTSTRAP_HEADER_SIZE 256
 #define AURA_GAME_HOOK_HEADER_SIZE 256
 #define AURA_GAME_HOOK_SLOT_HEADER_SIZE 64
@@ -106,7 +106,9 @@ typedef struct aura_game_hook_frame_slot_header {
      * Хук живёт внутри игры и на её же потоке, поэтому читает верное значение.
      */
     int32_t cursor_visible;
-    uint8_t reserved[12];
+    int32_t cursor_client_x;
+    int32_t cursor_client_y;
+    uint32_t cursor_handle;
 } aura_game_hook_frame_slot_header;
 
 _Static_assert(sizeof(aura_game_hook_header) == AURA_GAME_HOOK_HEADER_SIZE,
@@ -180,6 +182,9 @@ AURA_ASSERT_SLOT_OFFSET(height, 36);
 AURA_ASSERT_SLOT_OFFSET(stride, 40);
 AURA_ASSERT_SLOT_OFFSET(byte_count, 44);
 AURA_ASSERT_SLOT_OFFSET(cursor_visible, 48);
+AURA_ASSERT_SLOT_OFFSET(cursor_client_x, 52);
+AURA_ASSERT_SLOT_OFFSET(cursor_client_y, 56);
+AURA_ASSERT_SLOT_OFFSET(cursor_handle, 60);
 
 #undef AURA_ASSERT_HEADER_OFFSET
 #undef AURA_ASSERT_SLOT_OFFSET

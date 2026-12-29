@@ -65,6 +65,6 @@ public static class DragFile
             data.SetData(DataFormats.Text, path);
             DragDrop.DoDragDrop((DependencyObject)sender, data, DragDropEffects.Copy);
         }
-        catch { /* перетаскивание — приятное дополнение, падать из-за него незачем */ }
+        catch (Exception ex) { Core.Logging.Log.Warn("Library", $"Перетаскивание файла: {ex.Message}"); }
     }
 }

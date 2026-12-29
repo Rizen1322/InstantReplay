@@ -51,15 +51,28 @@ internal sealed class MinecraftGameCaptureSource : IScreenCapture, ICaptureDiagn
 
     public ID3D11Device D3DDevice => _monitor.D3DDevice;
     public bool StopCompleted => _monitor.StopCompleted;
+    public Task? PendingStop => _monitor.PendingStop;
     public ID3D11DeviceContext D3DContext => _monitor.D3DContext;
     public int Width => _monitor.Width;
     public int Height => _monitor.Height;
-    public long FramesReceived => _monitor.FramesReceived + (_bridge?.FramesUploaded ?? 0);
+    // Счётчик активного маршрута. Кадры резервного монитора не должны
+    // маскировать тишину игры или удваивать частоту входа в гибридном режиме.
+    public long FramesReceived => FramesAccepted;
+    internal long MonitorFrames => _monitor.FramesReceived;
+    internal int? HostProcessId => (_monitor as RemoteDesktopDuplicationSource)?.HostProcessId;
+    internal long GameFrames => _bridge?.FramesUploaded ?? 0;
+    internal string RouteLabel => _router?.Current.Route switch
+    {
+        GameCaptureRoute.GameLive => "OpenGL-game-live",
+        GameCaptureRoute.GamePending => "OpenGL-game-pending",
+        _ => _monitorName
+    };
     public long FramesAccepted => Interlocked.Read(ref _framesAccepted);
     public long InvalidCursorShapes => _monitor.InvalidCursorShapes + (_bridge?.InvalidCursorShapes ?? 0);
 
     internal CaptureRouteProbeDiagnostics GetRouteDiagnostics()
-    {        GameCaptureRouteState route = _router?.Current ?? GameCaptureRoutePolicy.CreateInitial();
+    {
+        GameCaptureRouteState route = _router?.Current ?? GameCaptureRoutePolicy.CreateInitial();
         OpenGlGameBridgeDiagnostics bridge = _bridge?.GetDiagnostics() ?? default;
         return new CaptureRouteProbeDiagnostics(
             route.Route,
@@ -249,7 +262,11 @@ internal sealed class MinecraftGameCaptureSource : IScreenCapture, ICaptureDiagn
 
     public void Stop()
     {
-        if (!_prepared) return;
+        if (!_prepared)
+        {
+            if (_monitor.PendingStop is { IsCompletedSuccessfully: true }) _monitor.Stop();
+            return;
+        }
         _started = false;
         _foregroundWatcher?.Dispose();
         _foregroundWatcher = null;

@@ -22,8 +22,12 @@ public sealed class ClipIndex
     private int _clipCount;
 
     /// <summary>Папка, по которой собран индекс ("" — индекс ещё не собирали).</summary>
-    public string Root { get; private set; } = "";
-    public DateTime BuiltUtc { get; private set; } = DateTime.MinValue;
+    private string _root = "";
+    private DateTime _builtUtc = DateTime.MinValue;
+    private sealed record PendingScan(string Root, Dictionary<string, ClipFile?> Changes);
+    private PendingScan? _scan;
+    public string Root { get { lock (_sync) return _root; } }
+    public DateTime BuiltUtc { get { lock (_sync) return _builtUtc; } }
     public bool IsBuilt => BuiltUtc != DateTime.MinValue;
 
     public long TotalBytes { get { lock (_sync) return _totalBytes; } }
@@ -31,8 +35,23 @@ public sealed class ClipIndex
     /// <summary>Сколько именно видеоклипов (для статистики на вкладке «Хранилище»).</summary>
     public int ClipCount { get { lock (_sync) return _clipCount; } }
 
-    public bool MatchesRoot(string root) =>
-        Root.Length > 0 && string.Equals(Normalize(Root), Normalize(root), StringComparison.OrdinalIgnoreCase);
+    public bool MatchesRoot(string root)
+    {
+        lock (_sync) return _root.Length > 0 && string.Equals(_root, Normalize(root), StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool ContainsPath(string root, string path)
+    {
+        if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(path)) return false;
+        string parent = Normalize(root);
+        string prefix = Path.EndsInDirectorySeparator(parent) ? parent : parent + Path.DirectorySeparatorChar;
+        return Normalize(path).StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal (long TotalBytes, int ClipCount) TotalsFor(string root)
+    {
+        lock (_sync) return MatchesRoot(root) ? (_totalBytes, _clipCount) : default;
+    }
 
     /// <summary>Обход папки. Чистая функция — вызывать из фонового потока.</summary>
     public static List<ClipFile> Enumerate(string root)
@@ -40,7 +59,9 @@ public sealed class ClipIndex
         var result = new List<ClipFile>();
         if (!Directory.Exists(root)) return result;
 
-        foreach (var path in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+        var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = false };
+        foreach (var path in Directory.EnumerateFiles(root, "*", options))
         {
             var file = Describe(path);
             if (file is not null) result.Add(file);
@@ -59,12 +80,7 @@ public sealed class ClipIndex
                 || ext.Equals(".gif", StringComparison.OrdinalIgnoreCase);
 
         var stem = System.IO.Path.GetFileNameWithoutExtension(path.AsSpan());
-        if (stem.EndsWith(".part", StringComparison.OrdinalIgnoreCase)) return false;
-
-        // Быстрая склейка пишет фрагменты с числовым суффиксом .cutN.mp4.
-        int end = stem.Length;
-        while (end > 0 && char.IsAsciiDigit(stem[end - 1])) end--;
-        return end == stem.Length || !stem[..end].EndsWith(".cut", StringComparison.OrdinalIgnoreCase);
+        return !FileNaming.IsWorkingMp4Stem(stem);
     }
 
     /// <summary>Описать файл, если он относится к записям. null — чужой файл или файл исчез.</summary>
@@ -84,17 +100,34 @@ public sealed class ClipIndex
         catch { return null; }
     }
 
-    public void Rebuild(string root)
+    public void Rebuild(string root) => RebuildFrom(root, Enumerate);
+
+    internal void RebuildFrom(string root, Func<string, List<ClipFile>> enumerate)
     {
-        var files = Enumerate(root);
+        // Перечисление может идти долго. Во время него продолжаем принимать
+        // изменения и запоминаем последнее действие по каждому пути.
+        var scan = new PendingScan(Normalize(root), new(StringComparer.OrdinalIgnoreCase));
+        lock (_sync) _scan = scan;
+        List<ClipFile> files;
+        try { files = enumerate(root); }
+        catch
+        {
+            lock (_sync) if (ReferenceEquals(_scan, scan)) _scan = null;
+            throw;
+        }
         lock (_sync)
         {
+            if (!ReferenceEquals(_scan, scan)) return;
+            _scan = null;
             _files.Clear();
             _totalBytes = 0;
             _clipCount = 0;
-            foreach (var f in files) AddLocked(f);
-            Root = root;
-            BuiltUtc = DateTime.UtcNow;
+            _root = scan.Root;
+            foreach (var f in files)
+                if (!scan.Changes.ContainsKey(Normalize(f.Path))) AddLocked(f);
+            foreach (var file in scan.Changes.Values)
+                if (file is not null) AddLocked(file);
+            _builtUtc = DateTime.UtcNow;
         }
     }
 
@@ -103,13 +136,17 @@ public sealed class ClipIndex
     {
         var file = Describe(path);
         if (file is null) return;
-        lock (_sync) AddLocked(file);
+        Add(file);
     }
 
     public void Add(ClipFile file)
     {
         if (!IsLibraryFile(file.Path)) return;
-        lock (_sync) AddLocked(file);
+        lock (_sync)
+        {
+            if (_scan is { } scan && ContainsPath(scan.Root, file.Path)) scan.Changes[Normalize(file.Path)] = file;
+            if (_root.Length == 0 ? _scan == null : ContainsPath(_root, file.Path)) AddLocked(file);
+        }
     }
 
     private void AddLocked(ClipFile file)
@@ -135,6 +172,7 @@ public sealed class ClipIndex
         string key = Normalize(path);
         lock (_sync)
         {
+            if (_scan is { } scan && ContainsPath(scan.Root, key)) scan.Changes[key] = null;
             if (!_files.Remove(key, out var existing)) return;
             _totalBytes -= existing.SizeBytes;
             if (existing.IsClip) _clipCount--;
@@ -177,8 +215,9 @@ public sealed class ClipIndex
             _files.Clear();
             _totalBytes = 0;
             _clipCount = 0;
-            Root = "";
-            BuiltUtc = DateTime.MinValue;
+            _scan = null;
+            _root = "";
+            _builtUtc = DateTime.MinValue;
         }
     }
 

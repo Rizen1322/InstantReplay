@@ -46,7 +46,11 @@ public abstract class ArenaStorage
     }
 
     /// <summary>Размер диапазона, кратен <see cref="ChunkBytes"/>.</summary>
-    public long Capacity { get; }
+    public long Capacity { get; protected set; }
+
+    public virtual long ReservedAddressBytes => Capacity;
+
+    internal virtual void Retire() { }
 
     /// <summary>Начало диапазона.</summary>
     public abstract IntPtr Base { get; }
@@ -136,20 +140,86 @@ public sealed class NativeArenaStorage : ArenaStorage
 
     private readonly object _gate = new();
     private readonly int[] _state;
+    private readonly int[] _readers;
+    private bool _retired;
+    private static long _retiredBytes;
+    internal static long RetiredBytes => Interlocked.Read(ref _retiredBytes);
+    public override long ReservedAddressBytes { get; }
     private int _resident;
     // Включает старые арены, уже отсоединённые от захвата, но ещё живые
     // из-за фоновой записи. Перекрывающиеся снимки не умножают счётчик.
     private static long _allBytes;
     internal static long AllBytes => Interlocked.Read(ref _allBytes);
 
-    public NativeArenaStorage(long capacity) : base(capacity)
+    public NativeArenaStorage(long capacity, long reservation = 0) : base(capacity)
     {
-        _base = VirtualAlloc(IntPtr.Zero, (nuint)capacity, MemReserve, PageNoAccess);
+        // Резерв свободных адресов ничего не коммитит. При росте кольца
+        // незавёрнутую историю можно оставить на тех же страницах.
+        long reserve = Math.Max(capacity, reservation);
+        _base = VirtualAlloc(IntPtr.Zero, (nuint)reserve, MemReserve, PageNoAccess);
+        if (_base == IntPtr.Zero && reserve > capacity)
+        {
+            reserve = capacity;
+            _base = VirtualAlloc(IntPtr.Zero, (nuint)reserve, MemReserve, PageNoAccess);
+        }
         if (_base == IntPtr.Zero)
             throw new OutOfMemoryException(
                 $"Не удалось зарезервировать {capacity >> 20} МБ адресов под буфер повтора " +
                 $"(ошибка {Marshal.GetLastWin32Error()})");
-        _state = new int[ChunkCount];
+        ReservedAddressBytes = reserve;
+        _state = new int[reserve / ChunkBytes];
+        _readers = new int[_state.Length];
+    }
+
+    internal bool TryResize(long capacity)
+    {
+        lock (_gate)
+        {
+            if (_retired || capacity > ReservedAddressBytes) return false;
+            Capacity = capacity;
+            for (int i = ChunkCount; i < _state.Length; i++)
+                ReleaseUnusedLocked(i);
+            return true;
+        }
+    }
+
+    // Кадры в одном снимке образуют непрерывный диапазон с максимум одним
+    // переходом через конец арены. По одному счётчику на блок, без копии видео.
+    internal void Pin(int first, int count, int wrap)
+    {
+        lock (_gate)
+        {
+            for (int i = 0; i < count; i++) _readers[(first + i) % wrap]++;
+        }
+    }
+
+    internal void Unpin(int first, int count, int wrap)
+    {
+        lock (_gate)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                int index = (first + i) % wrap;
+                _readers[index]--;
+                if (_retired || index >= ChunkCount) ReleaseUnusedLocked(index);
+            }
+        }
+    }
+
+    internal override void Retire()
+    {
+        lock (_gate)
+        {
+            if (_retired) return;
+            _retired = true;
+            Interlocked.Add(ref _retiredBytes, (long)_resident * ChunkBytes);
+            for (int i = 0; i < _state.Length; i++) ReleaseUnusedLocked(i);
+        }
+    }
+
+    private void ReleaseUnusedLocked(int index)
+    {
+        if (_state[index] == StateReady && _readers[index] == 0) DecommitLocked(index);
     }
 
     public override IntPtr Base => _base;
@@ -186,6 +256,7 @@ public sealed class NativeArenaStorage : ArenaStorage
             lock (_gate)
             {
                 if (_state[index] == StateCommitting) _state[index] = StateReady;
+                if (_base != IntPtr.Zero && (_retired || index >= ChunkCount)) ReleaseUnusedLocked(index);
                 Monitor.PulseAll(_gate);   // Free ждёт конца прохода
             }
         }
@@ -196,6 +267,7 @@ public sealed class NativeArenaStorage : ArenaStorage
     {
         lock (_gate)
         {
+            if (preparing && (_retired || index >= ChunkCount)) return IntPtr.Zero;
             if (_state[index] != StateFree) return IntPtr.Zero;
             if (_base == IntPtr.Zero) throw new ObjectDisposedException(nameof(NativeArenaStorage));
             IntPtr at = _base + index * (nint)ChunkBytes;
@@ -214,19 +286,21 @@ public sealed class NativeArenaStorage : ArenaStorage
     {
         lock (_gate)
         {
-            if (_state[index] == StateFree) return;
-            // Блок прямо сейчас прогревают: снять память из-под прохода по страницам —
-            // это падение. Пропускаем: его отпустит следующая проверка, когда проход
-            // закончится (ReleaseUnusedChunks зовётся на каждой границе блока).
-            if (_state[index] == StateCommitting) return;
-            DecommitLocked(index);
+            // В активном кольце право записи возвращает ReleaseSnapshot.
+            // Счётчики читателей нужны только после смены арены.
+            if (!_retired && _state[index] == StateReady) DecommitLocked(index);
         }
     }
 
     private void DecommitLocked(int index)
     {
         if (_state[index] == StateFree) return;
-        VirtualFree(_base + index * (nint)ChunkBytes, ChunkBytes, MemDecommit);
+        if (!VirtualFree(_base + index * (nint)ChunkBytes, ChunkBytes, MemDecommit))
+        {
+            Log.Warn("Buffer", $"Не удалось вернуть блок арены, код {Marshal.GetLastWin32Error()}");
+            return;
+        }
+        if (_retired) Interlocked.Add(ref _retiredBytes, -ChunkBytes);
         _state[index] = StateFree;
         Interlocked.Add(ref _allBytes, -ChunkBytes);
         Interlocked.Decrement(ref _resident);
@@ -243,6 +317,7 @@ public sealed class NativeArenaStorage : ArenaStorage
                 Monitor.Wait(_gate, 100);
             if (at != IntPtr.Zero) VirtualFree(at, 0, MemRelease);
             Array.Clear(_state);
+            if (_retired) Interlocked.Add(ref _retiredBytes, -(long)_resident * ChunkBytes);
             Interlocked.Add(ref _allBytes, -(long)_resident * ChunkBytes);
             Volatile.Write(ref _resident, 0);
         }
@@ -258,6 +333,9 @@ internal sealed class ArenaFlushQueue(ArenaStorage storage, Action<int> flush)
     private readonly Queue<int> _queue = new(storage.ChunkCount);
     private readonly bool[] _pending = new bool[storage.ChunkCount];
     private bool _running;
+    private int _inFlight;
+
+    internal int Backlog { get { lock (_queue) return _queue.Count + _inFlight; } }
 
     public void Enqueue(int index)
     {
@@ -292,9 +370,11 @@ internal sealed class ArenaFlushQueue(ArenaStorage storage, Action<int> flush)
                     }
                     // Если запись обгонит уже начатый сброс, повторим его один раз.
                     _pending[index] = false;
+                    _inFlight = 1;
                 }
                 try { flush(index); }
-                catch (Exception ex) { Log.Info("Buffer", $"Блок буфера на диске не сброшен: {ex.Message}"); }
+                catch (Exception ex) { Log.Warn("Buffer", $"Блок буфера на диске не сброшен: {ex.Message}"); }
+                finally { lock (_queue) _inFlight = 0; }
             }
         }
         finally { storage.Release(); }
@@ -331,7 +411,7 @@ public sealed class FileArenaStorage : ArenaStorage
         Directory.CreateDirectory(directory);
         _path = Path.Combine(directory, $"replay-{Environment.ProcessId}-{Guid.NewGuid():N}.buffer");
 
-        _file = CreateFileW(_path, GenericRead | GenericWrite, 0, IntPtr.Zero, CreateAlways,
+        _file = CreateFileW(_path, GenericRead | GenericWrite, 0, IntPtr.Zero, CreateNew,
                             FileAttributeNotContentIndexed | FileFlagDeleteOnClose, IntPtr.Zero);
         if (_file.IsInvalid)
             throw new IOException($"Не удалось создать файл буфера {_path} (ошибка {Marshal.GetLastWin32Error()})");
@@ -360,8 +440,41 @@ public sealed class FileArenaStorage : ArenaStorage
 
     public override bool OnDisk => true;
 
-    // Файл занимает память только блоком, куда идёт запись.
-    public override int ResidentChunks => 1;
+    internal int FlushBacklog => _flushes.Backlog;
+    private long _flushErrors, _unlockErrors;
+    internal long FlushErrors => Interlocked.Read(ref _flushErrors);
+    internal long UnlockErrors => Interlocked.Read(ref _unlockErrors);
+
+    public override int ResidentChunks => EstimateWorkingSetBytes() is long bytes
+        ? (int)((bytes + ChunkBytes - 1) / ChunkBytes) : -1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PageInfo
+    {
+        internal nint Address;
+        internal nuint Attributes;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern unsafe bool K32QueryWorkingSetEx(nint process, PageInfo* pages, uint bytes);
+
+    // Равномерная выборка по отображению. Сам запрос не читает данные из файла.
+    internal unsafe long? EstimateWorkingSetBytes()
+    {
+        const int samples = 1024;
+        PageInfo* pages = stackalloc PageInfo[samples];
+        for (int i = 0; i < samples; i++)
+            pages[i] = new PageInfo { Address = _view + (nint)((2L * i + 1) * Capacity / (2 * samples)) };
+        if (!K32QueryWorkingSetEx(-1, pages, (uint)(sizeof(PageInfo) * samples)))
+        {
+            Log.Warn("Buffer", $"Не удалось оценить рабочий набор файла, код {Marshal.GetLastWin32Error()}");
+            return null;
+        }
+        int valid = 0;
+        for (int i = 0; i < samples; i++) valid += (int)(pages[i].Attributes & 1);
+        return Capacity * valid / samples;
+    }
 
     public override void EnsureChunk(int index) { }
 
@@ -376,8 +489,21 @@ public sealed class FileArenaStorage : ArenaStorage
         IntPtr at = _view + index * (nint)ChunkBytes;
         // Сначала на диск, потом из рабочего набора. VirtualUnlock выталкивает
         // незаблокированные страницы, чистые страницы остаются в кэше системы.
-        FlushViewOfFile(at, ChunkBytes);
-        VirtualUnlock(at, ChunkBytes);
+        if (!FlushViewOfFile(at, ChunkBytes))
+        {
+            int error = Marshal.GetLastWin32Error();
+            Interlocked.Increment(ref _flushErrors);
+            Log.Warn("Buffer", $"Сброс блока {index} не удался, код {error}");
+            return;
+        }
+        const int ErrorNotLocked = 158;
+        if (!VirtualUnlock(at, ChunkBytes))
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (error == ErrorNotLocked) return; // Страницы и так не были закреплены.
+            Interlocked.Increment(ref _unlockErrors);
+            Log.Warn("Buffer", $"Выгрузка блока {index} не удалась, код {error}");
+        }
     }
 
     protected override void Free()
@@ -388,26 +514,9 @@ public sealed class FileArenaStorage : ArenaStorage
         _file.Dispose(); // FILE_FLAG_DELETE_ON_CLOSE убирает файл
     }
 
-    /// <summary>
-    /// Убрать файлы буфера, оставшиеся от прошлых запусков. Обычно их удаляет сама
-    /// система (DELETE_ON_CLOSE), но при отказе питания файл может остаться.
-    /// </summary>
-    public static void CleanupStale(string directory)
-    {
-        try
-        {
-            if (!Directory.Exists(directory)) return;
-            foreach (var file in Directory.EnumerateFiles(directory, "replay-*.buffer"))
-            {
-                try { File.Delete(file); } catch { /* занят живой копией — не наш */ }
-            }
-        }
-        catch { }
-    }
-
     private const uint GenericRead = 0x80000000;
     private const uint GenericWrite = 0x40000000;
-    private const uint CreateAlways = 2;
+    private const uint CreateNew = 1;
     private const uint FileAttributeNotContentIndexed = 0x00002000;
     private const uint FileFlagDeleteOnClose = 0x04000000;
     private const uint FileMapWrite = 0x0002;

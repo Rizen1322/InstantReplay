@@ -30,23 +30,10 @@ namespace Aura.Core.Encoding;
 /// </summary>
 internal sealed class EncoderTexturePool : IDisposable
 {
-    /// <summary>
-    /// Потолок, который пул берёт себе при свободной видеопамяти. На 1080p это
-    /// ~70 кадров (≈1.2 с запаса на всплеск), на 4K упирается в нижнюю границу.
-    /// </summary>
-    private const long MaxBudgetBytes = 220L << 20;
-
-    /// <summary>
-    /// Какую долю ВЫДЕЛЕННОГО системой бюджета видеопамяти пул вправе занять.
-    ///
-    /// ЗАЧЕМ ДОЛЯ, А НЕ КОНСТАНТА. Windows назначает бюджет процессу и ужимает его,
-    /// когда видеопамять нужна другим. Замер на тяжёлой игре: в простое бюджет
-    /// 7249 МБ, под игрой — 846 МБ, то есть в девять раз меньше. Пул при этом
-    /// продолжал требовать свои 220 МБ, драйвер начинал вытеснять поверхности,
-    /// и захват с кодированием проваливались одновременно: 8–20 кадров в секунду
-    /// вместо 60. Теперь пул ужимается вместе с бюджетом.
-    /// </summary>
-    private const double BudgetShare = 0.15;
+    private int _allocated;
+    internal int AllocatedSlots => Shared ? Slots : Volatile.Read(ref _allocated);
+    internal int AllocatedRepeats => (Volatile.Read(ref _latest) is null ? 0 : 1) +
+                                     (Volatile.Read(ref _candidate) is null ? 0 : 1);
 
     private readonly ID3D11Device _device;
     private readonly ID3D11Texture2D?[] _slots;
@@ -83,24 +70,16 @@ internal sealed class EncoderTexturePool : IDisposable
     /// <summary>Нужна ли текстурам привязка RenderTarget (так регистрирует вход NVENC).</summary>
     private readonly bool _renderTarget;
 
-    /// <param name="minSlots">
-    /// Сколько слотов нужно как минимум. NVENC с просмотром вперёд держит у себя
-    /// входные кадры до выдачи результата, и кольцо не имеет права переписать их
-    /// раньше: слотов должно хватать и на очередь, и на всё, что внутри энкодера.
-    /// </param>
     public EncoderTexturePool(ID3D11Device device, int width, int height, bool tenBit = false,
                               int minSlots = 0, bool renderTarget = false, int maxSlots = 96)
+        : this(device, EncoderSurfaceBudget.Plan(EncoderSurfaceBudget.Available(device),
+            width, height, tenBit, PullPacing.Enabled, minSlots: minSlots, maxSlots: maxSlots), renderTarget) { }
+
+    internal EncoderTexturePool(ID3D11Device device, EncoderSurfaceBudget budget, bool renderTarget = false)
     {
         _renderTarget = renderTarget;
         _device = device;
-        // NV12 это полтора байта на пиксель, P010 — три: та же раскладка, но каждый
-        // отсчёт занимает два байта вместо одного. На десяти битах в тот же бюджет
-        // видеопамяти помещается вдвое меньше кадров, и считать это надо честно,
-        // иначе пул выйдет за отведённую долю бюджета.
-        long pixels = (long)width * height;
-        long frameBytes = Math.Max(tenBit ? pixels * 3 : pixels * 3 / 2, 1);
-        long bySlots = Math.Clamp(BudgetBytes(device) / frameBytes, Math.Min(24, maxSlots), maxSlots);
-        _slots = new ID3D11Texture2D?[Math.Max(bySlots, minSlots)];
+        _slots = new ID3D11Texture2D?[budget.Slots];
         _ledger = new PoolSlotLedger(_slots.Length);
     }
 
@@ -113,9 +92,15 @@ internal sealed class EncoderTexturePool : IDisposable
     public static ID3D11Texture2D KeepResident(ID3D11Texture2D texture)
     {
         try { texture.EvictionPriority = 0xC8000000; }   // DXGI_RESOURCE_PRIORITY_MAXIMUM
-        catch { /* драйвер вправе отказать: работаем как раньше */ }
+        catch (Exception ex)
+        {
+            if (Interlocked.Exchange(ref s_priorityWarning, 1) == 0)
+                Log.Warn("Encoder", $"Драйвер отклонил приоритет текстур, оставляю системное значение: {ex.Message}");
+        }
         return texture;
     }
+
+    private static int s_priorityWarning;
 
     /// <summary>
     /// Общий режим для хоста NVENC (<see cref="RemoteNvencSession"/>): текстуры живут
@@ -182,16 +167,28 @@ internal sealed class EncoderTexturePool : IDisposable
     /// <summary>Номер слота текстуры пула; -1 — не наша.</summary>
     public int SlotIndexOf(ID3D11Texture2D texture) => TrySlotOf(texture, out int slot) ? slot : -1;
 
-    /// <summary>Хост скопировал кадр и вернул ключ 0: слот снова свободен.</summary>
-    public void ReleaseAfterHost(ID3D11Texture2D capture)
+    /// <summary>Освобождаем слот только при известном состоянии ключа.</summary>
+    internal void CompleteHostTransfer(ID3D11Texture2D capture, RemoteNvencSession.SlotAction action)
     {
+        switch (action)
+        {
+            case RemoteNvencSession.SlotAction.Retry:
+                return; // предыдущий вызов уже освободил слот
+            case RemoteNvencSession.SlotAction.RecoverKeyOne:
+                Release(capture);
+                return;
+            case RemoteNvencSession.SlotAction.ReturnedKeyZero:
+                break;
+            default:
+                // Ошибку передаст движку SubmitToHost синхронно с отказом
+                // сессии. Не запускаем вторую ветку восстановления из события.
+                Volatile.Write(ref _corrupted, 1);
+                return;
+        }
         if (_shared is null || !TrySlotOf(capture, out int slot)) return;
         _shared[slot]!.Written = false;
         _ledger.Release(slot);
     }
-
-    /// <summary>Хост получил WAIT_ABANDONED на общей текстуре: пул нужно пересоздать.</summary>
-    public void ReportAbandonedFromHost() => ReportAbandoned();
 
     /// <summary>
     /// Общий режим для прямого NVENC. Все слоты создаются сразу: текстуры на двух
@@ -259,15 +256,7 @@ internal sealed class EncoderTexturePool : IDisposable
     /// <summary>Сколько слотов сейчас занято — для диагностики.</summary>
     public int BusySlots => _ledger.Busy;
 
-    /// <summary>Сколько байт видеопамяти пул готов занять прямо сейчас.</summary>
-    private static long BudgetBytes(ID3D11Device device)
-    {
-        if (Capture.GpuInfo.Usage(device) is not { } vram || vram.BudgetMb <= 0)
-            return MaxBudgetBytes;   // бюджет не читается — ведём себя как раньше
 
-        long share = (long)(vram.BudgetMb * BudgetShare) << 20;
-        return Math.Min(MaxBudgetBytes, Math.Max(32L << 20, share));
-    }
 
     /// <summary>
     /// GPU-копия источника в следующий свободный слот. Возвращённая текстура занята
@@ -280,64 +269,19 @@ internal sealed class EncoderTexturePool : IDisposable
     public ID3D11Texture2D? TryCopy(ID3D11Texture2D source, ID3D11DeviceContext context,
                                   Diagnostics.GpuStageTimer? gpuTimer = null)
     {
+        if (Volatile.Read(ref _corrupted) != 0) return null;
         int slot = _ledger.TryTake();
         if (slot < 0) return null;
 
         if (_shared is not null)
-        {
-            var shared = _shared[slot]!;
-            // Свободный слот энкодер уже вернул ключом 0, так что ждать тут нечего;
-            // таймаут — на случай сбоя, чтобы не повесить поток захвата.
-            long acquireStart = Diagnostics.PipelineProbe.Now();
-            int acquired = AcquireSync(shared.CaptureLock, 0, 20);
-            Diagnostics.PipelineProbe.SharedAcquire.Add(acquireStart, Diagnostics.PipelineProbe.Now());
-            if (acquired == WaitAbandoned)
-            {
-                // Слот в карантин: в учёт не возвращаем, пиксели не трогаем
-                ReportAbandoned();
-                return null;
-            }
-            if (acquired != 0)
-            {
-                // Слот свободен по учёту, но стоит на ключе 1 (вытеснение из очереди
-                // не смогло вернуть ключ). Возвращаем ключ сами, иначе слот потерян.
-                bool repaired = AcquireSync(shared.CaptureLock, 1, 0) == 0;
-                if (repaired) shared.CaptureLock.ReleaseSync(0);
-                if (!repaired || AcquireSync(shared.CaptureLock, 0, 0) != 0)
-                {
-                    LogOnce("слот общего пула не отдан энкодером — кадр пропущен");
-                    _ledger.Release(slot);
-                    return null;
-                }
-            }
-            long copyStart = Diagnostics.PipelineProbe.Now();
-            try
-            {
-                lock (_device)
-                {
-                    gpuTimer?.Mark(context);
-                    context.CopyResource(shared.Capture, source);
-                    gpuTimer?.Mark(context);
-                }
-            }
-            catch
-            {
-                try { shared.CaptureLock.ReleaseSync(0); } catch { }
-                _ledger.Release(slot);
-                throw;
-            }
-            Diagnostics.PipelineProbe.PoolCopy.Add(copyStart, Diagnostics.PipelineProbe.Now());
-            shared.CaptureLock.ReleaseSync(1);      // отпускает и отправляет копию видеокарте
-            shared.Written = true;
-            return shared.Capture;
-        }
+            return TryCopyShared(slot, _shared[slot]!, source, context, gpuTimer);
 
         try
         {
             var destination = _slots[slot];
             var desc = source.Description;
             if (destination is null || destination.Description.Width != desc.Width
-                                    || destination.Description.Height != desc.Height)
+                                    || destination.Description.Height != desc.Height || destination.Description.Format != desc.Format)
             {
                 desc.BindFlags = _renderTarget ? BindFlags.RenderTarget : BindFlags.None;
                 desc.MiscFlags = ResourceOptionFlags.None;
@@ -349,6 +293,7 @@ internal sealed class EncoderTexturePool : IDisposable
                         _slotOf.Remove(destination.NativePointer);
                         destination.Dispose();
                     }
+                    else Interlocked.Increment(ref _allocated);
                     destination = _slots[slot] = created;
                     _slotOf[created.NativePointer] = slot;
                 }
@@ -371,7 +316,59 @@ internal sealed class EncoderTexturePool : IDisposable
         }
     }
 
+    // В локальном пуле достаточно вернуть ссылку. Для общей текстуры
+    // дополнительно требуется подтверждённая передача ключа между устройствами.
+    private ID3D11Texture2D? TryCopyShared(int slot, SharedSlot shared, ID3D11Texture2D source,
+        ID3D11DeviceContext context, Diagnostics.GpuStageTimer? gpuTimer)
+    {
+        // Свободный слот энкодер уже вернул ключом 0, так что ждать тут нечего;
+        // таймаут — на случай сбоя, чтобы не повесить поток захвата.
+        long acquireStart = Diagnostics.PipelineProbe.Now();
+        int acquired = AcquireSync(shared.CaptureLock, 0, 20);
+        Diagnostics.PipelineProbe.SharedAcquire.Add(acquireStart, Diagnostics.PipelineProbe.Now());
+        if (acquired == WaitTimeout)
+        {
+            // Слот свободен по учёту, но стоит на ключе 1 (вытеснение из очереди
+            // не смогло вернуть ключ). Возвращаем ключ сами, иначе слот потерян.
+            acquired = AcquireSync(shared.CaptureLock, 1, 0);
+            if (acquired == 0)
+            {
+                if (!TryReleaseMutex(shared.CaptureLock, 0)) return null;
+                acquired = AcquireSync(shared.CaptureLock, 0, 0);
+            }
+        }
+        if (!AcceptMutexResult(acquired))
+        {
+            if (acquired == WaitTimeout)
+            {
+                LogOnce("слот общего пула не отдан энкодером — кадр пропущен");
+                _ledger.Release(slot);
+            }
+            return null;
+        }
+        long copyStart = Diagnostics.PipelineProbe.Now();
+        try
+        {
+            lock (_device)
+            {
+                gpuTimer?.Mark(context);
+                context.CopyResource(shared.Capture, source);
+                gpuTimer?.Mark(context);
+            }
+        }
+        catch
+        {
+            if (TryReleaseMutex(shared.CaptureLock, 0)) _ledger.Release(slot);
+            throw;
+        }
+        Diagnostics.PipelineProbe.PoolCopy.Add(copyStart, Diagnostics.PipelineProbe.Now());
+        if (!TryReleaseMutex(shared.CaptureLock, 1)) return null;
+        shared.Written = true;
+        return shared.Capture;
+    }
+
     private ID3D11Texture2D? _latest;
+    private ID3D11Texture2D? _candidate;
 
     /// <summary>
     /// Копия последнего настоящего кадра вне кольца — источник дубликатов.
@@ -393,19 +390,43 @@ internal sealed class EncoderTexturePool : IDisposable
     /// <summary>Запомнить настоящий кадр как источник будущих дубликатов.</summary>
     public void KeepLatest(ID3D11Texture2D source, ID3D11DeviceContext context)
     {
-        lock (_sync)
+        lock (_sync) CopyPreview(ref _latest, source, context, null);
+    }
+
+    // В pull-режиме новая картинка и источник повторов живут отдельно.
+    // Меняем их местами только после успешной постановки кадра в очередь.
+    public ID3D11Texture2D PrepareCandidate(ID3D11Texture2D source, ID3D11DeviceContext context,
+                                           Diagnostics.GpuStageTimer? gpuTimer)
+    {
+        lock (_sync) return CopyPreview(ref _candidate, source, context, gpuTimer);
+    }
+
+    public void AcceptCandidate()
+    {
+        lock (_sync) (_latest, _candidate) = (_candidate, _latest);
+    }
+
+    private ID3D11Texture2D CopyPreview(ref ID3D11Texture2D? target, ID3D11Texture2D source,
+                                        ID3D11DeviceContext context, Diagnostics.GpuStageTimer? gpuTimer)
+    {
+        var desc = source.Description;
+        if (target is null || target.Description.Width != desc.Width ||
+            target.Description.Height != desc.Height || target.Description.Format != desc.Format)
         {
-            var desc = source.Description;
-            if (_latest is null || _latest.Description.Width != desc.Width
-                                || _latest.Description.Height != desc.Height)
-            {
-                desc.BindFlags = BindFlags.None;
-                desc.MiscFlags = ResourceOptionFlags.None;
-                _latest?.Dispose();
-                _latest = KeepResident(Aura.Core.Diagnostics.GpuResourceLedger.Track(_device.CreateTexture2D(desc), "последний кадр"));
-            }
-            lock (_device) context.CopyResource(_latest, source);
+            desc.BindFlags = BindFlags.None;
+            desc.MiscFlags = ResourceOptionFlags.None;
+            var replacement = KeepResident(Aura.Core.Diagnostics.GpuResourceLedger.Track(
+                _device.CreateTexture2D(desc), "кадр для сетки CFR"));
+            target?.Dispose();
+            target = replacement;
         }
+        lock (_device)
+        {
+            gpuTimer?.Mark(context);
+            context.CopyResource(target, source);
+            gpuTimer?.Mark(context);
+        }
+        return target;
     }
 
     /// <summary>Ещё одна ссылка на занятую текстуру пула.</summary>
@@ -425,9 +446,8 @@ internal sealed class EncoderTexturePool : IDisposable
         if (_shared is null || !TrySlotOf(capture, out int slot)) return null;
         var shared = _shared[slot]!;
         if (shared.EncoderLock is null || shared.Encoder is null) return null;
-        int acquired = AcquireSync(shared.EncoderLock, 1, timeoutMs);
-        if (acquired == WaitAbandoned) ReportAbandoned();
-        return acquired == 0 ? shared.Encoder : null;
+        if (Volatile.Read(ref _corrupted) != 0) return null;
+        return AcceptMutexResult(AcquireSync(shared.EncoderLock, 1, timeoutMs)) ? shared.Encoder : null;
     }
 
     /// <summary>Общий режим, поток энкодера: кадр скопирован — слот снова свободен (ключ 0).</summary>
@@ -435,8 +455,8 @@ internal sealed class EncoderTexturePool : IDisposable
     {
         if (_shared is null || !TrySlotOf(capture, out int slot)) return;
         var shared = _shared[slot]!;
+        if (shared.EncoderLock is null || !TryReleaseMutex(shared.EncoderLock, 0)) return;
         shared.Written = false;
-        shared.EncoderLock?.ReleaseSync(0);
         _ledger.Release(slot);
     }
 
@@ -461,18 +481,43 @@ internal sealed class EncoderTexturePool : IDisposable
     /// </summary>
     private const int WaitAbandoned = 0x80;
 
-    private int _abandonedReported;
+    private const int WaitTimeout = 0x102;
+    private int _corrupted;
 
     /// <summary>Общая текстура пула стала несогласованной: пул нужно пересоздать.</summary>
     public event Action<string>? Corrupted;
 
-    private void ReportAbandoned()
+    // Только WAIT_TIMEOUT допускает новый запрос ключа. Другие ошибки DXGI
+    // оставляют владение неизвестным, поэтому этот пул больше не выдаёт слоты.
+    private bool AcceptMutexResult(int code)
     {
-        if (Interlocked.Exchange(ref _abandonedReported, 1) != 0) return;
-        const string reason = "ключ общей текстуры пула брошен (WAIT_ABANDONED)";
+        if (code == 0) return true;
+        if (code != WaitTimeout)
+            ReportCorruption(code == WaitAbandoned ? "ключ общей текстуры пула брошен (WAIT_ABANDONED)"
+                : $"ошибка захвата ключа общей текстуры (0x{code:X8})");
+        return false;
+    }
+
+    private bool TryReleaseMutex(IDXGIKeyedMutex mutex, ulong key)
+    {
+        try { mutex.ReleaseSync(key); return true; }
+        catch (Exception ex)
+        {
+            ReportCorruption($"Не удалось вернуть ключ {key} общей текстуры: {ex.Message}");
+            return false;
+        }
+    }
+
+    private void ReportCorruption(string reason)
+    {
+        if (Interlocked.Exchange(ref _corrupted, 1) != 0) return;
         Log.Error("Encoder", $"{reason} — пул нужно пересоздать");
         var handler = Corrupted;
-        if (handler is not null) ThreadPool.QueueUserWorkItem(_ => handler(reason));
+        if (handler is not null) ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try { handler(reason); }
+            catch (Exception ex) { Log.Error("Encoder", $"Ошибка обработчика повреждения пула: {ex}"); }
+        });
     }
 
     private bool TrySlotOf(ID3D11Texture2D texture, out int slot)
@@ -493,20 +538,17 @@ internal sealed class EncoderTexturePool : IDisposable
         {
             // Кадр вытеснен из очереди, не дойдя до энкодера: слот стоит на ключе 1.
             // Возвращаем ключ 0, иначе следующая копия захвата его не получит.
+            if (Volatile.Read(ref _corrupted) != 0) return;
             var shared = _shared[sharedSlot]!;
             if (shared.Written)
             {
                 int acquired = AcquireSync(shared.CaptureLock, 1, 20);
-                if (acquired == WaitAbandoned)
+                if (AcceptMutexResult(acquired))
                 {
-                    ReportAbandoned();
-                    return;
-                }
-                if (acquired == 0)
-                {
+                    if (!TryReleaseMutex(shared.CaptureLock, 0)) return;
                     shared.Written = false;
-                    shared.CaptureLock.ReleaseSync(0);
                 }
+                else if (acquired != WaitTimeout) return;
             }
             _ledger.Release(sharedSlot);
             return;
@@ -531,6 +573,8 @@ internal sealed class EncoderTexturePool : IDisposable
             _ledger.Reset();
             _latest?.Dispose();
             _latest = null;
+            _candidate?.Dispose();
+            _candidate = null;
         }
     }
 }

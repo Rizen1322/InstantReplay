@@ -14,11 +14,14 @@
   <ItemGroup>
     <Compile Include="..\..\src\Aura\Core\Capture\MonitorSelection.cs" Link="App\MonitorSelection.cs" />
     <Compile Include="..\..\src\Aura\Core\Tools\VideoSegment.cs" Link="App\VideoSegment.cs" />
+    <Compile Include="..\..\src\Aura\Core\Tools\EditHistory.cs" Link="App\EditHistory.cs" />
     <Compile Include="..\..\src\Aura\Core\Tools\VideoInfoCache.cs" Link="App\VideoInfoCache.cs" />
     <Compile Include="..\..\src\Aura\Core\Tools\AssemblyAudio.cs" Link="App\AssemblyAudio.cs" />
     <Compile Include="..\..\src\Aura\Core\Tools\VideoTimeline.cs" Link="App\VideoTimeline.cs" />
     <Compile Include="..\..\src\Aura\Core\Tools\VideoSyncTiming.cs" Link="App\VideoSyncTiming.cs" />
+    <Compile Include="..\..\src\Aura\Core\Tools\RenderProgress.cs" Link="App\RenderProgress.cs" />
     <Compile Include="..\..\src\InstantReplaySetup\InstallerPayloadVerification.cs" Link="Setup\InstallerPayloadVerification.cs" />
+    <Compile Include="..\..\src\InstantReplaySetup\InstallerSettings.cs" Link="Setup\InstallerSettings.cs" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.8.1" />
     <!-- Приведение формата звука — чистая логика над ISampleProvider, её и проверяем -->
     <PackageReference Include="NAudio.Core" Version="2.3.0" />
@@ -43,8 +46,10 @@
     <Compile Include="..\..\src\Aura\Core\Storage\ClipIndex.cs" Link="App\ClipIndex.cs" />
     <Compile Include="..\..\src\Aura\Core\Storage\FileNaming.cs" Link="App\FileNaming.cs" />
     <Compile Include="..\..\src\Aura\Core\Library\ClipGrouping.cs" Link="App\ClipGrouping.cs" />
+    <Compile Include="..\..\src\Aura\Core\Library\ThumbnailCacheFiles.cs" Link="App\ThumbnailCacheFiles.cs" />
     <Compile Include="..\..\src\Aura\Core\Library\ClipQuery.cs" Link="App\ClipQuery.cs" />
     <Compile Include="..\..\src\Aura\Core\Buffering\ReplayBuffers.cs" Link="App\ReplayBuffers.cs" />
+    <Compile Include="..\..\src\Aura\Core\Buffering\ReplayMemoryPlan.cs" Link="App\ReplayMemoryPlan.cs" />
     <Compile Include="..\..\src\Aura\Core\Encoding\NvencLoadAdapter.cs" Link="App\NvencLoadAdapter.cs" />
     <Compile Include="..\..\src\Aura\Core\Encoding\RateControlPolicy.cs" Link="App\RateControlPolicy.cs" />
     <Compile Include="..\..\src\Aura\Core\Buffering\ReplayVideoBuffer.cs" Link="App\ReplayVideoBuffer.cs" />
@@ -53,16 +58,21 @@
     <Compile Include="..\..\src\Aura\Core\Saving\ReplaySaver.cs" Link="App\ReplaySaver.cs" />
     <Compile Include="..\..\src\Aura\Core\Saving\ManualRecorder.cs" Link="App\ManualRecorder.cs" />
     <Compile Include="..\..\src\Aura\Core\Audio\AudioTimeline.cs" Link="App\AudioTimeline.cs" />
+    <Compile Include="..\..\src\Aura\Core\Audio\AacSilence.cs" Link="App\AacSilence.cs" />
+    <Compile Include="..\..\src\Aura\Core\Audio\ProcessAudioPlan.cs" Link="App\ProcessAudioPlan.cs" />
     <Compile Include="..\..\src\Aura\Core\Audio\AudioCaptureHealth.cs" Link="App\AudioCaptureHealth.cs" />
     <Compile Include="..\..\src\Aura\Core\Audio\AudioDsp.cs" Link="App\AudioDsp.cs" />
     <Compile Include="..\..\src\Aura\Core\Storage\DiskSpace.cs" Link="App\DiskSpace.cs" />
+    <Compile Include="..\..\src\Aura\Core\Storage\ReplayDestinations.cs" Link="App\ReplayDestinations.cs" />
     <Compile Include="..\..\src\Aura\Core\Encoding\PoolSlotLedger.cs" Link="App\PoolSlotLedger.cs" />
     <Compile Include="..\..\src\Aura\Core\Capture\LanczosWeights.cs" Link="App\LanczosWeights.cs" />
     <Compile Include="..\..\src\Aura\Core\Logging\Log.cs" Link="App\Log.cs" />
+    <Compile Include="..\..\src\Aura\Core\Observers.cs" Link="App\Observers.cs" />
     <Compile Include="..\..\src\Aura\Core\Diagnostics\PipelineProbe.cs" Link="App\PipelineProbe.cs" />
     <Compile Include="..\..\src\Aura\Core\Diagnostics\EncodeFileInput.cs" Link="App\EncodeFileInput.cs" />
     <Compile Include="..\..\src\Aura\Core\System\UpdateVerification.cs" Link="App\UpdateVerification.cs" />
     <Compile Include="..\..\src\Aura\Core\System\UpdateReleaseResolver.cs" Link="App\UpdateReleaseResolver.cs" />
+    <Compile Include="..\..\src\Aura\Core\System\UpdateService.cs" Link="App\UpdateService.cs" />
     <Compile Include="..\..\src\Aura\Core\System\TrustedUrl.cs" Link="App\TrustedUrl.cs" />
     <Compile Include="..\..\src\Aura\Core\Audio\AudioFormat.cs" Link="App\AudioFormat.cs" />
     <Compile Include="..\..\src\Aura\Core\GameDetection\GameDatabase.cs" Link="App\GameDatabase.cs" />
@@ -71,6 +81,8 @@
     <Compile Include="..\..\src\Aura\Core\Capture\CaptureFrameBroker.cs" Link="App\CaptureFrameBroker.cs" />
     <Compile Include="..\..\src\Aura\Core\Capture\CaptureFrameAdmissionGate.cs" Link="App\CaptureFrameAdmissionGate.cs" />
     <Compile Include="..\..\src\Aura\Core\Capture\ScreenshotFramePolicy.cs" Link="App\ScreenshotFramePolicy.cs" />
+    <Compile Include="..\..\src\Aura\Core\Capture\ScreenshotFiles.cs" Link="App\ScreenshotFiles.cs" />
+    <Compile Include="..\..\src\Aura\Core\Capture\ScreenshotScratch.cs" Link="App\ScreenshotScratch.cs" />
     <Compile Include="..\..\src\Aura\Core\Capture\VideoOutputGeometry.cs" Link="App\VideoOutputGeometry.cs" />
     <Compile Include="..\..\src\Aura\Core\Capture\WindowCursorPolicy.cs" Link="App\WindowCursorPolicy.cs" />
     <Compile Include="..\..\src\Aura\Core\Capture\DesktopFramePolicy.cs" Link="App\DesktopFramePolicy.cs" />
@@ -94,6 +106,9 @@
     <Compile Include="..\..\src\Aura\Core\Capture\GameHook\MinecraftProcessInspector.cs" Link="App\MinecraftProcessInspector.cs" />
     <Compile Include="..\..\src\Aura\Core\Capture\HybridCaptureInput.cs" Link="App\HybridCaptureInput.cs" />
     <Compile Include="..\..\src\Aura\Core\Capture\CaptureHealthPolicy.cs" Link="App\CaptureHealthPolicy.cs" />
+    <Compile Include="..\..\src\Aura\Core\Capture\CaptureResourcePair.cs" Link="App\CaptureResourcePair.cs" />
+    <Compile Include="..\..\src\Aura\Core\Hardware\GpuEngineReading.cs" Link="App\GpuEngineReading.cs" />
+    <Compile Include="..\..\src\Aura\Core\Hardware\NvidiaDriverService.cs" Link="App\NvidiaDriverService.cs" />
     <Compile Include="..\..\src\Aura\Core\Engine\PipelineRestartPolicy.cs" Link="App\PipelineRestartPolicy.cs" />
     <Compile Include="..\..\src\Aura\Core\Engine\RecordingOutputLock.cs" Link="App\RecordingOutputLock.cs" />
     <Compile Include="..\..\src\Aura\Core\Engine\EncoderStallPolicy.cs" Link="App\EncoderStallPolicy.cs" />
@@ -106,7 +121,6 @@
     <Compile Include="..\..\src\Aura\Core\Capture\HeldCaptureOutputs.cs" Link="App\HeldCaptureOutputs.cs" />
     <Compile Include="..\..\src\Aura\Core\Capture\CaptureHostPolicy.cs" Link="App\CaptureHostPolicy.cs" />
     <Compile Include="..\..\src\Aura\Core\Capture\Host\CaptureHostProtocol.cs" Link="App\CaptureHostProtocol.cs" />
-    <Compile Include="..\..\src\Aura\Core\Encoding\EncoderPacingPolicy.cs" Link="App\EncoderPacingPolicy.cs" />
     <Compile Include="..\..\src\Aura\Core\Encoding\EncoderCfrPolicy.cs" Link="App\EncoderCfrPolicy.cs" />
     <Compile Include="..\..\src\Aura\Core\Encoding\PullCfrPolicy.cs" Link="App\PullCfrPolicy.cs" />
     <Compile Include="..\..\src\Aura\Core\Encoding\NvencStats.cs" Link="App\NvencStats.cs" />
@@ -121,8 +135,22 @@
     <Compile Include="..\..\src\Aura\Core\System\AppSignals.cs" Link="App\AppSignals.cs" />
     <Compile Include="..\..\src\Aura\Core\System\DesktopSession.cs" Link="App\DesktopSession.cs" />
     <Compile Include="..\..\src\Aura\Core\System\StartupManager.cs" Link="App\StartupManager.cs" />
+    <Compile Include="..\..\src\Aura\Core\System\StartupTaskPolicy.cs" Link="App\StartupTaskPolicy.cs" />
+    <Compile Include="..\..\src\Aura\Core\System\WindowsStartupTask.cs" Link="App\WindowsStartupTask.cs" />
     <Compile Include="..\..\src\Aura\Core\Tools\ExecutableTrust.cs" Link="App\ExecutableTrust.cs" />
     <Compile Include="..\..\src\InstantReplaySetup\InstallTransaction.cs" Link="App\InstallTransaction.cs" />
+    <Compile Include="..\..\src\InstantReplaySetup\InstallOperation.cs" Link="Setup\InstallOperation.cs" />
+    <Compile Include="..\..\src\InstantReplaySetup\InstallRemoval.cs" Link="Setup\InstallRemoval.cs" />
+    <Compile Include="..\..\src\InstantReplaySetup\InstallComponents.cs" Link="Setup\InstallComponents.cs" />
+    <Compile Include="..\..\src\InstantReplaySetup\InstallRegistration.cs" Link="Setup\InstallRegistration.cs" />
+    <EmbeddedResource Include="../../src/InstantReplaySetup/LegacyPackageFiles.txt" LogicalName="InstantReplaySetup.LegacyPackageFiles.txt" />
+    <Compile Include="..\..\src\InstantReplaySetup\InstalledFiles.cs" Link="Setup\InstalledFiles.cs" />
+    <Compile Include="..\..\src\Aura\Core\System\InstallShutdown.cs" Link="Setup\InstallShutdown.cs" />
+    <Compile Include="..\..\src\Aura\Core\System\InstallLocation.cs" Link="Setup\InstallLocation.cs" />
+    <Compile Include="..\..\src\Aura\Core\System\UpdateGate.cs" Link="App\UpdateGate.cs" />
+    <Compile Include="..\..\src\Aura\Core\System\ShutdownCoordinator.cs" Link="App\ShutdownCoordinator.cs" />
+    <Compile Include="..\..\src\Aura\Core\Plugins\PluginEvents.cs" Link="App\PluginEvents.cs" />
+    <Compile Include="..\..\src\Aura\Core\Plugins\OverlayPixels.cs" Link="App\OverlayPixels.cs" />
     <Compile Include="..\..\src\InstantReplaySetup\InstallerAudioState.cs" Link="App\InstallerAudioState.cs" />
   </ItemGroup>
 

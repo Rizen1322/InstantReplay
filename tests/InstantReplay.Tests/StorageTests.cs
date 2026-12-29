@@ -93,6 +93,76 @@ public class FileNamingTests
 
         Assert.Equal(Path.Combine(@"C:\Videos", "CS2 (2).mp4"), path);
     }
+
+    [Theory]
+    [InlineData("CON", "_CON")]
+    [InlineData("nUL.foo", "_nUL.foo")]
+    [InlineData("COM1 .match", "_COM1 .match")]
+    [InlineData("lpt³", "_lpt³")]
+    [InlineData("CONOUT$", "_CONOUT$")]
+    [InlineData("Матч.cut2", "Матч.cut2_")]
+    [InlineData("Глава.Part", "Глава.Part_")]
+    [InlineData("Счёт 1.0...", "Счёт 1.0")]
+    [InlineData("Игра — Финал", "Игра — Финал")]
+    public void Expanded_templates_are_publishable_and_visible(string input, string expected)
+    {
+        string name = FileNaming.BuildName("{preset}", "CS2", Moment, input, "recording");
+        Assert.Equal(expected, name);
+        Assert.True(FileNaming.IsValidStem(name, ".mp4"));
+        Assert.True(ClipIndex.IsLibraryFile(name + ".mp4"));
+    }
+
+    [Fact]
+    public void Game_component_cannot_escape_recording_directory()
+    {
+        string path = FileNaming.BuildPath(@"C:\Videos", true, "Клип", "..", Moment, "HQ", "clip", _ => false);
+        Assert.Equal(@"C:\Videos\Desktop\Клип.mp4", path);
+    }
+
+    [Fact]
+    public void Long_recordings_leave_room_for_part_unicode_and_two_digit_collisions()
+    {
+        var root = Directory.CreateTempSubdirectory("Aura-naming-");
+        try
+        {
+            string template = new string('Я', 250) + "-{date}";
+            for (int i = 1; i <= 10; i++)
+            {
+                string path = FileNaming.BuildPath(root.FullName, false, template, "CS2", Moment, "HQ", "clip");
+                if (i > 1) Assert.EndsWith($" ({i}).mp4", path);
+                Assert.InRange(Path.GetFileName(path + ".part").Length, 250, 255);
+                using (File.Create(path + ".part")) { }
+                if (i % 2 == 0) File.Move(path + ".part", path);
+            }
+
+            string split = new string('Ж', 245) + "🎥";
+            string name = FileNaming.BuildName(split, "", Moment, "", "clip");
+            Assert.Equal(new string('Ж', 245), name);
+            string rescued = FileNaming.NextAvailablePath(Path.Combine(root.FullName, split + ".mp4"), suffix: " (до смены формата)");
+            Assert.EndsWith(" (до смены формата).mp4", rescued);
+            using (File.Create(rescued + ".part")) { }
+        }
+        finally
+        {
+            foreach (var item in root.GetFiles()) item.Delete();
+            root.Delete();
+        }
+    }
+
+    [Theory]
+    [InlineData("Сезон.cut", true)]
+    [InlineData("Сезон.cut023", false)]
+    [InlineData("Сезон.CuT2", false)]
+    [InlineData("Сезон.cut2-final", true)]
+    [InlineData("Сезон.part", false)]
+    [InlineData("Сезон.part1", true)]
+    public void Only_reserved_mp4_stems_are_blocked(string stem, bool allowed)
+    {
+        Assert.Equal(allowed, FileNaming.IsValidStem(stem, ".MP4"));
+        Assert.Equal(allowed, ClipIndex.IsLibraryFile(stem + ".MP4"));
+        Assert.True(FileNaming.IsValidStem(stem, ".png"));
+        Assert.True(ClipIndex.IsLibraryFile(stem + ".png"));
+    }
 }
 
 public class ClipIndexTests : IDisposable
@@ -182,6 +252,43 @@ public class ClipIndexTests : IDisposable
         index.Remove(clip);
         Assert.Equal(0, index.TotalBytes);
         Assert.Equal(0, index.ClipCount);
+    }
+
+    [Fact]
+    public void During_rebuild_deltas_win_and_paths_in_a_sibling_folder_are_ignored()
+    {
+        string root = Path.Combine(_root, "clips");
+        string remove = CreateFile("clips/old.mp4", 150);
+        string outside = CreateFile("clips-backup/external.mp4", 600);
+        var index = new ClipIndex();
+        index.Rebuild(root);
+        index.Add(outside);
+        index.Add(new ClipFile(Path.Combine(root, "..", "clips-backup", "external.mp4"), 600, DateTime.UtcNow, true));
+        Assert.Equal(150, index.TotalBytes);
+        index.RebuildFrom(root, path =>
+        {
+            var stale = ClipIndex.Enumerate(path);
+            string added = CreateFile("clips/new.mp4", 230);
+            File.Delete(remove);
+            index.Remove(remove);
+            index.Add(added);
+            return stale;
+        });
+        Assert.Equal(ClipIndex.Enumerate(root).Single(), Assert.Single(index.SnapshotFor(root)));
+        Assert.Equal((230L, 1), index.TotalsFor(root));
+        string next = Path.GetDirectoryName(outside)!;
+        Assert.Equal((0L, 0), index.TotalsFor(next));
+        index.RebuildFrom(root, path =>
+        {
+            var stale = ClipIndex.Enumerate(path);
+            index.Rebuild(next);
+            return stale;
+        });
+        Assert.Equal(Path.GetFullPath(outside), Assert.Single(index.SnapshotFor(next)).Path);
+        Assert.Empty(index.SnapshotFor(root));
+        Assert.Equal((600L, 1), index.TotalsFor(next));
+        index.RebuildFrom(root, path => { index.Clear(); return ClipIndex.Enumerate(path); });
+        Assert.False(index.IsBuilt);
     }
 
     [Fact]

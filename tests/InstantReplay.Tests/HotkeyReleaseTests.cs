@@ -27,33 +27,94 @@ public sealed class HotkeyReleaseTests
         finally { Marshal.FreeHGlobal(data); }
     }
 
-    [Fact]
-    public void Зажатая_push_to_talk_сбрасывается_по_физически_отпущенной_клавише()
+    [Theory]
+    [InlineData("Ctrl+Q", 0x11, 0xA2, 0x51)]
+    [InlineData("Ctrl+Q", 0x11, 0xA3, 0x51)]
+    [InlineData("Shift+F12", 0x10, 0xA0, 0x7B)]
+    [InlineData("Alt+Mouse4", 0x12, 0xA5, 0x05)]
+    [InlineData("Win+Mouse5", 0x5C, 0x5C, 0x06)]
+    public void Releasing_required_modifier_mutes_immediately_even_before_async_state_updates(
+        string combo, int modifier, int released, int main)
     {
-        var settings = new SettingsManager();
-        using var hotkeys = new HotkeyService(settings);
-        var flags = BindingFlags.Instance | BindingFlags.NonPublic;
-        var type = typeof(HotkeyService);
-
-        // Бинд задаём штатным путём настроек (без записи settings.json на диск):
-        // F24 в тестовой среде никто не держит, значит клавиша физически отпущена.
-        settings.Current.HotkeyPushToTalk = "F24";
-        settings.NotifyChanged("hotkeys");
-        type.GetField("_pushToTalkHeld", flags)!.SetValue(hotkeys, true);
-
+        using var settings = new SettingsManager();
+        settings.Current.HotkeyPushToTalk = combo;
+        var held = new HashSet<int> { modifier, released, main };
+        using var hotkeys = new HotkeyService(settings, held.Contains);
         var raised = new List<bool>();
-        hotkeys.PushToTalkChanged += (held, _) => raised.Add(held);
+        hotkeys.PushToTalkChanged += (value, _) => raised.Add(value);
+        hotkeys.TrackPushToTalk((uint)main, true);
+        hotkeys.TrackPushToTalk((uint)main, true);
+        Assert.Equal([true], raised);
+        hotkeys.TrackPushToTalk((uint)released, false);
+        Assert.Equal([true, false], raised);
+        hotkeys.TrackPushToTalk((uint)released, true);
+        hotkeys.TrackPushToTalk((uint)main, false);
+        hotkeys.ResetStuckPushToTalk();
+        Assert.Equal([true, false], raised);
+    }
 
-        var reset = type.GetMethod("ResetStuckPushToTalk", flags)!;
-        reset.Invoke(hotkeys, null);
+    [Fact]
+    public void Main_button_release_and_extra_modifiers_do_not_reorder_microphone_events()
+    {
+        using var settings = new SettingsManager();
+        settings.Current.HotkeyPushToTalk = "Ctrl+Alt+Q";
+        var held = new HashSet<int> { 0x10, 0x11, 0xA2, 0xA3 };
+        using var hotkeys = new HotkeyService(settings, held.Contains);
+        var raised = new List<bool>();
+        hotkeys.PushToTalkChanged += (value, _) => raised.Add(value);
+        hotkeys.TrackPushToTalk('Q', true);
+        hotkeys.TrackPushToTalk('Q', false);
+        Assert.Empty(raised);
+        held.Add(0x12);
+        hotkeys.TrackPushToTalk('Q', true);
+        hotkeys.TrackPushToTalk(0xA0, false);  // Extra Shift.
+        hotkeys.TrackPushToTalk(0xA2, false);  // Right Ctrl still down.
+        Assert.Equal([true], raised);
+        hotkeys.TrackPushToTalk('Q', false);
+        hotkeys.TrackPushToTalk(0xA3, false);
+        Assert.Equal([true, false], raised);
+    }
 
-        Assert.False((bool)type.GetField("_pushToTalkHeld", flags)!.GetValue(hotkeys)!);
-        Assert.Equal(new[] { false }, raised);
+    [Theory]
+    [InlineData(0x11)]
+    [InlineData(0x51)]
+    public void Watchdog_mutes_once_when_a_keyup_is_missed(int missing)
+    {
+        using var settings = new SettingsManager();
+        settings.Current.HotkeyPushToTalk = "Ctrl+Q";
+        var held = new HashSet<int> { 0x11, 'Q' };
+        using var hotkeys = new HotkeyService(settings, held.Contains);
+        var raised = new List<bool>();
+        hotkeys.PushToTalkChanged += (value, _) => raised.Add(value);
+        hotkeys.TrackPushToTalk('Q', true);
+        hotkeys.ResetStuckPushToTalk();
+        Assert.Equal([true], raised);
+        held.Remove(missing);
+        hotkeys.ResetStuckPushToTalk();
+        hotkeys.ResetStuckPushToTalk();
+        Assert.Equal([true, false], raised);
+    }
 
-        // Повторный проход ничего не поднимает: состояние уже сброшено — так же,
-        // как если бы отпускание успел обработать сам хук.
-        reset.Invoke(hotkeys, null);
-        Assert.Single(raised);
+    [Fact]
+    public void Rebinding_suspending_or_disposing_closes_the_held_microphone()
+    {
+        using var settings = new SettingsManager();
+        settings.Current.HotkeyPushToTalk = "Q";
+        var hotkeys = new HotkeyService(settings, _ => false);
+        var raised = new List<bool>();
+        hotkeys.PushToTalkChanged += (value, _) => raised.Add(value);
+        hotkeys.TrackPushToTalk('Q', true);
+        settings.Current.HotkeyPushToTalk = "R";
+        settings.NotifyChanged("hotkeys");
+        hotkeys.TrackPushToTalk('Q', false);
+        hotkeys.TrackPushToTalk('R', true);
+        hotkeys.Suspended = true;
+        hotkeys.TrackPushToTalk('R', true);
+        hotkeys.Suspended = false;
+        hotkeys.TrackPushToTalk('R', true);
+        hotkeys.Dispose();
+        hotkeys.TrackPushToTalk('R', true);
+        Assert.Equal([true, false, true, false, true, false], raised);
     }
 
     [Fact]

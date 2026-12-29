@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.IO.MemoryMappedFiles;
 using Aura.Core.Diagnostics;
 using Aura.Core.Logging;
 using Vortice.Direct3D;
@@ -25,7 +24,7 @@ internal static class CaptureHostServer
     public static int Run(string sessionName)
     {
         try { Log.Init(fileSuffix: "-capture-host"); }
-        catch { }
+        catch (Exception ex) { Trace.TraceError($"Инициализация журнала захвата: {ex}"); }
         try
         {
             return RunCore(sessionName);
@@ -38,173 +37,204 @@ internal static class CaptureHostServer
         finally
         {
             Log.Info("CaptureHost", "Воркер захвата завершён");
-            try { Log.Shutdown(); } catch { }
+            try { Log.Shutdown(); }
+            catch (Exception ex) { Trace.TraceError($"Завершение журнала захвата: {ex}"); }
         }
     }
 
-    private static unsafe int RunCore(string sessionName)
+    private static int RunCore(string sessionName)
     {
-        using MemoryMappedFile mapping =
-            MemoryMappedFile.OpenExisting(CaptureHostSessionNames.Mapping(sessionName), MemoryMappedFileRights.ReadWrite);
-        using MemoryMappedViewAccessor view = mapping.CreateViewAccessor(0, 0, MemoryMappedFileAccess.ReadWrite);
-        using var control = new CaptureHostControl(view);
-
-        if (control.ReadInt(CaptureHostProtocol.OffMagic) != CaptureHostProtocol.Magic ||
-            control.ReadInt(CaptureHostProtocol.OffVersion) != CaptureHostProtocol.Version ||
-            control.ReadInt(CaptureHostProtocol.OffState) != (int)CaptureHostState.Starting)
-            return 2;
-
-        string monitorIdentity = control.ReadUtf16(CaptureHostProtocol.OffMonitorIdentity,
-                                                  CaptureHostProtocol.MonitorIdentityBytes);
-        int targetFps = control.ReadInt(CaptureHostProtocol.OffTargetFps);
-        bool captureCursor = control.ReadInt(CaptureHostProtocol.OffCaptureCursor) != 0;
-        long generation = control.ReadLong(CaptureHostProtocol.OffGeneration);
-        int parentPid = control.ReadInt(CaptureHostProtocol.OffParentPid);
-        if (targetFps <= 0) targetFps = 60;
-
-        using EventWaitHandle ready = EventWaitHandle.OpenExisting(CaptureHostSessionNames.Ready(sessionName));
-        using EventWaitHandle attach = EventWaitHandle.OpenExisting(CaptureHostSessionNames.Attach(sessionName));
-        using EventWaitHandle frameReady = EventWaitHandle.OpenExisting(CaptureHostSessionNames.Frame(sessionName));
-        using EventWaitHandle stop = EventWaitHandle.OpenExisting(CaptureHostSessionNames.Stop(sessionName));
-
-        Process parent;
-        try { parent = Process.GetProcessById(parentPid); }
-        catch (ArgumentException) { return 2; }
-        using (parent)
+        var channel = CaptureHostChannel.Open(sessionName);
+        var control = channel.Control;
+        var ring = new CaptureHostRing();
+        DesktopDuplicationSource? source = null;
+        CaptureHostLoop? loop = null;
+        bool preparingDesktop = false;
+        try
         {
-            int monitorIndex = MonitorLayout.Resolve(0, monitorIdentity);
-            var source = new DesktopDuplicationSource(monitorIdentity);
-            var ring = new CaptureHostRing();
+            if (control.ReadInt(CaptureHostProtocol.OffMagic) != CaptureHostProtocol.Magic ||
+                control.ReadInt(CaptureHostProtocol.OffVersion) != CaptureHostProtocol.Version ||
+                channel.State != CaptureHostState.Starting)
+            {
+                Log.Warn("CaptureHost", "Неверная версия или состояние канала захвата");
+                return 2;
+            }
+
+            using var parent = FindParent(control.ReadInt(CaptureHostProtocol.OffParentPid));
+            if (parent is null) return 2;
+            string monitor = control.ReadUtf16(CaptureHostProtocol.OffMonitorIdentity, CaptureHostProtocol.MonitorIdentityBytes);
+            int fps = control.ReadInt(CaptureHostProtocol.OffTargetFps);
+            bool cursor = control.ReadInt(CaptureHostProtocol.OffCaptureCursor) != 0;
+            long generation = control.ReadLong(CaptureHostProtocol.OffGeneration);
+
+            preparingDesktop = true;
+            source = new DesktopDuplicationSource(monitor);
+            source.Prepare(MonitorLayout.Resolve(0, monitor), fps > 0 ? fps : 60, cursor, generation);
+            preparingDesktop = false;
+            ring.Create(source.D3DDevice, source.D3DContext, source.Width, source.Height, generation);
+            PublishReady(channel, source, ring);
+            if (!channel.WaitForAttachment(parent, TimeSpan.FromSeconds(20))) return 0;
+            nint parentFence = (nint)control.ReadLong(CaptureHostProtocol.OffParentFenceChildHandle);
+            if (parentFence == 0) throw new InvalidOperationException("Aura не передала хендл fence");
+            ring.OpenParentFence(parentFence);
+
+            loop = new CaptureHostLoop(control, ring, channel.Frame, generation);
+            StartSource(source, loop, control);
+            MonitorSource(source, loop, channel, parent);
+            return channel.State == CaptureHostState.Failed ? 3 : 0;
+        }
+        catch (Exception ex)
+        {
+            bool starting = channel.State == CaptureHostState.Starting;
+            // HRESULT общей текстуры или fence не означает блокировку рабочего стола.
+            // Отдельно передаём только ошибки получения доступа к самому DDA.
+            var kind = !starting && DeviceLoss.IsDeviceLost(ex)
+                ? CaptureFailureKind.DeviceLost : CaptureFailureKind.BackendUnavailable;
+            Fail(control, kind, ex.ToString(), preparingDesktop || !starting ? ex : null);
+            if (starting) channel.Ready.Set();
+            return 3;
+        }
+        finally
+        {
+            // Поток DDA владеет и GPU-ресурсами кольца, и указателем общей памяти.
+            // Таймаут ограничивает только ожидание вызывающего потока.
+            var shutdown = StopAndReleaseAsync(source, ring, channel, loop);
             try
             {
-                source.Prepare(monitorIndex, targetFps, captureCursor, generation);
-                ring.Create(source.D3DDevice, source.D3DContext, source.Width, source.Height, generation);
-                control.WriteInt(CaptureHostProtocol.OffWidth, source.Width);
-                control.WriteInt(CaptureHostProtocol.OffHeight, source.Height);
-                control.WriteLong(CaptureHostProtocol.OffAdapterLuid, ring.AdapterLuid);
-                control.WriteInt(CaptureHostProtocol.OffChildPid, Environment.ProcessId);
-                for (int i = 0; i < CaptureHostProtocol.SlotCount; i++)
-                    control.WriteLong(CaptureHostProtocol.OffRingHandleBase + i * sizeof(long), ring.TextureHandles[i]);
-                control.WriteLong(CaptureHostProtocol.OffChildFenceHandle, ring.ChildFenceHandle);
-                control.WriteLong(CaptureHostProtocol.OffHeartbeatQpc, Stopwatch.GetTimestamp());
-                control.WriteLong(CaptureHostProtocol.OffPublishedEpoch, 0);
-                control.WriteInt(CaptureHostProtocol.OffState, (int)CaptureHostState.Ready);
-                ready.Set();
-                Log.Info("CaptureHost", $"Кольцо готово: {source.Width}x{source.Height}, монитор {monitorIdentity}, " +
-                                        $"адаптер LUID 0x{ring.AdapterLuid:X16}, PID {Environment.ProcessId}");
+                if (!shutdown.Wait(TimeSpan.FromMilliseconds(CaptureHostPolicy.GracefulStopMs - 250)))
+                    Log.Warn("CaptureHost", "DDA не остановился в срок, его ресурсы оставлены потоку до выхода");
+            }
+            catch (AggregateException ex) { Log.Error("CaptureHost", $"Ошибка остановки воркера: {ex.GetBaseException()}"); }
+        }
+    }
 
-                // Ждём, пока Aura откроет наши ресурсы и пришлёт хендл своего fence.
-                var attachDeadline = Stopwatch.StartNew();
-                while (control.ReadInt(CaptureHostProtocol.OffState) != (int)CaptureHostState.Running)
-                {
-                    if (parent.HasExited) return 0;
-                    if (attach.WaitOne(100)) continue;
-                    if (attachDeadline.Elapsed > TimeSpan.FromSeconds(20))
-                    {
-                        Fail(control, CaptureFailureKind.BackendUnavailable, "Aura не подключилась к воркеру");
-                        return 3;
-                    }
-                }
+    private static Process? FindParent(int pid)
+    {
+        try { return Process.GetProcessById(pid); }
+        catch (ArgumentException)
+        {
+            Log.Warn("CaptureHost", $"Родительский процесс {pid} уже завершён");
+            return null;
+        }
+    }
 
-                long parentFenceHandle = control.ReadLong(CaptureHostProtocol.OffParentFenceChildHandle);
-                if (parentFenceHandle == 0)
-                {
-                    Fail(control, CaptureFailureKind.BackendUnavailable, "Aura не передала хендл fence");
-                    return 3;
-                }
-                ring.OpenParentFence((nint)parentFenceHandle);
+    private static void PublishReady(CaptureHostChannel channel, DesktopDuplicationSource source, CaptureHostRing ring)
+    {
+        var control = channel.Control;
+        control.WriteInt(CaptureHostProtocol.OffWidth, source.Width);
+        control.WriteInt(CaptureHostProtocol.OffHeight, source.Height);
+        control.WriteLong(CaptureHostProtocol.OffAdapterLuid, ring.AdapterLuid);
+        control.WriteInt(CaptureHostProtocol.OffChildPid, Environment.ProcessId);
+        for (int i = 0; i < CaptureHostProtocol.SlotCount; i++)
+            control.WriteLong(CaptureHostProtocol.OffRingHandleBase + i * sizeof(long), ring.TextureHandles[i]);
+        control.WriteLong(CaptureHostProtocol.OffChildFenceHandle, ring.ChildFenceHandle);
+        control.WriteLong(CaptureHostProtocol.OffHeartbeatQpc, Stopwatch.GetTimestamp());
+        control.WriteLong(CaptureHostProtocol.OffPublishedEpoch, 0);
+        if (!control.TryTransition(CaptureHostState.Starting, CaptureHostState.Ready)) return;
+        channel.Ready.Set();
+        Log.Info("CaptureHost", $"Кольцо готово: {source.Width}x{source.Height}, " +
+                                $"адаптер LUID 0x{ring.AdapterLuid:X16}, PID {Environment.ProcessId}");
+    }
 
-                var loop = new CaptureHostLoop(control, ring, frameReady, generation);
-                source.FrameArrived += loop.OnFrame;
-                source.Failed += failure =>
-                {
-                    Log.Warn("CaptureHost", $"Источник захвата отказал: {failure.Kind}: {failure.Reason}");
-                    Fail(control, failure.Kind, failure.Reason);
-                    loop.RequestStop();
-                };
-                source.Start();
-                Log.Info("CaptureHost", "Изолированный захват запущен");
+    private static void StartSource(DesktopDuplicationSource source, CaptureHostLoop loop, CaptureHostControl control)
+    {
+        source.FrameArrived += loop.OnFrame;
+        source.Failed += failure =>
+        {
+            Fail(control, failure.Kind, failure.Reason, failure.Error);
+            loop.RequestStop();
+        };
+        source.Start();
+        Log.Info("CaptureHost", "Изолированный захват запущен");
+    }
 
-                var watchdog = new DdaProgressWatchdog(
-                    TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(2.5), requiredConfirmations: 2,
-                    qpcFrequency: Stopwatch.Frequency);
-                while (true)
-                {
-                    if (loop.Stopped) break;
-                    if (stop.WaitOne(100)) break;
-                    if (parent.HasExited) break;
-                    if (source.TryGetDiagnostics(out CaptureDiagnosticsSnapshot snapshot))
-                    {
-                        control.WriteLong(CaptureHostProtocol.OffHeartbeatQpc, Stopwatch.GetTimestamp());
-                        control.WriteLong(CaptureHostProtocol.OffLoopSequence, snapshot.LoopSequence);
-                        control.WriteLong(CaptureHostProtocol.OffLastLoopProgressQpc, snapshot.LastLoopProgressQpc);
-                        control.WriteLong(CaptureHostProtocol.OffFramesReceived, snapshot.FramesReceived);
-                        control.WriteLong(CaptureHostProtocol.OffFramesAccepted, snapshot.FramesAccepted);
-                        control.WriteInt(CaptureHostProtocol.OffLastHResult, snapshot.LastHResult);
-                        control.WriteInt(CaptureHostProtocol.OffPhase, (int)snapshot.Phase);
-                        long now = Stopwatch.GetTimestamp();
-                        var verdict = watchdog.Observe(
-                            new DdaProgressSample(snapshot.LoopSequence, snapshot.LastLoopProgressQpc,
-                                snapshot.PublishedQpc, snapshot.Phase, snapshot.Generation), now);
-                        if (verdict == DdaProgressVerdict.Confirmed)
-                        {
-                            string diagnostics = snapshot.Describe(now, Stopwatch.Frequency);
-                            Log.Error("CaptureHost", $"Поток DDA не продвигается: {diagnostics}");
-                            Fail(control, CaptureFailureKind.BackendStalled,
-                                "поток Desktop Duplication не продвигается");
-                            break;
-                        }
-                    }
-                }
+    private static void MonitorSource(DesktopDuplicationSource source, CaptureHostLoop loop,
+        CaptureHostChannel channel, Process parent)
+    {
+        var watchdog = new DdaProgressWatchdog(
+            TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(2.5), requiredConfirmations: 2,
+            qpcFrequency: Stopwatch.Frequency);
+        var control = channel.Control;
+        while (!loop.Stopped && !channel.Stop.WaitOne(100) && !parent.HasExited)
+        {
+            if (!source.TryGetDiagnostics(out var snapshot)) continue;
+            long now = Stopwatch.GetTimestamp();
+            control.WriteLong(CaptureHostProtocol.OffHeartbeatQpc, now);
+            control.WriteLong(CaptureHostProtocol.OffLoopSequence, snapshot.LoopSequence);
+            control.WriteLong(CaptureHostProtocol.OffLastLoopProgressQpc, snapshot.LastLoopProgressQpc);
+            control.WriteLong(CaptureHostProtocol.OffFramesReceived, snapshot.FramesReceived);
+            control.WriteLong(CaptureHostProtocol.OffFramesAccepted, snapshot.FramesAccepted);
+            control.WriteLong(CaptureHostProtocol.OffDroppedFrames, loop.DroppedFrames);
+            control.WriteInt(CaptureHostProtocol.OffLastHResult, snapshot.LastHResult);
+            control.WriteInt(CaptureHostProtocol.OffPhase, (int)snapshot.Phase);
+            var verdict = watchdog.Observe(
+                new DdaProgressSample(snapshot.LoopSequence, snapshot.LastLoopProgressQpc,
+                    snapshot.PublishedQpc, snapshot.Phase, snapshot.Generation), now);
+            if (verdict != DdaProgressVerdict.Confirmed) continue;
+            Log.Error("CaptureHost", $"Поток DDA не продвигается: {snapshot.Describe(now, Stopwatch.Frequency)}");
+            Fail(control, CaptureFailureKind.BackendStalled, "поток Desktop Duplication не продвигается");
+            return;
+        }
+    }
 
-                // Штатная остановка: поток захвата может не выйти, тогда ограниченное ожидание.
-                bool stopped = StopSourceBounded(source);
-                control.WriteLong(CaptureHostProtocol.OffDroppedFrames, loop.DroppedFrames);
-                if (control.ReadInt(CaptureHostProtocol.OffState) != (int)CaptureHostState.Failed)
-                    control.WriteInt(CaptureHostProtocol.OffState, (int)CaptureHostState.Ended);
-                Log.Info("CaptureHost", $"Воркер захвата остановлен ({(stopped ? "штатно" : "с таймаутом")}), " +
-                                        $"пропущено кадров из-за занятого кольца: {loop.DroppedFrames}");
-                return 0;
+    internal static Task StopAndReleaseAsync(IScreenCapture? source, CaptureHostRing ring, CaptureHostChannel channel,
+        CaptureHostLoop? loop)
+    {
+        loop?.RequestStop();
+        return Task.Run(async () =>
+        {
+            source?.Stop();
+            if (source?.PendingStop is { } pending)
+            {
+                await pending.ConfigureAwait(false);
+                source.Stop();
+            }
+            if (source is { StopCompleted: false })
+                throw new InvalidOperationException("Выход потока DDA не подтверждён");
+
+            try
+            {
+                if (loop is null) return;
+                channel.Control.WriteLong(CaptureHostProtocol.OffDroppedFrames, loop.DroppedFrames);
+                if (channel.State != CaptureHostState.Failed)
+                    channel.Control.WriteInt(CaptureHostProtocol.OffState, (int)CaptureHostState.Ended);
+                Log.Info("CaptureHost", $"Воркер остановлен, пропущено из-за занятого кольца: {loop.DroppedFrames}");
             }
             finally
             {
-                ring.Dispose();
-                source.Dispose();
+                try { ring.Dispose(); }
+                finally
+                {
+                    try { source?.Dispose(); }
+                    finally { channel.Dispose(); }
+                }
             }
-        }
+        });
     }
 
-    private static bool StopSourceBounded(DesktopDuplicationSource source)
-    {
-        try
-        {
-            var stop = Task.Run(source.Stop);
-            bool returned = stop.Wait(TimeSpan.FromSeconds(6));
-            // Wait вернулся, даже если Stop вышел по таймауту Join: поток захвата
-            // мог остаться в драйвере. «Штатно» — только если он действительно вышел.
-            return returned && source.StopCompleted;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static void Fail(CaptureHostControl control, CaptureFailureKind kind, string reason)
+    private static void Fail(CaptureHostControl control, CaptureFailureKind kind, string reason, Exception? error = null)
     {
         try
         {
             control.WriteInt(CaptureHostProtocol.OffFailureKind, (int)kind);
+            int hr = error?.GetBaseException() switch
+            {
+                SharpGen.Runtime.SharpGenException sharp => sharp.ResultCode.Code,
+                Exception cause => cause.HResult,
+                _ => 0
+            };
+            control.WriteInt(CaptureHostProtocol.OffFailureHResult, hr);
             control.WriteInt(CaptureHostProtocol.OffState, (int)CaptureHostState.Failed);
             Log.Warn("CaptureHost", $"Воркер сообщает об отказе: {kind}: {reason}");
         }
-        catch { }
+        catch (Exception ex) { Log.Error("CaptureHost", $"Не передано сообщение об отказе {kind} ({reason}): {ex}"); }
     }
 }
 
 /// <summary>Кольцо воркера: три разделяемые текстуры и два общих fence.</summary>
 internal sealed unsafe class CaptureHostRing : IDisposable
 {
+    private int _disposed;
     public ID3D11Texture2D[] Textures { get; } = new ID3D11Texture2D[CaptureHostProtocol.SlotCount];
     public long[] TextureHandles { get; } = new long[CaptureHostProtocol.SlotCount];
     public ID3D11Fence ChildFence { get; private set; } = null!;
@@ -257,33 +287,47 @@ internal sealed unsafe class CaptureHostRing : IDisposable
     {
         // ChildFence.Device — кешируемая обёртка Vortice: она тоже держит устройство,
         // поэтому освобождаем её вместе с device5, а не оставляем сборщику мусора
-        using var childDevice = ChildFence.Device;
-        using var device5 = childDevice.QueryInterface<ID3D11Device5>();
-        ParentFence = device5.OpenSharedFence(handle);
-        // Дубликат принадлежал нашему процессу; fence держит ссылку сам.
-        CaptureHostNative.CloseHandle(handle);
+        try
+        {
+            using var childDevice = ChildFence.Device;
+            using var device5 = childDevice.QueryInterface<ID3D11Device5>();
+            ParentFence = device5.OpenSharedFence(handle);
+        }
+        finally { CaptureHostNative.CloseSharedHandle(handle); }
     }
 
     private static ID3D11Texture2D CreateSharedTexture(ID3D11Device device, Texture2DDescription desc, out long handle)
     {
         ID3D11Texture2D texture = device.CreateTexture2D(desc);
-        using var resource = texture.QueryInterface<IDXGIResource1>();
-        handle = (long)resource.CreateSharedHandle(null,
-            Vortice.DXGI.SharedResourceFlags.Read | Vortice.DXGI.SharedResourceFlags.Write, null);
-        return texture;
+        try
+        {
+            using var resource = texture.QueryInterface<IDXGIResource1>();
+            handle = (long)resource.CreateSharedHandle(null,
+                Vortice.DXGI.SharedResourceFlags.Read | Vortice.DXGI.SharedResourceFlags.Write, null);
+            return texture;
+        }
+        catch
+        {
+            texture.Dispose();
+            throw;
+        }
     }
 
     public void Dispose()
     {
-        Context4?.Dispose();
-        ParentFence?.Dispose();
-        ChildFence?.Dispose();
-        foreach (var texture in Textures) texture?.Dispose();
-        // Хендлы созданы нами; закрытие здесь не обязательно (процесс завершается),
-        // но нужно, чтобы сессия не копила объекты ядра при перезапусках внутри процесса.
-        foreach (long handle in TextureHandles)
-            if (handle != 0) CaptureHostNative.CloseHandle((nint)handle);
-        if (ChildFenceHandle != 0) CaptureHostNative.CloseHandle((nint)ChildFenceHandle);
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try
+        {
+            Context4?.Dispose();
+            ParentFence?.Dispose();
+            ChildFence?.Dispose();
+            foreach (var texture in Textures) texture?.Dispose();
+        }
+        finally
+        {
+            foreach (long handle in TextureHandles) CaptureHostNative.CloseSharedHandle((nint)handle);
+            CaptureHostNative.CloseSharedHandle((nint)ChildFenceHandle);
+        }
     }
 }
 

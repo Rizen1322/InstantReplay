@@ -219,21 +219,37 @@ internal sealed partial class PluginHost : IDisposable
         catch (Exception ex) { Fail(entry, ex); }
     }
 
-    internal void Publish(AuraEvent message)
+    private readonly PluginEvents<AuraEvent> _events = new();
+    private bool _stopping;
+
+    internal void BeginShutdown()
     {
-        Services.Ui.Enqueue(() =>
+        if (_stopping) return;
+        _stopping = true;
+        _events.PauseDelivery();
+        StopWatching();
+    }
+
+    internal void Publish(AuraEvent message) =>
+        _events.Publish(message, () => Services.Ui.Enqueue(() => _events.Drain(Dispatch)));
+
+    private void Dispatch(AuraEvent message)
+    {
+        try
         {
             foreach (var entry in Entries.ToArray())
                 if (entry.Session is { } session) Invoke(entry, session, () => session.Dispatch(message));
             if (message is { Kind: EventKind.SettingsChanged, Detail: "language" }) Changed?.Invoke();
-        });
+        }
+        catch (Exception ex) { Logging.Log.Error("Plugins", $"Событие {message.Kind}: {ex}"); }
     }
 
     public void Dispose()
     {
         if (_disposed) return;
+        BeginShutdown();
+        _events.Drain(Dispatch, close: true);
         _disposed = true;
-        StopWatching();
         foreach (var entry in Entries.ToArray()) Stop(entry);
     }
 }

@@ -1,5 +1,29 @@
 namespace Aura.Core.Audio;
 
+/// <summary>Один работник на сторону и поколение. Изменения цели не теряются при открытии и закрытии.</summary>
+internal sealed class AudioSourceRevision
+{
+    private int? _worker;
+    private long _revision;
+    internal long Current => Interlocked.Read(ref _revision);
+
+    // Request/Finish вызываются под одним замком ожидания устройства.
+    internal bool Request(int generation)
+    {
+        Interlocked.Increment(ref _revision);
+        if (_worker == generation) return false;
+        _worker = generation;
+        return true;
+    }
+
+    internal bool Finish(int generation, long observed, bool failed)
+    {
+        if (_worker != generation) return false;
+        _worker = null;
+        return failed || Current != observed;
+    }
+}
+
 /// <summary>
 /// Защита шкалы звука от сдвига и выбросов QPC-меток (<c>u64QPCPosition</c>) у WASAPI.
 /// При резком и устойчивом уходе аппаратных часов (USB-гарнитуры, Bluetooth, сброс

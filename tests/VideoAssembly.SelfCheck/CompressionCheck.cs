@@ -58,9 +58,8 @@ internal static class CompressionCheck
         Console.WriteLine("PASS: cancelled size-limited remux, intact original, no partial output, successful retry");
     }
 
-    internal static async Task CheckFfmpeg(string root, string ffmpeg)
+    private static string CreateTwoToneSource(string root)
     {
-        if (Ffmpeg.Find(ffmpeg, null) != ffmpeg) throw new Exception("Test FFmpeg path is not protected.");
         string source = Path.Combine(root, "two tracks.mp4");
         var frames = new RedFrames();
         var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 64, 64, [], frames.Data(0)) with { FrameRate = 60 };
@@ -72,6 +71,49 @@ internal static class CompressionCheck
         }
         using (var file = File.Create(source))
             Mp4ProgressiveWriter.Write(file, format, frames, [Track("Game", 440), Track("Mic", 880)]);
+        return source;
+    }
+
+    internal static async Task CheckVlcAudio(string root, string? source = null)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        source ??= CreateTwoToneSource(root);
+        var frames = new RedFrames();
+        var format = Mp4VideoFormat.FromBitstream(Mp4VideoCodec.H264, 64, 64, [], frames.Data(0)) with { FrameRate = 60 };
+        // The VLC fallback produces an audio-only file. Keep video validation strict.
+        string videoOnly = Path.Combine(root, "picture.mp4");
+        using (var file = File.Create(videoOnly)) Mp4ProgressiveWriter.Write(file, format, frames, []);
+        bool correct = true;
+        for (int track = 0; track < 2; track++)
+        {
+            string normalized = Path.Combine(root, $"normalized-{track}.m4a");
+            var duration = await VideoAssembly.NormalizeAudioWithVlcAsync(source, normalized, track, limit.Token);
+            if (Math.Abs(duration.TotalSeconds - 4.0) > .15) throw new Exception("Wrong normalized audio duration " + duration);
+            try { await VideoAssembly.ReadInfoAsync(normalized); throw new Exception("M4A was accepted as video."); }
+            catch (InvalidDataException) { }
+            string assembled = Path.Combine(root, $"normalized-{track}.mp4");
+            var sound = new AudioEvent(0, TimeSpan.Zero, TimeSpan.FromSeconds(3)) { SourcePath = normalized, Position = TimeSpan.Zero };
+            var picture = new VideoSegment(videoOnly, TimeSpan.Zero, TimeSpan.FromSeconds(4))
+            { AudioLinked = false, AudioDetached = true, AudioEvents = [sound] };
+            await SyncCheck.RenderBy("windows", [picture], assembled, null);
+            foreach (string file in new[] { normalized, assembled })
+            {
+                var clip = Mp4Trim.ReadAudio(file).Single();
+                var pcm = SyncCheck.DecodeAudioPcm(file, out int rate);
+                double game = SyncCheck.Amplitude(pcm, clip.Channels, rate, 440, 1);
+                double mic = SyncCheck.Amplitude(pcm, clip.Channels, rate, 880, 1);
+                Console.WriteLine($"{Path.GetFileName(file)}: {rate} Hz x {clip.Channels}, {pcm.Count} samples, 440={game:F4} 880={mic:F4}");
+                correct &= track == 0 ? game > .05 && mic < .01 : mic > .05 && game < .01;
+            }
+        }
+        if (!correct) throw new Exception("Wrong normalized audio track.");
+        Console.WriteLine("PASS: VLC audio-only normalization, strict video validation and Windows render with each selected tone");
+    }
+
+    internal static async Task CheckFfmpeg(string root, string ffmpeg)
+    {
+        if (Ffmpeg.Find(ffmpeg, null) != ffmpeg) throw new Exception("Test FFmpeg path is not protected.");
+        string source = CreateTwoToneSource(root);
         var hash = SHA256.HashData(File.ReadAllBytes(source));
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         string preview = Path.Combine(root, "preview.m4a");
@@ -91,13 +133,14 @@ internal static class CompressionCheck
         try
         {
             await VideoAssembly.RenderAsync(parts, destination, ffmpeg, targetMegabytes: 2,
-                progress: new CancelOnProgress(cancel), forceRender: true, ct: cancel.Token);
+                progress: new CancelOnProgress(cancel), forceRender: true, ct: cancel.Token)
+                .WaitAsync(TimeSpan.FromSeconds(30));
             throw new Exception("Cancelled encode was published.");
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested && !limit.IsCancellationRequested) { }
         if (File.Exists(destination) || Directory.GetFiles(root, ".aura-*").Length != 0 ||
             !hash.SequenceEqual(SHA256.HashData(File.ReadAllBytes(source)))) throw new Exception("Cancelled encode left artifacts.");
-        Console.WriteLine("PASS: cancelled forced encode on FFmpeg progress, original intact, no partial or filter script");
+        Console.WriteLine("PASS: cancelled forced encode on progress, original intact, no partial or filter script");
         var output = await VideoAssembly.RenderAsync(parts, destination, ffmpeg,
             targetMegabytes: 2, forceRender: true, ct: limit.Token);
         var result = await VideoAssembly.ReadInfoAsync(output);
@@ -107,34 +150,7 @@ internal static class CompressionCheck
             throw new Exception("Source changed or output exceeds the size limit.");
         Console.WriteLine($"PASS: forced render, {result.VideoCodec}, {result.Duration}, {new FileInfo(output).Length} B, mixed audio");
 
-        // The VLC fallback produces an audio-only file. Keep video validation strict.
-        string videoOnly = Path.Combine(root, "picture.mp4");
-        using (var file = File.Create(videoOnly)) Mp4ProgressiveWriter.Write(file, format, frames, []);
-        var normalize = typeof(VideoAssembly).GetMethod("NormalizeAudioWithVlcAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
-        bool correct = true;
-        for (int track = 0; track < 2; track++)
-        {
-            string normalized = Path.Combine(root, $"normalized-{track}.m4a");
-            var duration = await (Task<TimeSpan>)normalize.Invoke(null, [source, normalized, track, limit.Token])!;
-            if (Math.Abs(duration.TotalSeconds - 4.0) > .15) throw new Exception("Wrong normalized audio duration " + duration);
-            try { await VideoAssembly.ReadInfoAsync(normalized); throw new Exception("M4A was accepted as video."); }
-            catch (InvalidDataException) { }
-            string assembled = Path.Combine(root, $"normalized-{track}.mp4");
-            var sound = new AudioEvent(0, TimeSpan.Zero, TimeSpan.FromSeconds(3)) { SourcePath = normalized, Position = TimeSpan.Zero };
-            var picture = parts[0] with { Path = videoOnly, AudioLinked = false, AudioDetached = true, AudioEvents = [sound] };
-            await SyncCheck.RenderBy("windows", [picture], assembled, null);
-            foreach (string file in new[] { normalized, assembled })
-            {
-                var clip = Mp4Trim.ReadAudio(file).Single();
-                var pcm = SyncCheck.DecodeAudioPcm(file, out int rate);
-                double game = SyncCheck.Amplitude(pcm, clip.Channels, rate, 440, 1);
-                double mic = SyncCheck.Amplitude(pcm, clip.Channels, rate, 880, 1);
-                Console.WriteLine($"{Path.GetFileName(file)}: {rate} Hz x {clip.Channels}, {pcm.Count} samples, 440={game:F4} 880={mic:F4}");
-                correct &= track == 0 ? game > .05 && mic < .01 : mic > .05 && game < .01;
-            }
-        }
-        if (!correct) throw new Exception("Wrong normalized audio track.");
-        Console.WriteLine("PASS: VLC audio-only normalization, strict video validation and Windows render with each selected tone");
+        await CheckVlcAudio(root, source);
 
         static void CheckMix(string file)
         {
@@ -159,7 +175,17 @@ internal static class CompressionCheck
         var settings = Aura.Services.Settings;
         settings.Current.SaveRootPath = root;
         settings.Current.NotificationDurationSeconds = 1;
-        var notifications = new NotificationService(settings, new UiDispatcher(Dispatcher.CurrentDispatcher));
+        var dispatcher = new UiDispatcher(Dispatcher.CurrentDispatcher);
+        typeof(Aura.Services).GetProperty("Ui")!.SetValue(null, dispatcher);
+        var notifications = new NotificationService(settings, dispatcher);
+        string? copied = null;
+        int copies = 0;
+        var command = ClipCommands.CreateCompressionCommand(path =>
+        {
+            copied = path;
+            copies++;
+            return false; // Занятый буфер обмена. Настоящий буфер пользователя не меняем.
+        });
         int calls = 0;
         var toast = notifications.ShowCompression("Сжатие", () => calls++) ?? throw new Exception("Missing toast.");
         try
@@ -194,6 +220,8 @@ internal static class CompressionCheck
                 for (int i = 0; i < 400 && field.GetValue(null) is not null; i++) await Task.Delay(20);
                 if (field.GetValue(null) is not null) throw new Exception("Clip compression did not return to idle.");
             }
+            static void BrokenSubscriber() => throw new InvalidOperationException("test view");
+            ClipCommands.LibraryChanged += BrokenSubscriber;
             ClipCommands.LibraryChanged += OnSaved;
             try
             {
@@ -213,27 +241,31 @@ internal static class CompressionCheck
                 app.Dispatcher.Hooks.OperationCompleted += Started;
                 try
                 {
-                    ClipCommands.Compress.Execute(item);
+                    command.Execute(item);
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 }
                 finally { app.Dispatcher.Hooks.OperationCompleted -= Started; }
                 if (busy is null || job?.IsCancellationRequested != true) throw new Exception("No cancellable command toast.");
                 await WaitIdle();
-                if (busy.IsVisible || published != 0 || Directory.GetFiles(root, "*.mp4").Length != 1 ||
+                if (busy.IsVisible || published != 0 || copies != 0 || Directory.GetFiles(root, "*.mp4").Length != 1 ||
                     Directory.GetFiles(root, ".aura-*").Length != 0) throw new Exception("Cancelled job left output.");
                 settings.Current.ShowNotifications = false;
-                ClipCommands.Compress.Execute(item);
+                command.Execute(item);
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 await WaitIdle();
                 if (published != 1) throw new Exception($"Expected one completed clip command, got {published}.");
                 string output = Directory.GetFiles(root, "*.mp4").Single(f => f != source);
-                if (new FileInfo(output).Length > 2 * 1024 * 1024 ||
+                if (copied != output || copies != 1 || new FileInfo(output).Length > 2 * 1024 * 1024 ||
                     !original.SequenceEqual(SHA256.HashData(File.ReadAllBytes(source))) ||
                     Math.Abs((await VideoAssembly.ReadInfoAsync(output)).Duration.TotalSeconds - 4) > .05)
                     throw new Exception("Clip command retry failed.");
                 Console.WriteLine("PASS: real clip command cancelled from its own toast, idle, intact source and one successful retry");
             }
-            finally { ClipCommands.LibraryChanged -= OnSaved; }
+            finally
+            {
+                ClipCommands.LibraryChanged -= BrokenSubscriber;
+                ClipCommands.LibraryChanged -= OnSaved;
+            }
         }
 
         settings.Current.ShowNotifications = false;
@@ -254,7 +286,7 @@ internal static class CompressionCheck
         try
         {
             poll.Start();
-            ClipCommands.Compress.Execute(new ClipItem(source, root));
+            command.Execute(new ClipItem(source, root));
             for (int i = 0; i < 100 && !active.IsCancellationRequested; i++) await Task.Delay(50);
             if (!active.IsCancellationRequested) throw new Exception("Menu did not cancel the active job.");
             Console.WriteLine("PASS: clip menu confirmation cancels with notifications disabled");

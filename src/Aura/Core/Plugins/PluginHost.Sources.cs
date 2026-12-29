@@ -29,11 +29,11 @@ internal sealed partial class PluginHost
         _watcher.Deleted += Schedule;
         _watcher.Error += Schedule;
         _watcher.EnableRaisingEvents = true;
-        _ = ScanSourcesAsync();
+        _ = ScanSourcesAsync(compileInactive: false);
 
         void Schedule(object sender, EventArgs args) => ui.InvokeAsync(() =>
         {
-            if (_disposed) return;
+            if (_disposed || _stopping) return;
             _delay.Stop();
             _delay.Start();
         });
@@ -60,9 +60,15 @@ internal sealed partial class PluginHost
         }
     }
 
-    internal async Task ScanSourcesAsync()
+    private static string? RememberedHash(string id)
     {
-        if (_disposed) return;
+        using var trusted = Registry.LocalMachine.OpenSubKey(TrustKey);
+        return trusted?.GetValue(id) as string;
+    }
+
+    internal async Task ScanSourcesAsync(bool compileInactive = true)
+    {
+        if (_disposed || _stopping) return;
         _scan?.Cancel();
         _scan?.Dispose();
         _scan = new();
@@ -86,6 +92,12 @@ internal sealed partial class PluginHost
                 if (!entry.Source || entry.Removing) continue;
                 try
                 {
+                    if (!compileInactive)
+                    {
+                        // На старте Roslyn нужен только сохранённым активным
+                        // расширениям. Сверка готовой сборки ниже остаётся обязательной.
+                        if (RememberedHash(id) is null) continue;
+                    }
                     byte[] source = await ReadSourceAsync(entry.Folder, token);
                     token.ThrowIfCancellationRequested();
                     if (entry.SourceBytes != null && source.AsSpan().SequenceEqual(entry.SourceBytes)) continue;
@@ -104,8 +116,7 @@ internal sealed partial class PluginHost
                     entry.SourceBytes = source;
                     entry.Compiled = package;
                     entry.Building = false;
-                    using var trusted = Registry.LocalMachine.OpenSubKey(TrustKey);
-                    string? hash = trusted?.GetValue(id) as string;
+                    string? hash = RememberedHash(id);
                     entry.Remembered = hash != null;
                     if (!_safeMode && hash == package.Hash) Enable(entry, package);
                     else if (hash != null && hash != package.Hash)

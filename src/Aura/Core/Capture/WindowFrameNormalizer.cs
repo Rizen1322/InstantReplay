@@ -14,10 +14,10 @@ internal sealed class WindowFrameNormalizer : IDisposable
     private readonly ID3D11VideoContext _videoContext;
     private readonly int _canvasWidth;
     private readonly int _canvasHeight;
-    private ID3D11VideoProcessorEnumerator? _enumerator;
-    private ID3D11VideoProcessor? _processor;
-    private int _sourceWidth;
-    private int _sourceHeight;
+    private CaptureResourcePair<ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor>? _resources;
+    private ID3D11VideoProcessorEnumerator? Enumerator => _resources?.Source;
+    private ID3D11VideoProcessor? Processor => _resources?.Dependent;
+
 
     public WindowFrameNormalizer(
         ID3D11Device device,
@@ -32,7 +32,12 @@ internal sealed class WindowFrameNormalizer : IDisposable
         _canvasWidth = canvasWidth;
         _canvasHeight = canvasHeight;
         _videoDevice = device.QueryInterface<ID3D11VideoDevice>();
-        _videoContext = context.QueryInterface<ID3D11VideoContext>();
+        try { _videoContext = context.QueryInterface<ID3D11VideoContext>(); }
+        catch
+        {
+            _videoDevice.Dispose();
+            throw;
+        }
     }
 
     public void Normalize(ID3D11Texture2D source, ID3D11Texture2D destination)
@@ -62,7 +67,7 @@ internal sealed class WindowFrameNormalizer : IDisposable
 
         using ID3D11VideoProcessorInputView input = _videoDevice.CreateVideoProcessorInputView(
             source,
-            _enumerator!,
+            Enumerator!,
             new VideoProcessorInputViewDescription
             {
                 FourCC = 0,
@@ -71,39 +76,32 @@ internal sealed class WindowFrameNormalizer : IDisposable
             });
         using ID3D11VideoProcessorOutputView output = _videoDevice.CreateVideoProcessorOutputView(
             destination,
-            _enumerator!,
+            Enumerator!,
             new VideoProcessorOutputViewDescription
             {
                 ViewDimension = VideoProcessorOutputViewDimension.Texture2D
             });
 
         _videoContext.VideoProcessorSetStreamSourceRect(
-            _processor!,
+            Processor!,
             0,
             true,
             new RawRect(0, 0, sourceWidth, sourceHeight));
         _videoContext.VideoProcessorSetStreamDestRect(
-            _processor!,
+            Processor!,
             0,
             true,
             new RawRect(fit.X, fit.Y, fit.X + fit.Width, fit.Y + fit.Height));
 
         var stream = new VideoProcessorStream { Enable = true, InputSurface = input };
-        _videoContext.VideoProcessorBlt(_processor!, output, 0, 1, [stream]).CheckError();
+        _videoContext.VideoProcessorBlt(Processor!, output, 0, 1, [stream]).CheckError();
     }
+
 
     private void EnsureProcessor(int sourceWidth, int sourceHeight)
     {
-        if (_processor is not null &&
-            sourceWidth == _sourceWidth && sourceHeight == _sourceHeight)
-        {
-            return;
-        }
+        if (_resources?.Matches(sourceWidth, sourceHeight) == true) return;
 
-        _processor?.Dispose();
-        _enumerator?.Dispose();
-        _sourceWidth = sourceWidth;
-        _sourceHeight = sourceHeight;
 
         var description = new VideoProcessorContentDescription
         {
@@ -116,16 +114,21 @@ internal sealed class WindowFrameNormalizer : IDisposable
             OutputHeight = (uint)_canvasHeight,
             Usage = VideoUsage.OptimalQuality
         };
-        _enumerator = _videoDevice.CreateVideoProcessorEnumerator(description);
-        _processor = _videoDevice.CreateVideoProcessor(_enumerator, 0);
-        try { _videoContext.VideoProcessorSetStreamAutoProcessingMode(_processor, 0, false); }
-        catch { }
+        CaptureResourcePair<ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor>.Replace(
+            ref _resources, sourceWidth, sourceHeight,
+            () => _videoDevice.CreateVideoProcessorEnumerator(description),
+            enumerator => _videoDevice.CreateVideoProcessor(enumerator, 0));
+        try { _videoContext.VideoProcessorSetStreamAutoProcessingMode(Processor!, 0, false); }
+        catch (Exception ex)
+        {
+            Logging.Log.Warn("Capture", $"Драйвер не дал отключить автообработку окна {sourceWidth}x{sourceHeight}: {ex.Message}");
+        }
     }
 
     public void Dispose()
     {
-        _processor?.Dispose();
-        _enumerator?.Dispose();
+        _resources?.Dispose();
+
         _videoContext.Dispose();
         _videoDevice.Dispose();
     }

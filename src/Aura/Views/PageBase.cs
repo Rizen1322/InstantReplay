@@ -61,6 +61,18 @@ public abstract class PageBase : UserControl
 
     public virtual void OnLanguageChanged() { }
 
+    // Loaded меняется при переподключении визуального дерева, а при Hide()
+    // страница может остаться загруженной. Источник активности — само окно.
+    internal bool IsPageActive { get; private set; }
+
+    internal void SetActive(bool active)
+    {
+        if (IsPageActive == active) return;
+        IsPageActive = active;
+        if (active) OnShown();
+        else OnHidden();
+    }
+
     public virtual void OnShown() { }
     public virtual void OnHidden() { }
 }

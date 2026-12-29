@@ -41,6 +41,11 @@ internal interface IScreenCapture : IDisposable
     void Start();
     void Stop();
     bool StopCompleted { get; }
+    /// <summary>
+    /// Внутренний тайм-аут Stop истёк, но поток ещё может закончить работу.
+    /// Подтверждение используется для безопасного освобождения старой сессии.
+    /// </summary>
+    Task? PendingStop => null;
 }
 
 /// <summary>Использовать кадр: устройство, контекст и текстура (валидны только в колбэке).</summary>

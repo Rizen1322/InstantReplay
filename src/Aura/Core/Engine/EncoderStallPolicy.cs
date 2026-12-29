@@ -20,6 +20,16 @@ internal static class EncoderStallPolicy
     public const double StarvedSeconds = 15;
     public const double GiveUpSeconds = 20;
 
+    // У DDA до первого принятого входа может не быть активности. Затем
+    // отдельно ограничиваем ожидание первого выхода и первого пригодного
+    // ключевого кадра. Поток неключевых кадров эту границу не передвигает.
+    public const long NoInput = -1;
+    public const long WaitingForKeyframe = -2;
+
+    public static long Progress(long submitted, long encoded, bool firstKeyframeReady) =>
+        encoded == 0 ? (submitted == 0 ? NoInput : 0)
+        : firstKeyframeReady ? encoded : WaitingForKeyframe;
+
     /// <summary>Недавний выход медленнее этой доли частоты — признак голодания.</summary>
     public const double SlowFraction = 0.75;
 

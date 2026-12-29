@@ -198,12 +198,14 @@ public sealed class AudioTimeline
     private readonly object _sync = new();
     private readonly float[] _ring;
     private long _writePos;
+    private long? _firstInput;
     private SincResampler? _resampler;
     private float[] _scratch = new float[8192];
     private bool _synced;
     private double _smoothedError;
     private long _lateReadBlocks;
     private long _evictedReadBlocks;
+    private long _lateReadFrames, _evictedReadFrames;
 
     /// <summary>Сколько раз звук пришлось класть заново (разрыв). Для диагностики.</summary>
     public long Resyncs { get; private set; }
@@ -220,6 +222,37 @@ public sealed class AudioTimeline
 
     /// <summary>До какого сэмпла шкала заполнена.</summary>
     public long WritePosition { get { lock (_sync) return _writePos; } }
+
+    /// <summary>
+    /// Вызывается до публикации новой шкалы. Микшер отстаёт от устройства на 200 мс.
+    /// Сохраняем ещё не прочитанное до первого пакета замены. Перекрытие принадлежит
+    /// новому устройству, незаполненный промежуток остаётся тишиной.
+    /// </summary>
+    internal void InheritPending(AudioTimeline? previous, long mixedUpToTicks)
+    {
+        if (previous is null || ReferenceEquals(previous, this)) return;
+        if (OriginTicks != previous.OriginTicks || Channels != previous.Channels)
+            throw new ArgumentException("У шкал звука разные начало или число каналов", nameof(previous));
+        long first = (mixedUpToTicks - OriginTicks) / TimeSpan.TicksPerMillisecond * Rate / 1000;
+        lock (previous._sync)
+        lock (_sync)
+        {
+            if (!previous._synced) return;
+            long end = Math.Min(previous._writePos, _firstInput ?? long.MaxValue);
+            first = Math.Max(first, Math.Max(_writePos, previous._writePos) - CapacityFrames);
+            if (first >= end) return;
+            int offset = (int)Mod(first) * Channels;
+            int count = (int)(end - first) * Channels;
+            int contiguous = Math.Min(count, _ring.Length - offset);
+            Array.Copy(previous._ring, offset, _ring, offset, contiguous);
+            if (contiguous < count) Array.Copy(previous._ring, _ring, count - contiguous);
+            if (!_synced)
+            {
+                _writePos = end;
+                _synced = true;
+            }
+        }
+    }
 
     /// <summary>
     /// Пакет от устройства: <paramref name="frames"/> кадров в <see cref="Channels"/>
@@ -266,6 +299,7 @@ public sealed class AudioTimeline
     private void Resync(double target)
     {
         long position = (long)Math.Round(target);
+        _firstInput ??= position;
         if (_synced) Resyncs++;
         // Вперёд — промежуток становится тишиной; назад — поверх старого.
         if (position > _writePos)
@@ -297,32 +331,52 @@ public sealed class AudioTimeline
     /// </summary>
     public void Read(long position, Span<float> dest, int frames)
     {
+        if (frames < 0 || frames > dest.Length / Channels) throw new ArgumentOutOfRangeException(nameof(frames));
+        if (frames == 0) return;
+        dest = dest[..(frames * Channels)];
         lock (_sync)
         {
+            if (!_synced)
+            {
+                dest.Clear();
+                return;
+            }
+
+            // Считаем отсутствующие кадры PCM по границам, не по значению сигнала.
+            // Нулевой пакет от устройства на своём месте не является пропуском.
             long validFrom = _writePos - CapacityFrames;
-            if (_synced)
-            {
-                if (position >= _writePos) _lateReadBlocks++;
-                else if (position + frames <= validFrom) _evictedReadBlocks++;
-            }
-            for (int i = 0; i < frames; i++)
-            {
-                long p = position + i;
-                var target = dest.Slice(i * Channels, Channels);
-                if (!_synced || p >= _writePos || p < validFrom) target.Clear();
-                else _ring.AsSpan((int)Mod(p) * Channels, Channels).CopyTo(target);
-            }
+            int left = position <= validFrom - frames ? frames : (int)Math.Max(0, validFrom - position);
+            int right = position >= _writePos ? frames : position <= _writePos - frames ? 0 : (int)(position + frames - _writePos);
+            _evictedReadFrames += left;
+            _lateReadFrames += right;
+            if (left == frames) _evictedReadBlocks++;
+            if (right == frames) _lateReadBlocks++;
+
+            dest[..(left * Channels)].Clear();
+            dest[((frames - right) * Channels)..].Clear();
+            int available = frames - left - right;
+            if (available == 0) return;
+            int offset = (int)Mod(position + left) * Channels;
+            var target = dest.Slice(left * Channels, available * Channels);
+            int first = Math.Min(target.Length, _ring.Length - offset);
+            _ring.AsSpan(offset, first).CopyTo(target);
+            if (first < target.Length) _ring.AsSpan(0, target.Length - first).CopyTo(target[first..]);
         }
     }
 
-    /// <summary>Снять счётчики промахов чтения (поздно или вытеснено из кольца) за период.</summary>
+    /// <summary>Число полностью отсутствовавших блоков за период.</summary>
     public (long LateBlocks, long EvictedBlocks) TakeReadMisses()
+    {
+        var stats = TakeReadStatistics();
+        return (stats.LateBlocks, stats.EvictedBlocks);
+    }
+
+    internal (long LateBlocks, long EvictedBlocks, long LateFrames, long EvictedFrames) TakeReadStatistics()
     {
         lock (_sync)
         {
-            var misses = (_lateReadBlocks, _evictedReadBlocks);
-            _lateReadBlocks = 0;
-            _evictedReadBlocks = 0;
+            var misses = (_lateReadBlocks, _evictedReadBlocks, _lateReadFrames, _evictedReadFrames);
+            _lateReadBlocks = _evictedReadBlocks = _lateReadFrames = _evictedReadFrames = 0;
             return misses;
         }
     }

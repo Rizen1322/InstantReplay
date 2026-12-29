@@ -68,9 +68,12 @@ internal sealed class PluginCompositor(ID3D11Device device, ID3D11DeviceContext 
             });
             sprite.View = device.CreateShaderResourceView(sprite.Texture);
         }
-        fixed (byte* p = layer.Pixels)
+        // Если входная очередь уже пропустила несколько состояний клавиш,
+        // загружаем сразу последнее. Размер буфера закреплён за одним слоем.
+        using var lease = layer.Buffer.ReadLatest();
+        fixed (byte* p = lease.Pixels)
             context.UpdateSubresource(sprite.Texture!, 0, null, (nint)p, (uint)layer.Width * 4, 0);
-        sprite.Image = layer;
+        sprite.Image = lease.Version == layer.Version ? layer : layer with { Version = lease.Version };
     }
 
     public ID3D11Texture2D Composite(ID3D11Texture2D input, OverlayImage[] layers)

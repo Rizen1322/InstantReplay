@@ -98,9 +98,9 @@
                     </MenuItem>
                     <!-- Виден только у старых фрагментированных записей: новые Aura
                          закрывает обычным MP4 сама (гибридный MP4), им пункт не нужен. -->
-                    <MenuItem x:Name="VegasItem" Header="{l:Tr 'Сделать совместимым с Vegas', 'Make compatible with Vegas'}" Style="{DynamicResource TrayMenuItem}"
+                    <MenuItem x:Name="VegasItem" Header="{l:Tr 'Создать копию для Vegas', 'Create a copy for Vegas'}" Style="{DynamicResource TrayMenuItem}"
                               Visibility="Collapsed"
-                              ToolTip="{l:Tr 'Делает запись обычным MP4 без перекодирования. Нужно, если Vegas не открывает файл', 'Convert to a standard MP4 without re-encoding if Vegas cannot open the file'}"
+                              ToolTip="{l:Tr 'Сохраняет обычный MP4 рядом с исходником без перекодирования. Для копии потребуется место на диске.', 'Save a standard MP4 next to the original without re-encoding. The copy needs additional disk space.'}"
                               Command="{x:Static v:ClipCommands.MakeCompatible}" CommandParameter="{Binding}">
                         <MenuItem.Icon>
                             <c:Icon Data="{DynamicResource Ico.Video}" Size="14"

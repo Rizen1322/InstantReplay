@@ -26,7 +26,7 @@ public delegate void EncodedAudioHandler(AudioTrackKind kind, ReadOnlySpan<byte>
 /// Какие дорожки положить в файл, решается при сохранении — все три уже готовы.
 /// Смесь кодируется только когда есть оба источника.
 /// </summary>
-public sealed class AudioMixerEngine : IDisposable
+public sealed partial class AudioMixerEngine : IDisposable
 {
     /// <summary>Блок микшера — 10 мс.</summary>
     public const int BlockFrames = AudioTimeline.Rate / 100;
@@ -69,6 +69,7 @@ public sealed class AudioMixerEngine : IDisposable
 
     /// <summary>Громкость микрофона, 1 — без изменений (0..2).</summary>
     public float MicVolume { get; set; } = 1f;
+    internal int MicrophoneChannel { get; set; }
 
     public float GamePeak { get; private set; }
     public float MicPeak { get; private set; }
@@ -77,6 +78,8 @@ public sealed class AudioMixerEngine : IDisposable
     public event EncodedAudioHandler? FrameEncoded;
 
     public event Action<string>? Warning;
+    internal event Action<int, string>? Faulted;
+    internal int Generation => Volatile.Read(ref _generation);
 
     /// <summary>
     /// До какого времени (тики QPC) звук уже сведён и закодирован. Сохранение ждёт,
@@ -85,41 +88,17 @@ public sealed class AudioMixerEngine : IDisposable
     /// </summary>
     public long MixedUpToTicks => Interlocked.Read(ref _mixedUpTo);
     private long _mixedUpTo;
+    private long _finishAt = long.MaxValue;
 
     /// <summary>Идёт ли сейчас сведение.</summary>
     public bool IsRunning => _running;
+    internal long StartedAtTicks { get; private set; }
 
     // Настройки последнего запуска — по ним пересоздаём источник, если система
     // сменила устройство по умолчанию.
     private bool _wantGame, _wantMic;
     private string? _renderDeviceId, _captureDeviceId;
 
-    /// <summary>
-    /// Программы, чей звук пишется в дорожку игры; пусто — весь звук устройства
-    /// вывода. У каждой своя шкала и свой loopback процесса, микшер их складывает:
-    /// loopback Windows берёт только одно дерево процессов, поэтому «игра плюс
-    /// Discord» это два источника, а не один.
-    /// </summary>
-    private string[] _gameProcesses = [];
-    private ProcessSlot[] _slots = [];
-    private System.Threading.Timer? _processWatch;
-    private const long ProcessRetryMs = 30_000;
-
-    private bool ProcessMode => _gameProcesses.Length > 0;
-
-    /// <summary>Источник звука одной программы. Поля меняются под _gameSwitch, Source ещё и под _sync.</summary>
-    private sealed class ProcessSlot(string name, AudioTimeline line)
-    {
-        public string Name { get; } = name;
-        public AudioTimeline Line { get; } = line;
-        public WasapiSource? Source;
-        public long RetryAfter;
-        public int Failures;
-        public bool MissingLogged;
-        public bool FailureWarned;
-    }
-
-    /// <summary>Разделитель программ в настройке <c>GameAudioProcess</c>.</summary>
     public const char ProcessSeparator = ';';
 
     /// <summary>Имена программ из настройки: «cs2;Discord» — две программы.</summary>
@@ -135,19 +114,12 @@ public sealed class AudioMixerEngine : IDisposable
         return joined.Length == 0 ? null : joined;
     }
 
-    /// <summary>
-    /// Смена источника звука игры идёт по одному: слежение за процессом (раз в
-    /// 2 с) и пересоздание после смены устройства раньше могли идти разом, и на
-    /// миг на шкалу писали два источника, звук удваивался. А открытие loopback
-    /// процесса ждёт систему до 5 с, дольше периода таймера, и вызовы наслаивались.
-    /// </summary>
-    private readonly object _gameSwitch = new();
     private readonly object _deviceWakeSync = new();
     private readonly SilentLoopbackRecoveryPolicy _silentLoopbackPolicy = new();
     private bool _silentLoopbackExhaustedLogged;
     private volatile bool _silentRecoveryActive;
-    private int? _restartingRenderGeneration;
-    private int? _restartingCaptureGeneration;
+    private readonly AudioSourceRevision _renderRevision = new();
+    private readonly AudioSourceRevision _captureRevision = new();
     private MMDeviceEnumerator? _deviceWatchEnumerator;
     private DefaultDeviceWatcher? _deviceWatcher;
     private int _generation;
@@ -164,12 +136,7 @@ public sealed class AudioMixerEngine : IDisposable
     {
         lock (_sync)
         {
-            AacEncoder? encoder = kind switch
-            {
-                AudioTrackKind.Game => _gameEncoder,
-                AudioTrackKind.Mic => _micEncoder,
-                _ => _mixEncoder
-            };
+            AacEncoder? encoder = EncoderFor(kind);
             if (encoder is null) return null;
             string name = kind switch
             {
@@ -185,104 +152,168 @@ public sealed class AudioMixerEngine : IDisposable
         }
     }
 
-    public void Start(bool captureGame, bool captureMic, string? renderDeviceId, string? captureDeviceId,
-                      string? gameProcess = null)
+    private AacEncoder? EncoderFor(AudioTrackKind kind) => kind switch
     {
-        Stop();
-        int generation = Volatile.Read(ref _generation);
+        AudioTrackKind.Game => _gameEncoder,
+        AudioTrackKind.Mic => _micEncoder,
+        _ => _mixEncoder ?? (!_wantMic ? _gameEncoder : null)
+    };
 
+    internal bool EncodedThrough(IEnumerable<AudioTrackKind> tracks, long ticks)
+    {
         lock (_sync)
         {
-            _silentLoopbackPolicy.Reset();
-            _silentLoopbackExhaustedLogged = false;
-            _silentRecoveryActive = false;
+            // Снимок может содержать дорожку, отключённую ещё до конца видео.
+            // Её хвост уже сброшен FinishInput. Ждём только действующие кодеры.
+            foreach (var kind in tracks)
+                if (EncoderFor(kind) is { } encoder && encoder.LastOutputEndTicks < ticks)
+                    return false;
+            return true;
         }
+    }
 
-        _wantGame = captureGame; _wantMic = captureMic;
+    public void Start(bool captureGame, bool captureMic, string? renderDeviceId, string? captureDeviceId,
+                      string? gameProcess = null, bool stableMix = false)
+    {
+        Stop();
         _renderDeviceId = renderDeviceId; _captureDeviceId = captureDeviceId;
-        _gameProcesses = ParseProcesses(gameProcess);
+        _gameProcesses = captureGame ? ParseProcesses(gameProcess) : [];
         if (!captureGame && !captureMic) return;
 
         long origin = NowTicks();
+        StartMixer(origin, captureGame && !ProcessMode ? new AudioTimeline(origin, 2) : null,
+            captureMic ? new AudioTimeline(origin, 1) : null, stableMix, ConnectDevices);
+        if (ProcessMode) WatchProcesses(Generation);
+        if (captureGame && !ProcessMode && !MatchesTarget(_game, true)) RestartSource(DataFlow.Render, Generation);
+        if (captureMic && !MatchesTarget(_mic, false)) RestartSource(DataFlow.Capture, Generation);
+    }
+
+    /// <summary>Независимый от WASAPI запуск на общей временной шкале. Устройства
+    /// подключаются только после подготовки кодеров, до начала чтения шкал.</summary>
+    internal void StartMixer(long origin, AudioTimeline? game, AudioTimeline? microphone,
+        bool stableMix, Action<int>? connectSources = null)
+    {
+        if (_thread is not null) throw new InvalidOperationException("Сначала остановите текущий микшер");
+        int generation = Generation;
+        bool captureGame = game is not null || ProcessMode;
+        bool captureMic = microphone is not null;
+        _wantGame = captureGame;
+        _wantMic = captureMic;
+        StartedAtTicks = origin;
+        Interlocked.Exchange(ref _emitFailures, 0);
+        try
+        {
+            ConfigureEncoders(game, microphone, stableMix, generation);
+            connectSources?.Invoke(generation);
+            Interlocked.Exchange(ref _finishAt, long.MaxValue);
+            Interlocked.Exchange(ref _mixedUpTo, origin);
+            _running = true;
+            AacEncoder?[] owned = [_gameEncoder, _micEncoder, _mixEncoder];
+            var worker = new Thread(() =>
+            {
+                try { MixLoop(origin, generation); }
+                finally { ReleaseEncoders(owned); }
+            })
+            {
+                IsBackground = true, Name = "AudioMixer", Priority = ThreadPriority.Highest
+            };
+            worker.Start();
+            _thread = worker;
+        }
+        catch
+        {
+            Stop();
+            throw;
+        }
+    }
+
+    private static void ReleaseEncoders(AacEncoder?[] encoders)
+    {
+        foreach (var encoder in encoders)
+        {
+            try { encoder?.Dispose(); }
+            catch (Exception ex) { Log.Warn("Audio", $"Освобождение AAC: {ex.Message}"); }
+        }
+    }
+
+    private void ConfigureEncoders(AudioTimeline? game, AudioTimeline? microphone, bool stableMix, int generation)
+    {
+        bool captureMic = _wantMic;
         lock (_sync)
         {
-            if (captureGame)
+            _gameLine = game;
+            _micLine = microphone;
+            if (_wantGame)
             {
-                if (ProcessMode)
-                    _slots = _gameProcesses.Select(name => new ProcessSlot(name, new AudioTimeline(origin, 2))).ToArray();
-                else
-                    _gameLine = new AudioTimeline(origin, 2);
                 _gameEncoder = new AacEncoder(2, GameBitrate);
-                _gameEncoder.FrameReady += (frame, pts) => Emit(AudioTrackKind.Game, frame, pts);
+                _gameEncoder.FrameReady += (frame, pts) =>
+                {
+                    Emit(generation, AudioTrackKind.Game, frame, pts);
+                    // Уже закодированное стерео игры является смесью с молчащим микрофоном.
+                    if (!captureMic && stableMix) Emit(generation, AudioTrackKind.Mixed, frame, pts);
+                };
             }
             if (captureMic)
             {
                 // Микрофон почти всегда моно; хранить его стерео значило удваивать
                 // дорожку одинаковыми каналами.
-                _micLine = new AudioTimeline(origin, 1);
                 _micEncoder = new AacEncoder(1, MicBitrate);
-                _micEncoder.FrameReady += (frame, pts) => Emit(AudioTrackKind.Mic, frame, pts);
+                _micEncoder.FrameReady += (frame, pts) => Emit(generation, AudioTrackKind.Mic, frame, pts);
             }
-            if (captureGame && captureMic)
+            if (captureMic && (_wantGame || stableMix))
             {
                 _mixEncoder = new AacEncoder(2, GameBitrate);
-                _mixEncoder.FrameReady += (frame, pts) => Emit(AudioTrackKind.Mixed, frame, pts);
+                _mixEncoder.FrameReady += (frame, pts) => Emit(generation, AudioTrackKind.Mixed, frame, pts);
             }
         }
 
         // Кадры тишины понадобятся при сохранении — готовим заранее, в фоне
         _ = Task.Run(() => { SilentFrameOf(AudioTrackKind.Game); SilentFrameOf(AudioTrackKind.Mic); });
+    }
 
-        if (captureGame && ProcessMode)
-        {
-            lock (_gameSwitch)
-                foreach (var slot in _slots)
-                {
-                    var source = OpenSlot(slot);
-                    lock (_sync) slot.Source = source;
-                    WatchSlotFailure(slot, source);
-                }
-        }
-        else if (captureGame) _game = OpenSource(loopback: true, generation);
+    private void ConnectDevices(int generation)
+    {
+        bool captureGame = _wantGame, captureMic = _wantMic;
+        if (captureGame && !ProcessMode) _game = OpenSource(loopback: true, generation);
         if (captureMic) _mic = OpenSource(loopback: false, generation);
 
         WatchDefaultDevices(generation);
-
-        // Звук отдельных программ: программа может запуститься позже Aura,
-        // перезапуститься с новым номером процесса или закрыться. Раз в две
-        // секунды сверяемся.
-        if (captureGame && ProcessMode)
-        {
-            _processWatch = new System.Threading.Timer(_ => SyncGameProcess(generation), null,
-                                                       TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
-        }
-
-        Interlocked.Exchange(ref _mixedUpTo, origin);
-        _running = true;
-        _thread = new Thread(() => MixLoop(origin, generation))
-        {
-            IsBackground = true, Name = "AudioMixer", Priority = ThreadPriority.Highest
-        };
-        _thread.Start();
-        // До запуска микшера обработчик Failed ещё не может начать перезапуск.
-        if (captureGame && !ProcessMode && _game?.HasFailed != false) RestartSource(DataFlow.Render, generation);
-        if (captureMic && _mic?.HasFailed != false) RestartSource(DataFlow.Capture, generation);
     }
 
-    private WasapiSource? OpenSource(bool loopback, int generation, bool announceFailure = true)
+    private bool MatchesTarget(WasapiSource? source, bool loopback)
+    {
+        if (source is null || source.HasFailed) return false;
+        string? selected = loopback ? _renderDeviceId : _captureDeviceId;
+        if (selected is not null) return StringComparer.OrdinalIgnoreCase.Equals(selected, source.DeviceId);
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            using var current = enumerator.GetDefaultAudioEndpoint(loopback ? DataFlow.Render : DataFlow.Capture,
+                Role.Multimedia);
+            return StringComparer.OrdinalIgnoreCase.Equals(current.ID, source.DeviceId);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("Audio", $"Не удалось проверить устройство по умолчанию: {ex.Message}");
+            return false;
+        }
+    }
+
+    private WasapiSource? OpenSource(bool loopback, int generation, bool announceFailure = true,
+        AudioTimeline? replacementLine = null)
     {
         AudioTimeline? line;
         string? deviceId;
         lock (_sync)
         {
             if (generation != _generation) return null;
-            line = loopback ? _gameLine : _micLine;
+            line = replacementLine ?? (loopback ? _gameLine : _micLine);
             deviceId = loopback ? _renderDeviceId : _captureDeviceId;
         }
         if (line is null) return null;
         try
         {
-            var source = new WasapiSource(loopback, deviceId, line);
+            var source = new WasapiSource(loopback, deviceId, line, loopback ? 0 : MicrophoneChannel);
             source.Failed += _ => RestartSource(loopback ? DataFlow.Render : DataFlow.Capture, generation);
             // Поток захвата мог завершиться ещё до подписки.
             if (source.HasFailed)
@@ -306,123 +337,35 @@ public sealed class AudioMixerEngine : IDisposable
         }
     }
 
-    /// <summary>
-    /// Открыть loopback одной программы. Не запущена или не открылась: null, и
-    /// весь звук компьютера вместо неё НЕ пишем. Человек выбрал программы, а в
-    /// клип попали бы звонок, браузер и уведомления. Раньше так и было.
-    /// </summary>
-    private WasapiSource? OpenSlot(ProcessSlot slot)
+    private void Emit(int generation, AudioTrackKind kind, ReadOnlySpan<byte> frame, long pts)
     {
-        int? pid = ProcessLoopback.FindProcess(slot.Name);
-        if (pid is null)
+        if (generation != Generation || pts >= Interlocked.Read(ref _finishAt)) return;
+        // Повреждение одного назначения не должно лишить звука другое.
+        foreach (var handler in Delegate.EnumerateInvocationList(FrameEncoded))
         {
-            if (!slot.MissingLogged)
-                Log.Info("Audio", $"Звук игры: {slot.Name} не запущена, жду её");
-            slot.MissingLogged = true;
-            return null;
-        }
-        try
-        {
-            var source = new WasapiSource(pid.Value, slot.Name, slot.Line);
-            slot.MissingLogged = false;
-            return source;
-        }
-        catch (Exception ex)
-        {
-            slot.RetryAfter = Environment.TickCount64 + ProcessRetryMs;
-            if (++slot.Failures is 1 or 2 or 10 or 100)
-                Log.Warn("Audio", $"Звук только из {slot.Name} не открылся ({ex.Message}), " +
-                                  $"пока пишу тишину, повторю через 30 с ({slot.Failures}-й раз)");
-            if (!slot.FailureWarned)
-                Warning?.Invoke((Loc.English ? $"Audio from {slot.Name} is unavailable. Aura will retry automatically." : $"Звук {slot.Name} не открылся. Пока он не пишется, Aura повторит попытку сама"));
-            slot.FailureWarned = true;
-            return null;
-        }
-    }
-
-    private void WatchSlotFailure(ProcessSlot slot, WasapiSource? source)
-    {
-        if (source is null) return;
-        // Подписываемся после публикации, а отказ до подписки подхватываем по флагу.
-        source.Failed += _ => DropSlotSource(slot, source);
-        if (source.HasFailed) DropSlotSource(slot, source);
-    }
-
-    /// <summary>
-    /// Источник программы отказал: убираем его, слежение за процессами откроет
-    /// заново на следующей сверке. Освобождаем не в потоке источника: его
-    /// Dispose ждёт этот самый поток.
-    /// </summary>
-    private void DropSlotSource(ProcessSlot slot, WasapiSource source)
-    {
-        lock (_sync)
-        {
-            if (slot.Source != source || !Array.Exists(_slots, current => current == slot)) return;
-            slot.Source = null;
-        }
-        Log.Warn("Audio", $"Звук игры: источник {slot.Name} отказал, открою заново");
-        Task.Run(source.Dispose);
-    }
-
-    /// <summary>Подхватить программы, которые запустились, перезапустились или закрылись.</summary>
-    private void SyncGameProcess(int generation)
-    {
-        if (!Monitor.TryEnter(_gameSwitch)) return;   // прошлая сверка ещё идёт
-        try
-        {
-            foreach (var slot in _slots)
+            if (generation != Generation) return;
+            try { handler(kind, frame, pts); }
+            catch (Exception ex)
             {
-                if (!_running || generation != Volatile.Read(ref _generation)) return;
-                int? wanted = ProcessLoopback.FindProcess(slot.Name);
-                int? current;
-                lock (_sync) current = slot.Source?.ProcessId;
-                if (wanted == current) continue;
-                // После неудачи новую попытку не раньше срока
-                if (current is null && wanted is not null && Environment.TickCount64 < slot.RetryAfter) continue;
-
-                WasapiSource? replacement = wanted is null ? null : OpenSlot(slot);
-                WasapiSource? old = null;
-                bool publish;
-                lock (_sync)
-                {
-                    publish = _running && generation == _generation;
-                    if (publish)
-                    {
-                        old = slot.Source;
-                        slot.Source = replacement;
-                    }
-                }
-                if (!publish) { replacement?.Dispose(); return; }
-                if (replacement is not null)
-                {
-                    WatchSlotFailure(slot, replacement);
-                    if (!replacement.HasFailed)
-                    {
-                        Log.Info("Audio", $"Звук игры: подключился к {slot.Name} ({wanted})");
-                        slot.FailureWarned = false;
-                    }
-                }
-                else if (old is not null)
-                    Log.Info("Audio", $"Звук игры: {slot.Name} закрылась, пишу тишину до её запуска");
-                old?.Dispose();
+                long failures = Interlocked.Increment(ref _emitFailures);
+                if (failures is 1 or 100 or 10_000)
+                    Log.Error("Audio", $"Потерян пакет {kind} на {pts} ({failures} за сеанс): {ex.Message}");
+                if (failures == 1) NotifyDroppedPacket(generation);
             }
-        }
-        catch (Exception ex) { Log.Warn("Audio", $"Слежение за процессом игры: {ex.Message}"); }
-        finally { Monitor.Exit(_gameSwitch); }
-    }
-
-    private void Emit(AudioTrackKind kind, ReadOnlySpan<byte> frame, long pts)
-    {
-        // Подписчиков двое (кольцевой буфер и запись в файл), и исключение любого
-        // из них не должно убить поток микшера — звук важнее одного кадра.
-        try { FrameEncoded?.Invoke(kind, frame, pts); }
-        catch (Exception ex)
-        {
-            if (Interlocked.Increment(ref _emitFailures) is 1 or 100 or 10_000)
-                Log.Error("Audio", $"Подписчик уронил кадр звука ({_emitFailures}-й раз): {ex.Message}");
         }
     }
     private long _emitFailures;
+
+    private void NotifyDroppedPacket(int generation)
+    {
+        _ = Task.Run(() =>
+        {
+            if (generation != Generation) return;
+            try { Warning?.Invoke(Loc.Text("Потеряны данные звука. Проверьте запись и журнал.",
+                "Some audio was lost. Check your recording and the log.")); }
+            catch (Exception ex) { Log.Error("Audio", ex); }
+        });
+    }
 
     private void WatchDefaultDevices(int generation)
     {
@@ -502,110 +445,90 @@ public sealed class AudioMixerEngine : IDisposable
         lock (_deviceWakeSync) Monitor.PulseAll(_deviceWakeSync);
     }
 
-    private void WaitDeviceOrDelay(int delayMs, int generation)
-    {
-        if (delayMs <= 0) return;
-        lock (_deviceWakeSync)
-        {
-            if (!_running || generation != Volatile.Read(ref _generation)) return;
-            Monitor.Wait(_deviceWakeSync, delayMs);
-        }
-    }
-
-    private ref int? RestartGeneration(bool loopback) =>
-        ref (loopback ? ref _restartingRenderGeneration : ref _restartingCaptureGeneration);
-
-    /// <summary>
-    /// Пересоздать источник после смены устройства или его отказа. Шкала остаётся
-    /// та же: новый источник кладёт звук на неё по времени, и в клипе на месте
-    /// переключения будет короткая тишина, а не сдвиг всего звука.
-    /// </summary>
     private void RestartSource(DataFlow flow, int generation)
     {
         bool loopback = flow == DataFlow.Render;
+        var revisions = loopback ? _renderRevision : _captureRevision;
         lock (_deviceWakeSync)
         {
-            // Звук отдельных программ переподключает слежение за процессами.
-            if (!_running || generation != Volatile.Read(ref _generation) || (loopback && ProcessMode)) return;
-            ref int? restarting = ref RestartGeneration(loopback);
-            if (restarting == generation)
+            if (!_running || generation != Generation || (loopback && ProcessMode)) return;
+            if (!revisions.Request(generation))
             {
                 Monitor.PulseAll(_deviceWakeSync);
                 return;
             }
-            // Старый поток может ещё выходить из WASAPI, но новую попытку он не блокирует.
-            restarting = generation;
         }
-        Task.Run(() =>
-        {
-            WasapiSource? published = null;
-            try
-            {
-                // Windows шлёт уведомление до того, как новое устройство готово. А
-                // выдернутые наушники или засыпающий USB-микрофон бывают недоступны
-                // дольше: раньше одна неудачная попытка оставляла запись без звука до
-                // перезапуска. Теперь пробуем с растущей паузой, а потом раз в минуту,
-                // пока устройство не вернётся: выбранный USB-микрофон, воткнутый через
-                // пять минут, тоже должен подхватиться. Появление любого устройства
-                // будит попытку сразу.
-                int attempt = 0;
-                foreach (int delay in RecoveryDelays())
-                {
-                    if (attempt++ == InitialRecoveryAttempts)
-                        Log.Warn("Audio", $"{(loopback ? "Звук игры" : "Микрофон")}: устройство пока недоступно, " +
-                                          "жду его появления");
-                    WaitDeviceOrDelay(delay, generation);
-                    if (!_running || generation != Volatile.Read(ref _generation)) return;
+        _ = Task.Run(() => RecoverSource(flow, generation, revisions));
+    }
 
-                    WasapiSource? replacement;
-                    WasapiSource? old = null;
-                    // Источник игры меняем под тем же замком, что и слежение за процессом
-                    if (loopback) Monitor.Enter(_gameSwitch);
-                    try
-                    {
-                        replacement = OpenSource(loopback, generation, announceFailure: false);
-                        if (replacement is null) continue;
-                        bool active;
-                        lock (_sync)
-                        {
-                            active = _running && generation == _generation;
-                            if (active && !replacement.HasFailed)
-                            {
-                                if (loopback) { old = _game; _game = replacement; }
-                                else { old = _mic; _mic = replacement; }
-                                published = replacement;
-                            }
-                        }
-                        if (published is null)
-                        {
-                            replacement.Dispose();
-                            if (!active) return;
-                            continue;
-                        }
-                    }
-                    finally { if (loopback) Monitor.Exit(_gameSwitch); }
-                    Log.Info("Audio", loopback
-                        ? "Устройство вывода сменилось — источник звука игры пересоздан"
-                        : "Устройство ввода сменилось — микрофон пересоздан");
-                    old?.Dispose();
-                    return;
-                }
-            }
-            finally
+    private void RecoverSource(DataFlow flow, int generation, AudioSourceRevision revisions)
+    {
+        bool loopback = flow == DataFlow.Render;
+        long observed = revisions.Current;
+        WasapiSource? published = null;
+        bool failed = false;
+        try
+        {
+            int attempt = 0;
+            foreach (int delay in RecoveryDelays())
             {
+                if (attempt++ == InitialRecoveryAttempts)
+                    Log.Warn("Audio", $"{(loopback ? "Звук игры" : "Микрофон")}: устройство пока недоступно");
                 lock (_deviceWakeSync)
                 {
-                    ref int? restarting = ref RestartGeneration(loopback);
-                    if (restarting == generation)
+                    if (!_running || generation != Generation) return;
+                    if (observed == revisions.Current) Monitor.Wait(_deviceWakeSync, delay);
+                    observed = revisions.Current;
+                }
+                if (!_running || generation != Generation) return;
+
+                // До подтверждения цели новый источник не пишет в активную шкалу.
+                var timeline = new AudioTimeline(StartedAtTicks, loopback ? 2 : 1);
+                var next = OpenSource(loopback, generation, announceFailure: false, timeline);
+                if (next == null) continue;
+                WasapiSource? previous = null;
+                try
+                {
+                    if (!MatchesTarget(next, loopback)) continue;
+                    lock (_sync)
                     {
-                        restarting = null;
-                        // Failed мог только разбудить текущий перезапуск. После
-                        // снятия отметки либо увидим отказ здесь, либо его подхватит обработчик.
-                        if (published?.HasFailed == true) RestartSource(flow, generation);
+                        if (!_running || generation != _generation) return;
+                        if (next.HasFailed || observed != revisions.Current) continue;
+                        if (loopback)
+                        {
+                        timeline.InheritPending(_gameLine, MixedUpToTicks);
+                            previous = _game;
+                            _game = next;
+                            _gameLine = timeline;
+                        }
+                        else
+                        {
+                        timeline.InheritPending(_micLine, MixedUpToTicks);
+                            previous = _mic;
+                            _mic = next;
+                            _micLine = timeline;
+                        }
+                        published = next;
                     }
                 }
+                finally { if (published != next) next.Dispose(); }
+
+                previous?.Dispose();
+                Log.Info("Audio", loopback ? "Переключён источник звука игры" : "Переключён микрофон");
+                return;
             }
-        });
+        }
+        catch (Exception ex)
+        {
+            failed = published == null;
+            Log.Error("Audio", $"Ошибка при смене устройства {flow}: {ex.Message}");
+        }
+        finally
+        {
+            lock (_deviceWakeSync)
+                if (revisions.Finish(generation, observed, failed || published?.HasFailed == true))
+                    RestartSource(flow, generation);
+        }
     }
 
     private const int InitialRecoveryAttempts = 7;
@@ -648,7 +571,22 @@ public sealed class AudioMixerEngine : IDisposable
         // Поток микшера фоновый, и необработанное исключение в нём завершает процесс
         // без единой строки в логе.
         try { MixLoopCore(origin, generation); }
-        catch (Exception ex) { Log.Error("Audio", $"Микшер остановлен: {ex}"); }
+        catch (Exception ex)
+        {
+            lock (_sync)
+            {
+                if (generation != _generation || !_running) return;
+                _running = false;
+                GamePeak = MicPeak = 0;
+            }
+            Log.Error("Audio", $"Микшер остановлен: {ex}");
+            try
+            {
+                if (Faulted is { } failed) failed(generation, ex.Message);
+                else Warning?.Invoke(Loc.Text("Запись звука прервалась", "Audio recording stopped"));
+            }
+            catch (Exception notifyError) { Log.Error("Audio", notifyError); }
+        }
     }
 
     private void MixLoopCore(long origin, int generation)
@@ -656,30 +594,26 @@ public sealed class AudioMixerEngine : IDisposable
         using var timer = new Interop.PreciseTimer();
         using var mmcss = Interop.Mmcss.Join(Interop.Mmcss.ProAudio, "AudioMixer");
 
-        var game = new float[BlockFrames * 2];
-        var programme = new float[BlockFrames * 2];
-        var mic = new float[BlockFrames];
-        var mix = new float[BlockFrames * 2];
-        var gameLimiter = new Limiter(2);
-        var micLimiter = new Limiter(1);
-        var mixLimiter = new Limiter(2);
-        var gate = new NoiseGate();
-        using var denoiser = RnnoiseDenoiser.TryCreate();
-        // Одна строка при каждом запуске микшера: по логу сразу видно, был ли шумодав
-        // в записи. Без неё «шумодав не работает» проверить было не по чему.
-        Log.Info("Audio", denoiser is null
-            ? "Шумодав RNNoise: библиотека не загрузилась, микрофон пишется без него"
-            : $"Шумодав RNNoise: готов, {(MicNeuralDenoise ? "включён" : "выключен в настройках")}");
-        bool denoiseWas = MicNeuralDenoise;
-        float micGain = 1f;
+        using var audio = new MixBlock();
         long block = 0;
         int report = 0;
 
         while (_running && generation == Volatile.Read(ref _generation))
         {
             long blockStart = origin + block * 100_000;        // ровно 10 мс на блок
+            long finish = Interlocked.Read(ref _finishAt);
+            if (blockStart >= finish)
+            {
+                if (TryReadInputs(generation, out var end))
+                {
+                    CompleteTrack(end.GameEncoder, AudioTrackKind.Game);
+                    CompleteTrack(end.MicEncoder, AudioTrackKind.Mic);
+                    CompleteTrack(end.MixEncoder, AudioTrackKind.Mixed);
+                }
+                return;
+            }
             long due = blockStart + 100_000 + MixLagTicks;
-            long wait = due - NowTicks();
+            long wait = finish == long.MaxValue ? due - NowTicks() : 0;
             if (wait > 5_000) { timer.Wait(wait); continue; }
 
             // Сильно отстали (система засыпала, поток не получал процессор): не
@@ -693,113 +627,149 @@ public sealed class AudioMixerEngine : IDisposable
                 continue;
             }
 
-            long position = block * BlockFrames;
-            AudioTimeline? gameLine, micLine;
-            ProcessSlot[] slots;
-            AacEncoder? gameEncoder, micEncoder, mixEncoder;
+            if (!TryReadInputs(generation, out var inputs)) return;
+            audio.Render(this, inputs, block * BlockFrames, blockStart);
             lock (_sync)
             {
-                gameLine = _gameLine; micLine = _micLine; slots = _slots;
-                gameEncoder = _gameEncoder; micEncoder = _micEncoder; mixEncoder = _mixEncoder;
-            }
-
-            float gv = Math.Clamp(GameVolume, 0f, 2f);
-            float mv = Math.Clamp(MicVolume, 0f, 2f);
-
-            bool haveGame = gameLine is not null || slots.Length > 0;
-            if (gameLine is not null) gameLine.Read(position, game, BlockFrames);
-            else if (slots.Length > 0)
-            {
-                // Программы складываются; перегруз после сложения снимет лимитер
-                slots[0].Line.Read(position, game, BlockFrames);
-                for (int k = 1; k < slots.Length; k++)
-                {
-                    slots[k].Line.Read(position, programme, BlockFrames);
-                    for (int i = 0; i < game.Length; i++) game[i] += programme[i];
-                }
-            }
-            if (haveGame && gv != 1f) for (int i = 0; i < game.Length; i++) game[i] *= gv;
-            if (micLine is not null)
-            {
-                micLine.Read(position, mic, BlockFrames);
-                bool denoise = MicNeuralDenoise;
-                if (denoise != denoiseWas)
-                {
-                    denoiseWas = denoise;
-                    Log.Info("Audio", $"Шумодав RNNoise {(denoise ? "включён" : "выключен")}");
-                }
-                if (denoise) denoiser?.ProcessBlock(mic);
-                float g = MicNoiseGate ? gate.Process(mic, MicGateThresholdDb) : 1f;
-                float k = g * mv;
-                if (PushToTalkEnabled && !PushToTalk.IsOpenAt(blockStart)) k = 0f;
-                // Усиление плавно ведём от прошлого блока к новому внутри блока.
-                // Раньше оно менялось ступенькой раз в 10 мс, и гейт на открытии и
-                // закрытии давал щелчки.
-                if (k != 1f || micGain != 1f)
-                {
-                    float step = (k - micGain) / mic.Length;
-                    for (int i = 0; i < mic.Length; i++) mic[i] *= micGain + step * (i + 1);
-                }
-                micGain = k;
-            }
-
-            // Смесь считается до лимитеров отдельных дорожек: у неё свой лимитер
-            if (mixEncoder is not null)
-            {
-                for (int f = 0; f < BlockFrames; f++)
-                {
-                    mix[2 * f] = game[2 * f] + mic[f];
-                    mix[2 * f + 1] = game[2 * f + 1] + mic[f];
-                }
-                mixLimiter.Process(mix, BlockFrames);
-            }
-            if (haveGame) gameLimiter.Process(game, BlockFrames);
-            if (micLine is not null) micLimiter.Process(mic, BlockFrames);
-
-            GamePeak = haveGame ? Peak(game) : 0;
-            MicPeak = micLine is null ? 0 : Peak(mic);
-            if (GamePeak >= LoopbackSilenceWatchdog.CapturedSilentThreshold && _silentRecoveryActive)
-            {
-                lock (_sync)
+                if (!_running || generation != _generation) return;
+                GamePeak = inputs.GameEncoder == null ? 0 : Peak(audio.Game);
+                MicPeak = inputs.Mic == null ? 0 : Peak(audio.Mic);
+                if (GamePeak >= LoopbackSilenceWatchdog.CapturedSilentThreshold && _silentRecoveryActive)
                 {
                     _silentLoopbackPolicy.NoteAudible();
                     _silentLoopbackExhaustedLogged = false;
                     _silentRecoveryActive = false;
                 }
+                Interlocked.Exchange(ref _mixedUpTo, blockStart + 100_000);
             }
 
-            // Время блока — начало отрезка на шкале; лимитер сдвигает звук на
-            // свои 2 мс одинаково для всех дорожек.
-            long pts = blockStart - Limiter.LookaheadFrames * 10_000_000L / AudioTimeline.Rate;
-            gameEncoder?.Encode(game, BlockFrames, pts);
-            micEncoder?.Encode(mic, BlockFrames, pts);
-            mixEncoder?.Encode(mix, BlockFrames, pts);
-            Interlocked.Exchange(ref _mixedUpTo, blockStart + 100_000);
-
-            if (++report >= 6000) // раз в минуту
+            if (++report >= 6000)
             {
                 report = 0;
-                WasapiSource? gameSource, micSource;
-                (WasapiSource? Source, AudioTimeline Line, string Name)[] slotSnapshot;
-                lock (_sync)
-                {
-                    gameSource = _game;
-                    micSource = _mic;
-                    slotSnapshot = slots.Select(s => (s.Source, s.Line, s.Name)).ToArray();
-                }
-                string gameText = slotSnapshot.Length == 0 ? Describe(gameLine, gameSource)
-                    : string.Join(", ", slotSnapshot.Select(slot => $"{slot.Name} {Describe(slot.Line, slot.Source)}"));
-                Log.Info("Audio", $"Шкала звука: игра {gameText}, микрофон {Describe(micLine, micSource)}; " +
-                                  $"лимитер: игра {Db(gameLimiter)}, микрофон {Db(micLimiter)}, смесь {Db(mixLimiter)}");
+                ReportMix(inputs, audio);
             }
             block++;
+        }
+    }
+
+    private readonly record struct MixInputs(AudioTimeline? Game, AudioTimeline? Mic, AudioTimeline[] Processes,
+        AacEncoder? GameEncoder, AacEncoder? MicEncoder, AacEncoder? MixEncoder);
+
+    private bool TryReadInputs(int generation, out MixInputs inputs)
+    {
+        lock (_sync)
+        {
+            inputs = new MixInputs(_gameLine, _micLine, _processLines, _gameEncoder, _micEncoder, _mixEncoder);
+            return _running && generation == _generation;
+        }
+    }
+
+    /// <summary>Буферы и состояние фильтров принадлежат конкретному потоку до его выхода.</summary>
+    private sealed class MixBlock : IDisposable
+    {
+        internal readonly float[] Game = new float[BlockFrames * 2];
+        internal readonly float[] Mic = new float[BlockFrames];
+        private readonly float[] _programme = new float[BlockFrames * 2];
+        private readonly float[] _mixed = new float[BlockFrames * 2];
+        internal readonly Limiter GameLimiter = new(2);
+        internal readonly Limiter MicLimiter = new(1);
+        internal readonly Limiter MixLimiter = new(2);
+        private readonly NoiseGate _gate = new();
+        private readonly MicrophoneFilter _denoiser = new();
+        private float? _micGain;
+
+        public void Render(AudioMixerEngine engine, in MixInputs inputs, long position, long start)
+        {
+            if (inputs.Game != null) inputs.Game.Read(position, Game, BlockFrames);
+            else ProcessAudioPlan.Read(inputs.Processes, position, Game, _programme);
+            float volume = Math.Clamp(engine.GameVolume, 0f, 2f);
+            if (inputs.GameEncoder != null && volume != 1f)
+                for (int i = 0; i < Game.Length; i++) Game[i] *= volume;
+            if (inputs.Mic != null) ReadMic(engine, inputs.Mic, position, start);
+            else { Array.Clear(Mic); _micGain = null; }
+
+            // Суммируем до лимитеров одиночных дорожек. У смеси свой лимитер с
+            // той же задержкой, поэтому ни одна дорожка не сдвигается дважды.
+            if (inputs.MixEncoder != null)
+            {
+                for (int f = 0; f < BlockFrames; f++)
+                {
+                    _mixed[2 * f] = Game[2 * f] + Mic[f];
+                    _mixed[2 * f + 1] = Game[2 * f + 1] + Mic[f];
+                }
+                MixLimiter.Process(_mixed, BlockFrames);
+            }
+            if (inputs.GameEncoder != null) GameLimiter.Process(Game, BlockFrames);
+            if (inputs.Mic != null) MicLimiter.Process(Mic, BlockFrames);
+            long pts = start - Limiter.LookaheadFrames * TimeSpan.TicksPerSecond / AudioTimeline.Rate;
+            EncodeTrack(inputs.GameEncoder, AudioTrackKind.Game, Game, pts);
+            EncodeTrack(inputs.MicEncoder, AudioTrackKind.Mic, Mic, pts);
+            EncodeTrack(inputs.MixEncoder, AudioTrackKind.Mixed, _mixed, pts);
+        }
+
+        private void ReadMic(AudioMixerEngine engine, AudioTimeline line, long position, long start)
+        {
+            _denoiser.Read(line, position, Mic, engine.MicNeuralDenoise);
+            float gain = Math.Clamp(engine.MicVolume, 0f, 2f);
+            if (engine.MicNoiseGate) gain *= _gate.Process(Mic, engine.MicGateThresholdDb);
+            if (engine.PushToTalkEnabled && !engine.PushToTalk.IsOpenAt(start)) gain = 0;
+            // У первого блока нет предыдущего усиления. Закрытая клавиша и нулевая
+            // громкость означают тишину с первого отсчёта, включая уже заполненную шкалу.
+            float previous = _micGain ?? gain;
+            if (gain == 0f) Array.Clear(Mic);
+            else if (gain != 1f || previous != 1f)
+            {
+                float step = (gain - previous) / Mic.Length;
+                for (int i = 0; i < Mic.Length; i++) Mic[i] *= previous + step * (i + 1);
+            }
+            _micGain = gain;
+        }
+
+        public void Dispose() => _denoiser.Dispose();
+    }
+
+    private void ReportMix(in MixInputs inputs, MixBlock audio)
+    {
+        WasapiSource? gameSource, micSource;
+        (WasapiSource? Source, AudioTimeline Line, string Name)[] slots;
+        lock (_sync)
+        {
+            gameSource = _game;
+            micSource = _mic;
+            slots = _slots.Where(s => s.Line != null).Select(s => (s.Source, s.Line!, s.Label)).ToArray();
+        }
+        string game = slots.Length == 0 ? Describe(inputs.Game, gameSource)
+            : string.Join(", ", slots.Select(slot => $"{slot.Name} {Describe(slot.Line, slot.Source)}"));
+        Log.Info("Audio", $"Шкала звука: игра {game}, микрофон {Describe(inputs.Mic, micSource)}; " +
+            $"лимитер: игра {Db(audio.GameLimiter)}, микрофон {Db(audio.MicLimiter)}, смесь {Db(audio.MixLimiter)}");
+    }
+
+    private static void CompleteTrack(AacEncoder? encoder, AudioTrackKind kind)
+    {
+        if (encoder is null) return;
+        try { encoder.Complete(); }
+        catch (Exception ex)
+        {
+            throw new InvalidDataException(
+                $"Завершение AAC {kind}, последняя граница {encoder.LastOutputEndTicks}: {ex.Message}", ex);
+        }
+    }
+
+    private static void EncodeTrack(AacEncoder? encoder, AudioTrackKind kind, float[] samples, long pts)
+    {
+        if (encoder is null) return;
+        try { encoder.Encode(samples, BlockFrames, pts); }
+        catch (Exception ex)
+        {
+            throw new InvalidDataException(
+                $"AAC {kind}, PCM {pts}, последняя граница {encoder.LastOutputEndTicks}: {ex.Message}", ex);
         }
     }
 
     private static string Describe(AudioTimeline? line, WasapiSource? source)
     {
         if (line is null) return "нет";
-        var (late, evicted) = line.TakeReadMisses();
+        var (late, evicted, lateFrames, evictedFrames) = line.TakeReadStatistics();
         string text = $"поправка темпа {line.Correction * 1e6:+0;-0;0} ppm, разрывов {line.Resyncs}";
         if (source is not null)
         {
@@ -810,13 +780,10 @@ public sealed class AudioMixerEngine : IDisposable
             if (stats.QpcRebases > 0) text += $", поправок QPC {stats.QpcRebases}";
             text += $", пакетов {stats.Packets}";
             if (stats.SilentPackets > 0) text += $", тихих {stats.SilentPackets}";
-            if (evicted > 0 || (late > 0 && stats.Packets > 0))
-                text += $", мимо окна {late}/{evicted}";
         }
-        else if (evicted > 0)
-        {
-            text += $", мимо окна {late}/{evicted}";
-        }
+        if (lateFrames != 0 || evictedFrames != 0)
+            text += $", за границами шкалы: не поступило {lateFrames}, вытеснено {evictedFrames} отсчётов на канал " +
+                    $"(целых блоков {late}/{evicted})";
         return text;
     }
 
@@ -834,10 +801,25 @@ public sealed class AudioMixerEngine : IDisposable
         return Math.Min(1f, peak);
     }
 
+    /// <summary>Перед сменой устройства дочитать уже захваченный PCM и
+    /// задержанные пакеты AAC. Граница фиксируется до отключения источников.</summary>
+    internal void FinishInput()
+    {
+        if (_running && _thread is { } mixer && Thread.CurrentThread != mixer)
+        {
+            Interlocked.Exchange(ref _finishAt, NowTicks());
+            if (!mixer.Join(500)) Log.Warn("Audio", "Не удалось дочитать звук до смены устройства за 500 мс");
+        }
+        Stop();
+    }
+
     public void Stop()
     {
-        Interlocked.Increment(ref _generation);
-        _running = false;
+        lock (_sync)
+        {
+            Interlocked.Increment(ref _generation);
+            _running = false;
+        }
         PulseDeviceArrived();
         _processWatch?.Dispose();
         _processWatch = null;
@@ -846,31 +828,27 @@ public sealed class AudioMixerEngine : IDisposable
             if (_deviceWatcher is not null && _deviceWatchEnumerator is not null)
                 _deviceWatchEnumerator.UnregisterEndpointNotificationCallback(_deviceWatcher);
         }
-        catch { }
+        catch (Exception ex) { Log.Warn("Audio", $"Снятие подписки устройств: {ex.Message}"); }
         _deviceWatcher = null;
         _deviceWatchEnumerator?.Dispose();
         _deviceWatchEnumerator = null;
 
-        bool mixerExited = _thread?.Join(1000) ?? true;
+        var worker = _thread;
+        if (worker is not null && worker != Thread.CurrentThread && !worker.Join(1000))
+            Log.Warn("Audio", "Микшер не завершился за секунду, его кодеры будут освобождены при выходе потока");
         _thread = null;
         ProcessSlot[] slots;
+        WasapiSource? game, mic;
         lock (_sync)
         {
-            _game?.Dispose(); _game = null;
+            game = _game; _game = null;
+            mic = _mic; _mic = null;
             slots = _slots;
             _slots = [];
-            _mic?.Dispose(); _mic = null;
-            if (mixerExited)
-            {
-                _gameEncoder?.Dispose();
-                _micEncoder?.Dispose();
-                _mixEncoder?.Dispose();
-            }
-            else
-            {
-                // Микшер ещё внутри кодера — освобождать MFT под ним нельзя
-                Log.Warn("Audio", "Микшер не завершился за секунду — кодеры AAC оставлены сборщику");
-            }
+            _gameProcesses = [];
+            RefreshProcessInputs();
+            // Если открытие источника сорвалось раньше запуска, владельца ещё нет.
+            if (worker is null) ReleaseEncoders([_gameEncoder, _micEncoder, _mixEncoder]);
             _gameEncoder = null; _micEncoder = null; _mixEncoder = null;
             _gameLine = null; _micLine = null;
             _silentLoopbackPolicy.Reset();
@@ -878,6 +856,8 @@ public sealed class AudioMixerEngine : IDisposable
             _silentRecoveryActive = false;
         }
         // Обработчик Failed берёт _sync, поэтому ждём потоки захвата без этого замка.
+        game?.Dispose();
+        mic?.Dispose();
         foreach (var slot in slots) slot.Source?.Dispose();
         GamePeak = MicPeak = 0;
     }

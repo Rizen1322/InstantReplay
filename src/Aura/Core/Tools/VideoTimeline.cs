@@ -247,7 +247,8 @@ public static class VideoTimeline
         for (int i = 0; i < part.AudioEvents.Count; i++)
         {
             var ev = part.AudioEvents[i];
-            if (ev.Position is TimeSpan at && (ev.SourcePath is null || string.Equals(ev.SourcePath, part.Path, StringComparison.OrdinalIgnoreCase)))
+            // События с сохранённой точкой привязки разрешаются в AssemblyAudio.PositionAt.
+            if (ev.OwnerStart is null && ev.Position is TimeSpan at && AssemblyAudio.BelongsTo(part, ev))
             {
                 events[i] = ev with { Position = TimeSpan.FromSeconds(Math.Max(0, at.TotalSeconds + deltaSeconds)) };
                 anyChanged = true;

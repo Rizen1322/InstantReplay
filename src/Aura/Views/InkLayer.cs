@@ -157,7 +157,11 @@ public sealed class InkLayer : FrameworkElement
         {
             var area = new Rect(shape.Start, shape.End);
             if (area.Width <= 0 || area.Height <= 0) return;
-            if (Blurred is null) return;
+            if (Blurred is null)
+            {
+                dc.DrawRectangle(Brushes.Black, null, area);
+                return;
+            }
 
             // Кусок размытой копии ровно на своём месте: рисуем всю копию, обрезав
             // её прямоугольником — тогда координаты совпадают с кадром сами собой.

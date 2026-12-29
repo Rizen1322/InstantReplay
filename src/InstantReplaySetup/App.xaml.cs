@@ -30,17 +30,24 @@ public partial class App : Application
             if (verify + 2 >= e.Args.Length) { Shutdown(2); return; }
             try
             {
-                var assembly = typeof(App).Assembly;
-                string name = assembly.GetManifestResourceNames().Single(n => n.EndsWith("payload.zip", StringComparison.Ordinal));
-                using var payload = assembly.GetManifestResourceStream(name)!;
-                var report = InstallerPayloadVerification.Verify(payload, e.Args[verify + 1]);
+                using var payload = InstallerPayloadVerification.OpenEmbedded();
+                var report = InstallerPayloadVerification.VerifyEmbedded(
+                    payload, e.Args[verify + 1], e.Args.ElementAtOrDefault(verify + 3));
                 System.IO.File.WriteAllText(e.Args[verify + 2], System.Text.Json.JsonSerializer.Serialize(report));
                 Shutdown(0);
             }
             catch (Exception ex)
             {
+                Console.Error.WriteLine($"Проверка поставки: {ex.Message}");
                 try { System.IO.File.WriteAllText(e.Args[verify + 2], System.Text.Json.JsonSerializer.Serialize(new { Error = ex.Message })); }
-                catch (Exception writeError) when (writeError is System.IO.IOException or UnauthorizedAccessException) { }
+                catch (Exception writeError) when (writeError is System.IO.IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+                {
+                    // Установщик в этом режиме работает без окон. Сохраняем обе
+                    // причины для вызывающего сценария даже при отказе файла отчёта.
+                    string message = $"Проверка поставки: {ex.Message}. Запись отчёта: {writeError.Message}";
+                    System.Diagnostics.Trace.TraceError(message);
+                    Console.Error.WriteLine(message);
+                }
                 Shutdown(1);
             }
             return;
@@ -72,6 +79,7 @@ public partial class App : Application
         int snap = Array.FindIndex(e.Args, a => a.Equals("--snapshot", StringComparison.OrdinalIgnoreCase));
         if (snap >= 0 && snap + 1 < e.Args.Length) SnapshotPath = e.Args[snap + 1];
 
+        StartupUri = new Uri("MainWindow.xaml", UriKind.Relative);
         base.OnStartup(e);
     }
 
@@ -102,6 +110,7 @@ public partial class App : Application
         catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
         {
             // Человек отказался в окне UAC: ставить без прав нечего
+            return false;
         }
         catch (Exception ex)
         {

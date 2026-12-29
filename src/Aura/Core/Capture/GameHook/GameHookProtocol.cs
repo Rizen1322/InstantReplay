@@ -104,13 +104,16 @@ internal struct GameHookFrameSlotHeader
     /// значение внутри игры и на её же потоке.
     /// </summary>
     [FieldOffset(48)] public int CursorVisible;
+    [FieldOffset(52)] public int CursorClientX;
+    [FieldOffset(56)] public int CursorClientY;
+    [FieldOffset(60)] public uint CursorHandle;
 }
 
 internal static class GameHookProtocol
 {
     public const uint Magic = 0x48475541; // "AUGH" in little-endian memory.
     public const uint BootstrapMagic = 0x42475541; // "AUGB" in little-endian memory.
-    public const ushort Version = 2;
+    public const ushort Version = 3;
     public const int BootstrapHeaderSize = 256;
     public const int HeaderSize = 256;
     public const int SlotHeaderSize = 64;

@@ -53,7 +53,13 @@ internal static class OpenGlProcessProbe
                 if (!sameWindow || _last?.OpenGl != openGl)
                     Log.Info("Capture", $"{game.ExecutableName}, PID {pid}: обход WGC для OpenGL — {evidence ?? "нет оснований"}");
             }
-            catch { /* защищённый или уже закрытый процесс: считаем, что не OpenGL */ }
+            catch (Exception ex)
+            {
+                // Защищённое или закрытое окно даёт отрицательный результат.
+                // Повторный опрос того же окна не должен засорять журнал.
+                if (!sameWindow || _last?.OpenGl == true)
+                    Log.Info("Capture", $"Не определён режим OpenGL для {game.ExecutableName}: {ex.Message}");
+            }
 
             _last = (game, openGl, now);
             return openGl;

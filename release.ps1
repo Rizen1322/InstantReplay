@@ -4,6 +4,7 @@
 #   .\release.ps1 -Bump major      — 1.1.0 → 2.0.0
 #   .\release.ps1 -Notes "текст"   — описание релиза
 #   .\release.ps1 -DryRun          — показать план, ничего не менять
+#   .\release.ps1 -ResumeTag v3.2.1 — продолжить проверку и публикацию уже отправленного тега
 #
 # Делает всё: поднимает версию в csproj, собирает установщик, коммитит, ставит тег,
 # пушит и создаёт GitHub-релиз с приложенным InstantReplaySetup.exe.
@@ -21,11 +22,15 @@ param(
     # Закрытый ключ подписи релиза. По умолчанию ищется release-key.pem в корне
     # (он в .gitignore) или путь из $env:AURA_RELEASE_KEY.
     [string]$SignKey = '',
+    [ValidatePattern('^v\d+\.\d+\.\d+$')]
+    [string]$ResumeTag,
     [switch]$DryRun
 )
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+$repo = 'Rizen1322/InstantReplay'
+. (Join-Path $root 'packaging\release_checks.ps1')
 $csproj = Join-Path $root 'src\Aura\Aura.csproj'
 $setupExe = Join-Path $root 'dist\InstantReplaySetup.exe'
 $appExe = Join-Path $root 'dist\app_publish\Aura.exe'
@@ -98,6 +103,27 @@ if ($content -notmatch '<Version>([\d]+)\.([\d]+)\.([\d]+)</Version>') {
 $major = [int]$Matches[1]; $minor = [int]$Matches[2]; $patch = [int]$Matches[3]
 $current = "$major.$minor.$patch"
 
+function Complete-AuraRelease([string]$ReleaseTag, [switch]$Resume) {
+    $record = Join-Path $root "artifacts\release-verification\$ReleaseTag\release.json"
+    try {
+        Step "6/6 Проверка CI и публикация $ReleaseTag"
+        Publish-AuraRelease $gh $root $repo $ReleaseTag $setupExe $record -Resume:$Resume
+    } catch {
+        Fail "$($_.Exception.Message) Для продолжения после устранения ошибки: .\release.ps1 -ResumeTag $ReleaseTag"
+    }
+    Write-Host "Готово: https://github.com/$repo/releases/tag/$ReleaseTag" -ForegroundColor Green
+}
+
+if ($ResumeTag) {
+    if ($ResumeTag -cne "v$current") { Fail "Тег $ResumeTag не соответствует версии $current" }
+    if ($PSBoundParameters.ContainsKey('Bump') -or $Notes -or $SignKey) {
+        Fail "При продолжении используются артефакты и описание исходного релиза."
+    }
+    if ($DryRun) { Write-Host "Продолжение $ResumeTag без пересборки. DryRun — ничего не изменено."; exit 0 }
+    Complete-AuraRelease $ResumeTag -Resume
+    exit 0
+}
+
 switch ($Bump) {
     'major' { $major++; $minor = 0; $patch = 0 }
     'minor' { $minor++; $patch = 0 }
@@ -115,8 +141,11 @@ if ($DryRun) { Write-Host "DryRun — ничего не изменено."; exit
 Step "1/6 Проверки"
 Push-Location $root
 try {
-    git rev-parse --git-dir 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { Fail "Это не git-репозиторий" }
+    try { Assert-AuraRemote $root $repo }
+    catch { Fail $_.Exception.Message }
+    if ((Get-AuraGitResult $root @('branch', '--show-current')) -ne 'main') {
+        Fail "Сборка релиза выполняется из ветки main, для которой настроен CI."
+    }
 
     if (git status --porcelain) { Fail "Перед релизом закоммитьте изменения: скрипт публикует только подготовленное дерево." }
     $existing = git tag --list $tag
@@ -231,36 +260,9 @@ foreach ($file in $sourceFiles) {
 }
 Write-Host "   Embedded payload: версия $($packed.Version), $($sourceFiles.Count) файлов, все SHA-256 совпали"
 
-# ---------- Коммит и тег ----------
-Step "4/6 Коммит и тег"
-Push-Location $root
-# Предупреждения git (например, о замене LF на CRLF) идут в stderr. При Stop
-# PowerShell 5.1 превращает их в ошибку и обрывает релиз посреди коммита.
-# Успех git здесь проверяется по $LASTEXITCODE.
-$ErrorActionPreference = 'Continue'
-try {
-    git add -- src/Aura/Aura.csproj
-    git commit -q -m "Release $tag"
-    if ($LASTEXITCODE -ne 0) { Fail "Не удалось закоммитить версию; тег и релиз не созданы" }
-    # Версия уже в коммите: откат файла сделал бы дерево грязным относительно HEAD.
-    $script:versionPendingRestore = $false
-    git tag $tag
-    if ($LASTEXITCODE -ne 0) { Fail "Не удалось создать тег $tag" }
-    Write-Host "   Коммит и тег $tag созданы"
-
-    # ---------- Пуш ----------
-    Step "5/6 Отправка на GitHub"
-    git push origin HEAD
-    if ($LASTEXITCODE -ne 0) { Fail "git push не удался" }
-    git push origin $tag
-    if ($LASTEXITCODE -ne 0) { Fail "Не удалось отправить тег" }
-    Write-Host "   Код и тег отправлены"
-}
-finally { Pop-Location }
-
-# ---------- Релиз ----------
-Step "6/6 Создание релиза"
+# Подготовить все файлы до коммита и отправки тега.
 if (-not $Notes) { $Notes = "Aura $new" }
+try {
 
 # Контрольная сумма едет отдельным файлом релиза: приложение сверяет с ней
 # скачанный установщик ДО запуска (Core\System\UpdateVerification.cs). Раньше
@@ -317,21 +319,39 @@ if ($signRelease) {
     Write-Host "   Подпись версии: $([IO.Path]::GetFileName($sig2File))"
 }
 
-& $gh release create $tag @assets --title $tag --notes $Notes --draft
-if ($LASTEXITCODE -ne 0) { Fail "Не удалось создать черновик релиза (тег уже отправлен — можно повторить вручную)" }
-$downloadDir = Join-Path $verificationDir ('download-' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $downloadDir | Out-Null
-foreach ($asset in $assets) {
-    $name = [IO.Path]::GetFileName($asset)
-    & $gh release download $tag --pattern $name --dir $downloadDir
-    if ($LASTEXITCODE -ne 0) { Fail "Не удалось проверить загруженный asset: $name; релиз оставлен черновиком" }
-    $localHash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash
-    $remoteHash = (Get-FileHash -LiteralPath (Join-Path $downloadDir $name) -Algorithm SHA256).Hash
-    if ($localHash -ne $remoteHash) { Fail "Загруженный asset изменился: $name; релиз оставлен черновиком" }
-}
-& $gh release edit $tag --draft=false
-if ($LASTEXITCODE -ne 0) { Fail "Не удалось опубликовать подготовленный релиз" }
+} catch { Fail "Не удалось подготовить артефакты: $($_.Exception.Message)" }
 
-$size = (Get-Item $setupExe).Length / 1MB
-Write-Host "`nГотово: релиз $tag опубликован ($('{0:0}' -f $size) МБ)" -ForegroundColor Green
-Write-Host "https://github.com/Rizen1322/InstantReplay/releases/tag/$tag"
+# ---------- Коммит и тег ----------
+Step "4/6 Коммит и тег"
+Push-Location $root
+# Предупреждения git (например, о замене LF на CRLF) идут в stderr. При Stop
+# PowerShell 5.1 превращает их в ошибку и обрывает релиз посреди коммита.
+# Успех git здесь проверяется по $LASTEXITCODE.
+$ErrorActionPreference = 'Continue'
+try {
+    git add -- src/Aura/Aura.csproj
+    if ($LASTEXITCODE -ne 0) { Fail "Не удалось подготовить версию" }
+    git commit -q -m "Release $tag"
+    if ($LASTEXITCODE -ne 0) { Fail "Не удалось закоммитить версию; тег и релиз не созданы" }
+    # Версия уже в коммите: откат файла сделал бы дерево грязным относительно HEAD.
+    $script:versionPendingRestore = $false
+    git tag $tag
+    if ($LASTEXITCODE -ne 0) { Fail "Не удалось создать тег $tag" }
+    Write-Host "   Коммит и тег $tag созданы"
+
+    $ErrorActionPreference = 'Stop'
+    $record = Join-Path $verificationDir 'release.json'
+    Save-AuraReleaseState $record $root $repo $tag $assets $Notes
+    Assert-AuraRemote $root $repo
+    $ErrorActionPreference = 'Continue'
+    # ---------- Пуш ----------
+    Step "5/6 Отправка на GitHub"
+    git push origin HEAD:refs/heads/main
+    if ($LASTEXITCODE -ne 0) { Fail "git push не удался" }
+    git push origin "refs/tags/$tag"
+    if ($LASTEXITCODE -ne 0) { Fail "Не удалось отправить тег" }
+    Write-Host "   Код и тег отправлены"
+}
+finally { Pop-Location; $ErrorActionPreference = 'Stop' }
+
+Complete-AuraRelease $tag

@@ -304,7 +304,7 @@ public sealed class AssemblyTimeline : FrameworkElement
             SelectedAudioTrack = sound.Track; SelectedAudioEvent = sound.Event;
             SelectedAudioSeconds = Math.Clamp(sound.Start.TotalSeconds + point.X / _scale - sound.Position.TotalSeconds,
                 sound.Start.TotalSeconds, sound.End.TotalSeconds);
-            if (!_parts[sound.Owner].AudioLinked || sound.Path != _parts[sound.Owner].Path)
+            if (!_parts[sound.Owner].AudioLinked || !AssemblyAudio.BelongsTo(_parts[sound.Owner], _parts[sound.Owner].AudioEvents[sound.Event]))
             {
                 _audioGesture = sound; _audioTrim = _parts[sound.Owner].AudioEvents[sound.Event];
                 double audioLeft = sound.Position.TotalSeconds * _scale, audioRight = sound.Finish.TotalSeconds * _scale;
@@ -395,7 +395,7 @@ public sealed class AssemblyTimeline : FrameworkElement
             var s = _sounds[i];
             if (!s.Detached || s == excludeSound) continue;
             if (excludeRelinkedOfClip && excludeClip >= 0 && s.Owner == excludeClip && _parts[excludeClip].AudioLinked &&
-                string.Equals(s.Path, _parts[excludeClip].Path, StringComparison.OrdinalIgnoreCase)) continue;
+                AssemblyAudio.BelongsTo(_parts[excludeClip], _parts[excludeClip].AudioEvents[s.Event])) continue;
             targets.Add(s.Position.TotalSeconds);
             targets.Add(s.Finish.TotalSeconds);
         }

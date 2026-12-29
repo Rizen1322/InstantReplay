@@ -16,9 +16,10 @@ public sealed record ToastContent(
     Brush Tint,
     string? BusyTitle = null,
     string? Hint = null,
-    bool WantsThumbnail = false,
     string? ActionLabel = null,
-    Action? ActionCallback = null);
+    Action? ActionCallback = null,
+    string? ThumbnailPath = null,
+    long? SaveId = null);
 
 /// <summary>
 /// Окно уведомления поверх всех окон.
@@ -36,11 +37,8 @@ public partial class ToastWindow : Window
     private readonly Storyboard _spin;
     private DispatcherTimer? _expandTimer, _hideTimer;
 
-    // Что показать, когда капсула развернётся: приходит либо по событию
-    // «файл дописан», либо по страховочному таймеру, если события не будет.
     private ToastContent? _pending;
-    private double _pendingSeconds = 3.5;
-    private Func<ImageSource?>? _pendingThumb;
+    internal event Action<ToastContent>? Dismissed;
 
     public Action? CancelAction { get; init; }
     private Action? _actionCallback;
@@ -108,7 +106,7 @@ public partial class ToastWindow : Window
 
     /// <summary>Показать уведомление. Повторный вызов заменяет содержимое.</summary>
     public void ShowToast(ToastContent content, NotificationPosition position, double seconds,
-                          Func<ImageSource?>? thumbnailSource, double maxWaitSeconds = 10)
+                          double maxWaitSeconds = 10)
     {
         _expandTimer?.Stop();
         _hideTimer?.Stop();
@@ -125,6 +123,10 @@ public partial class ToastWindow : Window
         Fill(content, busy);
 
         bool wasVisible = IsVisible && Opacity > 0.5;
+        BeginAnimation(OpacityProperty, null);
+        CardScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        CardScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        if (wasVisible) Opacity = 1;
         if (!IsVisible)
         {
             Opacity = 0;
@@ -137,15 +139,12 @@ public partial class ToastWindow : Window
         if (!wasVisible) AppearAnimation();
 
         _pending = content;
-        _pendingSeconds = seconds;
-        _pendingThumb = thumbnailSource;
-
-        if (!busy)
-            Finish(content, seconds, thumbnailSource);
+        if (!busy) Finish(content, seconds);
         else if (CancelAction is null)
-            // Обычное сохранение имеет страховочный таймер. Уведомление с кнопкой
-            // отмены закрывает владелец операции в finally, сколько бы она ни шла.
-            _expandTimer = StartTimer(maxWaitSeconds, () => Finish(_pending!, seconds, thumbnailSource));
+            _expandTimer = StartTimer(maxWaitSeconds, () =>
+            {
+                if (ReferenceEquals(_pending, content) && IsVisible) Finish(content, seconds);
+            });
     }
 
     /// <summary>Снимок вёрстки в режиме --dev: содержимое без показа и анимаций.</summary>
@@ -162,23 +161,6 @@ public partial class ToastWindow : Window
     {
         if (!IsVisible) return;
         TitleText.Text = title;
-    }
-
-    /// <summary>Работа закончена: карточка показывает результат.</summary>
-    public void CompleteToast(string title, string subtitle, string? actionLabel = null, Action? actionCallback = null)
-    {
-        if (_pending is null || !IsVisible) return;
-        _expandTimer?.Stop();
-        _pending = _pending with
-        {
-            Title = title,
-            Subtitle = subtitle,
-            BusyTitle = null,
-            ActionLabel = actionLabel,
-            ActionCallback = actionCallback
-        };
-        Fill(_pending, busy: false);
-        Finish(_pending, _pendingSeconds, _pendingThumb);
     }
 
     private static SolidColorBrush Tint(ToastContent content) =>
@@ -228,19 +210,25 @@ public partial class ToastWindow : Window
     }
 
     /// <summary>Итог: кадр из записи вместо значка, полоска времени и таймер ухода.</summary>
-    private void Finish(ToastContent content, double seconds, Func<ImageSource?>? thumbnailSource)
+    private void Finish(ToastContent content, double seconds)
     {
         if (content.BusyTitle is not null) Fill(content with { BusyTitle = null }, busy: false);
 
-        if (content.WantsThumbnail && thumbnailSource?.Invoke() is { } image)
-            SetThumbnail(content, image);
 
         Life.Background = Tint(content);
         LifeTrack.BeginAnimation(OpacityProperty, new DoubleAnimation(1, TimeSpan.FromSeconds(0.2)));
         LifeScale.BeginAnimation(ScaleTransform.ScaleXProperty,
             new DoubleAnimation(1, 0, TimeSpan.FromSeconds(Math.Max(1, seconds))));
 
-        _hideTimer = StartTimer(Math.Max(1, seconds), HideToast);
+        _hideTimer = StartTimer(Math.Max(1, seconds), () =>
+        {
+            if (ReferenceEquals(_pending, content)) HideToast();
+        });
+    }
+
+    internal void SetSubtitle(ToastContent content, string detail)
+    {
+        if (IsVisible && ReferenceEquals(_pending, content)) SubText.Text = detail;
     }
 
     internal void SetThumbnail(ToastContent content, ImageSource image)
@@ -267,9 +255,17 @@ public partial class ToastWindow : Window
 
     public void HideToast()
     {
+        var content = _pending;
+        _expandTimer?.Stop();
         _hideTimer?.Stop();
         var fade = new DoubleAnimation(0, TimeSpan.FromSeconds(0.28)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
-        fade.Completed += (_, _) => { if (Opacity <= 0.01) Hide(); };
+        fade.Completed += (_, _) =>
+        {
+            if (content is null || !ReferenceEquals(_pending, content) || Opacity > 0.01) return;
+            _pending = null;
+            Hide();
+            Dismissed?.Invoke(content);
+        };
         BeginAnimation(OpacityProperty, fade);
         CardShift.BeginAnimation(TranslateTransform.YProperty,
             new DoubleAnimation(0, Card.VerticalAlignment == VerticalAlignment.Top ? -8 : 8, TimeSpan.FromSeconds(0.28)));

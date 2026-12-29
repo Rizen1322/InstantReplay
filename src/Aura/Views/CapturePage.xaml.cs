@@ -25,6 +25,12 @@ public partial class CapturePage : PageBase
     private bool _dirty;
     private List<VideoCodec> _supported = [VideoCodec.H264, VideoCodec.HEVC];
     private VideoCodec _selectedCodec;
+    private RecordingQualityTier? _quality;
+    private bool _syncBitrate;
+    private bool _manualBitrate;
+    private int _loadedLength;
+    private VideoBitDepth _loadedDepth;
+    private ListBoxItem? _profileResolution;
 
     public override string Title => Loc.Text("Видео", "Video");
 
@@ -57,23 +63,13 @@ public partial class CapturePage : PageBase
 
         // Подписка ПОСЛЕ разбора разметки: присвоение Minimum само поднимает
         // ValueChanged, а обработчик читает поля, которых в тот момент ещё нет.
+        Bitrate.Minimum = AppSettings.MinBitrateMbps;
+        Bitrate.Maximum = AppSettings.MaxBitrateMbps;
         Bitrate.ValueChanged += Bitrate_Changed;
 
         BuildPresets();
         BuildLengths();
-        // Курсор пишется на любой версии Windows: на «десятке» кадры берутся через
-        // Desktop Duplication, и раньше переключатель там был неактивен с подписью
-        // «не работает» — теперь приложение дорисовывает курсор само.
-        // При каждом возврате на страницу Loaded срабатывает заново: неприменённые
-        // правки при этом не трогаем.
-        Loaded += (_, _) => { if (!_dirty) LoadFromSettings(); };
-        // Узкое окно: панель справа уходит, список занимает всю ширину
-        SizeChanged += (_, _) =>
-        {
-            bool wide = ActualWidth >= 820;
-            AsideCol.Width = new GridLength(wide ? 300 : 0);
-            Aside.Visibility = wide ? Visibility.Visible : Visibility.Collapsed;
-        };
+        HideAsideWhenNarrow(AsideCol, Aside);
     }
 
     /// <summary>Неприменённые правки переживают уход в другой раздел.</summary>
@@ -98,7 +94,10 @@ public partial class CapturePage : PageBase
         UpdateMonitorFps();
     }
 
-    public override void ApplyPending() => Apply_Click(this, new RoutedEventArgs());
+    public override void ApplyPending()
+    {
+        if (Services.Settings.Update(CollectPending(), "video").Succeeded) AcceptPending();
+    }
 
     public override void RevertPending() => Revert_Click(this, new RoutedEventArgs());
 
@@ -230,36 +229,62 @@ public partial class CapturePage : PageBase
 
     private void LoadFromSettings()
     {
-        _loading = true;
         var s = Services.Settings.Current;
-        _selectedCodec = s.Codec;
-
-        Select(ResolutionSeg, s.VerticalResolution.ToString());
-        SetFps(s.Fps);
-        Bitrate.Value = s.BitrateMbps;
-        ShowBitrate();
-        SelectBitrateMode(s.BitrateMode);
-
-        try { (_vendor, _supported) = HardwareEncoders.ProbeSupport(); } catch { }
+        try { (_vendor, _supported) = HardwareEncoders.ProbeSupport(); }
+        catch (Exception ex) { Core.Logging.Log.Warn("Video", $"Не удалось получить список кодеков: {ex.Message}"); }
         if (_supported.Count == 0) _supported = [VideoCodec.H264, VideoCodec.HEVC];
-        BuildCodecs();
-
-        CustomLength.Text = s.ReplayLengthSeconds.ToString();
-        HighlightLength(s.ReplayLengthSeconds);
-        ShowRam();
-        ShowBitrate();   // вес повтора считается от длины буфера — она задана только сейчас
-
-        DiskBufferSwitch.IsChecked = s.ReplayBufferOnDisk;
-        ShowRam();
-        FillMonitors(s);
-        UpdateMonitorFps();
-        CursorSwitch.IsChecked = s.RecordCursor;
-        TenBitSwitch.IsChecked = s.BitDepth != VideoBitDepth.Eight;
-        UpdateTenBitRow();
-
-        HighlightPreset();
-        _loading = false;
+        LoadVideoValues(s);
+        _loading = true;
+        try
+        {
+            BuildCodecs();
+            FillMonitors(s);
+            UpdateMonitorFps();
+        }
+        finally { _loading = false; }
         SetDirty(false);
+    }
+
+    internal void LoadVideoValues(AppSettings s)
+    {
+        _loading = true;
+        try
+        {
+            _selectedCodec = s.Codec;
+            _quality = RecordingQualityPolicy.SelectedTier(s);
+            _manualBitrate = s.ManualBitrate;
+            _loadedLength = s.ReplayLengthSeconds;
+            _loadedDepth = s.BitDepth;
+            SelectResolution(s.VerticalResolution);
+            SetFps(s.Fps);
+            Bitrate.Value = s.BitrateMbps;
+            SelectBitrateMode(s.BitrateMode);
+            CustomLength.Text = s.ReplayLengthSeconds.ToString();
+            DiskBufferSwitch.IsChecked = s.ReplayBufferOnDisk;
+            CursorSwitch.IsChecked = s.RecordCursor;
+            TenBitSwitch.IsChecked = s.BitDepth != VideoBitDepth.Eight;
+            UpdateTenBitRow();
+            HighlightLength(s.ReplayLengthSeconds);
+            HighlightPreset();
+            ShowRam();
+            ShowBitrate();
+        }
+        finally { _loading = false; }
+    }
+
+    private void SelectResolution(int height)
+    {
+        if (_profileResolution is not null) ResolutionSeg.Items.Remove(_profileResolution);
+        _profileResolution = null;
+        string tag = height.ToString();
+        var standard = ResolutionSeg.Items.Cast<ListBoxItem>().FirstOrDefault(item => (string)item.Tag == tag);
+        if (standard is not null) ResolutionSeg.SelectedItem = standard;
+        else
+        {
+            _profileResolution = new ListBoxItem { Tag = tag, Content = $"{height}p" };
+            ResolutionSeg.Items.Add(_profileResolution);
+            ResolutionSeg.SelectedItem = _profileResolution;
+        }
     }
 
     private void FillMonitors(AppSettings s)
@@ -274,7 +299,7 @@ public partial class CapturePage : PageBase
                     Tag = monitor
                 });
         }
-        catch { }
+        catch (Exception ex) { Core.Logging.Log.Warn("Video", $"Не удалось получить список мониторов: {ex.Message}"); }
         if (Monitor.Items.Count == 0) Monitor.Items.Add(new ComboBoxItem { Content = Loc.Text("Мониторы недоступны", "No displays available") });
         Monitor.SelectedIndex = -1;
         foreach (ComboBoxItem item in Monitor.Items)
@@ -289,31 +314,45 @@ public partial class CapturePage : PageBase
         }
     }
 
-    private void Apply_Click(object sender, RoutedEventArgs e)
+    internal Action<AppSettings> CollectPending()
     {
-        CustomFps_Commit(this, e);
-        int replayLength = ParseLength();
-        Services.Settings.Update(s =>
+        CustomFps_Commit(this, new RoutedEventArgs());
+        int replayLength = RequestedLength();
+        int height = SelectedHeight(), fps = _fps, bitrate = (int)Bitrate.Value;
+        bool manual = _manualBitrate;
+        var mode = SelectedBitrateMode();
+        var codec = _selectedCodec;
+        bool disk = DiskBufferSwitch.IsChecked == true;
+        bool cursor = CursorSwitch.IsChecked == true;
+        var bitDepth = TenBitSwitch.IsChecked != true ? VideoBitDepth.Eight :
+            _loadedDepth == VideoBitDepth.Ten ? VideoBitDepth.Ten : VideoBitDepth.Auto;
+        var monitor = (Monitor.SelectedItem as ComboBoxItem)?.Tag as MonitorDescription;
+        return s =>
         {
-            s.VerticalResolution = int.Parse((string)((ListBoxItem)ResolutionSeg.SelectedItem).Tag);
-            s.Fps = _fps;
-            s.BitrateMbps = (int)Bitrate.Value;
-            s.BitrateMode = SelectedBitrateMode();
-            s.Codec = _selectedCodec;
+            s.VerticalResolution = height;
+            s.Fps = fps;
+            s.BitrateMbps = bitrate;
+            s.ManualBitrate = manual;
+            s.BitrateMode = mode;
+            s.Codec = codec;
             s.ReplayLengthSeconds = replayLength;
-            s.ReplayBufferOnDisk = DiskBufferSwitch.IsChecked == true;
-            s.RecordCursor = CursorSwitch.IsChecked == true;
-            // Auto, а не Ten: там, где десять бит не поддержаны, запись обязана
-            // молча остаться восьмибитной, а не падать в ошибку.
-            s.BitDepth = TenBitSwitch.IsChecked == true ? VideoBitDepth.Auto : VideoBitDepth.Eight;
-            if (Monitor.SelectedItem is ComboBoxItem { Tag: MonitorDescription monitor } && !string.IsNullOrEmpty(monitor.DeviceId))
+            s.ReplayBufferOnDisk = disk;
+            s.RecordCursor = cursor;
+            s.BitDepth = bitDepth;
+            if (monitor is not null && !string.IsNullOrEmpty(monitor.DeviceId))
             {
                 s.MonitorIndex = monitor.Index;
                 s.MonitorDeviceId = monitor.DeviceId;
             }
-        }, "video");
-        CustomLength.Text = Services.Settings.Current.ReplayLengthSeconds.ToString();
-        HighlightLength(Services.Settings.Current.ReplayLengthSeconds);
+        };
+    }
+
+    internal void AcceptPending()
+    {
+        _loadedDepth = Services.Settings.Current.BitDepth;
+        _loadedLength = Services.Settings.Current.ReplayLengthSeconds;
+        CustomLength.Text = _loadedLength.ToString();
+        HighlightLength(_loadedLength);
         SetDirty(false);
     }
 
@@ -339,8 +378,7 @@ public partial class CapturePage : PageBase
         if (_loading) return;
         // Разрешение или частота изменились — держимся того же УРОВНЯ качества,
         // а не числа: 30 Мбит/с это «высокое» для 1080p и «лёгкое» для 4K.
-        if (QualityForCurrent() is RecordingQualityTier quality)
-            Bitrate.Value = BitrateFor(quality, SelectedHeight(), _fps, CurrentCodec());
+        if (sender == ResolutionSeg) ApplyQualityTier();
         HighlightPreset();
         ShowRam();
         SetDirty(true);
@@ -377,6 +415,11 @@ public partial class CapturePage : PageBase
     {
         ShowBitrate();
         if (_loading) return;
+        if (!_syncBitrate)
+        {
+            _quality = null;
+            _manualBitrate = true;
+        }
         HighlightPreset();
         ShowRam();
         SetDirty(true);
@@ -397,6 +440,8 @@ public partial class CapturePage : PageBase
         _loading = true;
         Select(ResolutionSeg, preset.Height.ToString());
         SetFps(preset.Fps);
+        _quality = RecordingQualityTier.Normal;
+        _manualBitrate = false;
         Bitrate.Value = BitrateFor(
             RecordingQualityTier.Normal,
             preset.Height,
@@ -435,7 +480,7 @@ public partial class CapturePage : PageBase
 
     private void CustomLength_Commit(object sender, RoutedEventArgs e)
     {
-        int seconds = ParseLength();
+        int seconds = RequestedLength();
         CustomLength.Text = seconds.ToString();
         HighlightLength(seconds);
         ShowRam();
@@ -453,11 +498,16 @@ public partial class CapturePage : PageBase
 
     // ---------------- Вспомогательное ----------------
 
+    // У движка есть отдельный фактический предел длительности при текущем
+    // битрейте. Не затираем выбранную ранее длину при изменении другого поля.
+    private int RequestedLength() =>
+        int.TryParse(CustomLength.Text, out int seconds) && seconds == _loadedLength ? seconds : ParseLength();
+
     private int ParseLength()
     {
         if (!int.TryParse(CustomLength.Text, out int seconds)) seconds = 180;
         int bitrate = Math.Max(1, (int)Bitrate.Value) * 1_000_000;
-        int supported = Math.Min(1800, ReplayVideoBuffer.MaximumDurationSeconds(bitrate, DiskBuffer));
+        int supported = ReplayMemoryPlan.From(Services.Settings.Current).MaximumSeconds(bitrate, DiskBuffer);
         return Math.Clamp(seconds, 5, supported);
     }
 
@@ -526,16 +576,14 @@ public partial class CapturePage : PageBase
     private static int BitrateFor(RecordingQualityTier quality, int height, int fps, VideoCodec codec) =>
         RecordingQualityPolicy.BitrateMbps(quality, height, fps, codec);
 
-    /// <summary>Границы ползунка. Совпадают с Minimum/Maximum в разметке.</summary>
     private VideoCodec CurrentCodec() => _selectedCodec;
 
-    /// <summary>Какому уровню соответствует текущий битрейт; null — ни одному.</summary>
-    private RecordingQualityTier? QualityForCurrent()
+    private void ApplyQualityTier()
     {
-        int height = SelectedHeight(), fps = _fps, value = (int)Bitrate.Value;
-        foreach (RecordingQualityTier quality in Enum.GetValues<RecordingQualityTier>())
-            if (BitrateFor(quality, height, fps, CurrentCodec()) == value) return quality;
-        return null;
+        if (_quality is not { } tier) return;
+        _syncBitrate = true;
+        try { Bitrate.Value = BitrateFor(tier, SelectedHeight(), _fps, CurrentCodec()); }
+        finally { _syncBitrate = false; }
     }
 
     private int SelectedHeight() =>
@@ -558,10 +606,8 @@ public partial class CapturePage : PageBase
 
     private void ChangeFps(int value, bool typing = false)
     {
-        var quality = QualityForCurrent();
         SetFps(value, typing);
-        if (quality.HasValue)
-            Bitrate.Value = BitrateFor(quality.Value, SelectedHeight(), _fps, CurrentCodec());
+        ApplyQualityTier();
         HighlightPreset();
         ShowRam();
         SetDirty(true);
@@ -613,7 +659,7 @@ public partial class CapturePage : PageBase
         double clipMb = value * 0.125 * seconds * factor;
         KvMinute.Text = (Loc.English ? $"{prefix} {value * 0.125 * 60 * factor:0} MB" : $"{prefix} {value * 0.125 * 60 * factor:0} МБ");
         KvClip.Text = clipMb >= 1024 ? (Loc.English ? $"{prefix} {clipMb / 1024:0.#} GB" : $"{prefix} {clipMb / 1024:0.#} ГБ") : (Loc.English ? $"{prefix} {clipMb:0} MB" : $"{prefix} {clipMb:0} МБ");
-        KvEncoder.Text = EncoderName();
+        KvEncoder.Text = Loc.Text("Оценка · ", "Estimate · ") + EncoderName();
         ShowBitrateMode();   // фактический режим зависит и от кодека
 
     }
@@ -644,7 +690,9 @@ public partial class CapturePage : PageBase
         long bitrate = Math.Max(1, (int)Bitrate.Value) * 1_000_000L;
         bool disk = DiskBuffer;
         long bytes = ReplayVideoBuffer.AllocatedCapacityBytes(bitrate, seconds, disk);
-        int supported = Math.Min(1800, ReplayVideoBuffer.MaximumDurationSeconds(bitrate, disk));
+        var memory = ReplayMemoryPlan.From(Services.Settings.Current);
+        int supported = memory.MaximumSeconds(bitrate, disk);
+        if (!disk) bytes += memory.AudioBytes(seconds, includeSnapshot: false);
         string size = bytes >= 1L << 30 ? (Loc.English ? $"{bytes / (double)(1L << 30):0.#} GB" : $"{bytes / (double)(1L << 30):0.#} ГБ") : (Loc.English ? $"{bytes / (1024 * 1024)} MB" : $"{bytes / (1024 * 1024)} МБ");
         EstBig.Text = size;
         EstWhere.Text = disk ? Loc.Text("на диске", "on disk") : Loc.Text("в памяти", "in memory");

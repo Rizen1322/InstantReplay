@@ -6,7 +6,6 @@ namespace Aura.Core.Capture;
 /// <summary>Снимает системный курсор и переводит его в координаты client texture.</summary>
 internal sealed class WindowCursorSampler
 {
-    private readonly GameCaptureTarget _target;
     private readonly object _sync = new();
     private nint _cursorHandle;
     private DdaCursorShape? _shape;
@@ -18,7 +17,6 @@ internal sealed class WindowCursorSampler
 
     public WindowCursorSampler(in GameCaptureTarget target)
     {
-        _target = target;
         Reset(target.Revision);
     }
 
@@ -38,35 +36,25 @@ internal sealed class WindowCursorSampler
         }
     }
 
-    public CaptureCursorUpdate Sample(bool enabled)
+    public CaptureCursorUpdate Sample(bool enabled, in GameHook.GameHookFrameSnapshot frame)
     {
         lock (_sync)
         {
             bool reset = _resetPending;
             _resetPending = false;
-            if (!enabled) return Hidden(hasPosition: false, reset);
-
-            var info = new NativeMethods.CURSORINFO
-            {
-                cbSize = Marshal.SizeOf<NativeMethods.CURSORINFO>()
-            };
-            if (!NativeMethods.GetCursorInfo(ref info)) return Hidden(hasPosition: false, reset);
-
-            bool showing = (info.flags & NativeMethods.CURSOR_SHOWING) != 0;
-            bool inside = WindowCursorPolicy.IsInsideTarget(
-                info.ptScreenPos.X,
-                info.ptScreenPos.Y,
-                _target.ClientBounds);
-            if (!showing || !inside) return Hidden(hasPosition: true, reset);
+            // Видимость, HCURSOR и координаты относительно клиентской области
+            // принадлежат именно этому кадру. Окно после чтения PBO могло сдвинуться.
+            if (!enabled || !frame.CursorInsideClient) return Hidden(hasPosition: true, reset);
+            nint handle = unchecked((nint)(int)frame.CursorHandle);
 
             bool refresh = WindowCursorPolicy.ShouldRefreshShape(
                 _cursorHandle,
-                info.hCursor,
+                handle,
                 _shape is not null);
             if (refresh)
             {
                 if (!TryReadShape(
-                        info.hCursor,
+                        handle,
                         out DdaCursorShape? shape,
                         out int hotspotX,
                         out int hotspotY))
@@ -77,19 +65,17 @@ internal sealed class WindowCursorSampler
                     return Hidden(hasPosition: true, reset: true);
                 }
 
-                _cursorHandle = info.hCursor;
+                _cursorHandle = handle;
                 _shape = shape;
                 _hotspotX = hotspotX;
                 _hotspotY = hotspotY;
             }
 
             CursorDrawPosition position = WindowCursorPolicy.MapPosition(
-                info.ptScreenPos.X,
-                info.ptScreenPos.Y,
-                _target.ClientBounds.X,
-                _target.ClientBounds.Y,
+                frame.CursorClientX, frame.CursorClientY, 0, 0,
                 _hotspotX,
                 _hotspotY);
+
             return new CaptureCursorUpdate(
                 CaptureCursorMode.Separate,
                 HasPosition: true,

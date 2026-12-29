@@ -10,14 +10,13 @@
 /// опускает громкость ровно настолько, чтобы пик прошёл, потом так же плавно
 /// возвращает её. Жёсткое ограничение осталось только последней страховкой.
 ///
-/// Задержка лимитера одинакова для всех дорожек и сдвигает их одинаково — на
-/// 96 сэмплов. Это 2 мс, меньше одного кадра видео, поправка не нужна.
+/// Общая задержка в 96 кадров PCM (2 мс при 48 кГц) учтена в PTS микшера.
+/// При сведении файла начальная задержка отбрасывается, хвост дочитывается.
 /// </summary>
 public sealed class Limiter
 {
-    // −1 дБFS. AAC при восстановлении волны даёт выбросы выше исходных пиков, и
-    // пик у самых −0.3 дБ после кодирования уходил за 0 и хрипел. AES TD1008 и
-    // площадки (Spotify, YouTube) советуют −1 дБ перед lossy-кодеком.
+    // Потолок отсчётов PCM около −1 дБFS. У восстановленной после AAC волны
+    // пики могут отличаться, это не ограничение межотсчётных пиков.
     private const float Threshold = 0.891f;
     public const int LookaheadFrames = 96;      // 2 мс при 48 кГц
 
@@ -25,7 +24,6 @@ public sealed class Limiter
     private readonly float[] _delay;            // кольцо задержки, чередование каналов
     private int _delayPos;
     private readonly float[] _required = new float[LookaheadFrames]; // нужное усиление по кадрам окна
-    private int _requiredPos;
     private float _target = 1f; // минимум по текущему окну
     private float _gain = 1f;
     private readonly float _attack;
@@ -36,8 +34,10 @@ public sealed class Limiter
 
     public Limiter(int channels, int sampleRate = AudioTimeline.Rate)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(channels);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
         _channels = channels;
-        _delay = new float[LookaheadFrames * channels];
+        _delay = new float[checked(LookaheadFrames * channels)];
         Array.Fill(_required, 1f);
         _attack = 1f - MathF.Exp(-4f / LookaheadFrames);          // успевает за окно просмотра
         _release = 1f - MathF.Exp(-1f / (0.150f * sampleRate));   // 150 мс
@@ -52,13 +52,14 @@ public sealed class Limiter
             float peak = 0;
             for (int c = 0; c < _channels; c++)
             {
-                float a = MathF.Abs(samples[at + c]);
+                ref float sample = ref samples[at + c];
+                if (!float.IsFinite(sample)) sample = 0;
+                float a = MathF.Abs(sample);
                 if (a > peak) peak = a;
             }
-            float outgoing = _required[_requiredPos];
+            float outgoing = _required[_delayPos];
             float incoming = peak > Threshold ? Threshold / peak : 1f;
-            _required[_requiredPos] = incoming;
-            _requiredPos = (_requiredPos + 1) % LookaheadFrames;
+            _required[_delayPos] = incoming;
 
             // Полный проход нужен, только когда из окна уходит прежний минимум
             // и новый сэмпл не заменяет его таким же или более сильным снижением.
@@ -71,6 +72,9 @@ public sealed class Limiter
             }
 
             _gain += (_target - _gain) * (_target < _gain ? _attack : _release);
+            // Выходящий кадр уже покинул скользящее окно. Если за время атаки
+            // усиление не успело снизиться, опускаем его для обоих каналов сразу.
+            _gain = Math.Min(_gain, outgoing);
             if (_gain < MinGain) MinGain = _gain;
 
             int slot = _delayPos * _channels;
@@ -78,8 +82,7 @@ public sealed class Limiter
             {
                 float delayed = _delay[slot + c];
                 _delay[slot + c] = samples[at + c];
-                float y = delayed * _gain;
-                samples[at + c] = y > 1f ? 1f : y < -1f ? -1f : y;
+                samples[at + c] = Math.Clamp(delayed * _gain, -Threshold, Threshold);
             }
             _delayPos = (_delayPos + 1) % LookaheadFrames;
         }

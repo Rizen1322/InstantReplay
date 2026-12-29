@@ -31,7 +31,7 @@ public static class HotkeyConflicts
         new(HotkeyAction.Screenshot, Loc.Text("Скриншот экрана", "Capture screen"), s.HotkeyScreenshot),
         new(HotkeyAction.ScreenshotRegion, Loc.Text("Скриншот области", "Capture region"), s.HotkeyScreenshotRegion),
         new(HotkeyAction.OpenFolder, Loc.Text("Открыть папку записей", "Open recordings folder"), s.HotkeyOpenFolder),
-        new(HotkeyAction.PushToTalk, Loc.Text("Микрофон, пока держишь", "Push to talk"), s.HotkeyPushToTalk),
+        new(HotkeyAction.PushToTalk, Loc.Text("Микрофон, пока держишь", "Push to talk"), s.HotkeyPushToTalk ?? ""),
     ];
 
     /// <summary>
@@ -69,6 +69,48 @@ public static class HotkeyConflicts
         if (key.Length == 0) return null;
         return Bindings(s).FirstOrDefault(b =>
             b.Action != action && HotkeyParser.Normalize(b.Combo).Equals(key, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Проверяем до изменения настроек. Отмена не меняет ни одну привязку.</summary>
+    public static Action<AppSettings>? PrepareAssignment(AppSettings settings, HotkeyAction action,
+        string combo, Func<string, bool> confirm)
+    {
+        string key = HotkeyParser.Normalize(combo);
+        if (key.Length == 0 && combo.Length != 0) return null;
+        var occupied = Bindings(settings).Where(b => b.Action != action && key.Length != 0 &&
+            HotkeyParser.Normalize(b.Combo).Equals(key, StringComparison.OrdinalIgnoreCase)).ToArray();
+        var warnings = new List<string>();
+        if (action != HotkeyAction.PushToTalk && Risk(key) is { } risk) warnings.Add(risk);
+        if (occupied.Length > 0)
+            warnings.Add(Loc.Text("Сочетание будет снято с действий ", "This shortcut will be removed from ") +
+                string.Join(", ", occupied.Select(b => b.Title)) + ".");
+        if (occupied.Any(b => b.Action == HotkeyAction.PushToTalk) ||
+            (action == HotkeyAction.PushToTalk && key.Length == 0 && settings.HasPushToTalk))
+            warnings.Add(Loc.Text("Если микрофон включён, голос будет записываться без удержания клавиши.",
+                "When the microphone is enabled, your voice will be recorded without holding a key."));
+        if (warnings.Count != 0 && !confirm(string.Join("\n\n", warnings))) return null;
+        return s =>
+        {
+            foreach (var binding in occupied) Assign(s, binding.Action, "");
+            Assign(s, action, key);
+        };
+    }
+
+    private static void Assign(AppSettings s, HotkeyAction action, string combo)
+    {
+        switch (action)
+        {
+            case HotkeyAction.SaveReplay: s.HotkeySaveReplay = combo; break;
+            case HotkeyAction.SaveLast30: s.HotkeySaveLast30 = combo; break;
+            case HotkeyAction.ToggleInstantReplay: s.HotkeyToggleInstantReplay = combo; break;
+            case HotkeyAction.StartRecording: s.HotkeyStartRecording = combo; break;
+            case HotkeyAction.StopRecording: s.HotkeyStopRecording = combo; break;
+            case HotkeyAction.Screenshot: s.HotkeyScreenshot = combo; break;
+            case HotkeyAction.ScreenshotRegion: s.HotkeyScreenshotRegion = combo; break;
+            case HotkeyAction.OpenFolder: s.HotkeyOpenFolder = combo; break;
+            case HotkeyAction.PushToTalk: s.HotkeyPushToTalk = combo; break;
+            default: throw new ArgumentOutOfRangeException(nameof(action));
+        }
     }
 
     /// <summary>

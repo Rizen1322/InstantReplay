@@ -5,6 +5,7 @@ using System.Windows.Input;
 using System.Windows.Controls;
 using Aura.Core.Library;
 using Aura.Core.Logging;
+using Aura.Core.Storage;
 
 namespace Aura.Views;
 
@@ -30,6 +31,11 @@ public static class ClipCommands
     public static ICommand ExportGif { get; } = new ClipAction(ExportGifAsync, item => !item.IsScreenshot && !item.IsGif);
     public static ICommand Protect { get; } = new ClipAction(item =>
     {
+        if (item.NeedsProtectionConfirmation && !Dialogs.Ask(
+                Loc.Text("Подтвердить защиту?", "Confirm protection?"),
+                Loc.Text("Не удалось однозначно определить исходный файл. Привязать защиту к этой записи?",
+                    "The original file could not be identified. Associate protection with this recording?"),
+                Loc.Text("Привязать", "Associate"))) return;
         try { item.ToggleProtection(); ProtectionChanged?.Invoke(); }
         catch (Exception ex) { Dialogs.Say(Loc.Text("Не удалось изменить защиту", "Could not change protection"), ex.Message); }
     });
@@ -48,11 +54,13 @@ public static class ClipCommands
     });
 
     /// <summary>Пережать под лимит вложения. Скриншоты и GIF и так лёгкие.</summary>
-    public static ICommand Compress { get; } = new ClipAction(CompressAsync, item => !item.IsScreenshot && !item.IsGif);
+    public static ICommand Compress { get; } = CreateCompressionCommand(TryCopyFileQuietly);
+
+    internal static ICommand CreateCompressionCommand(Func<string, bool> copyFile) =>
+        new ClipAction(item => CompressAsync(item, copyFile), item => !item.IsScreenshot && !item.IsGif);
 
     /// <summary>
-    /// Сделать запись обычным MP4 для Vegas и других строгих редакторов. Данные не
-    /// перекодируются: дописывается оглавление, это доли секунды.
+    /// Создать отдельную копию для Vegas без перекодирования.
     /// </summary>
     public static ICommand MakeCompatible { get; } = new ClipAction(MakeCompatibleAsync, item => !item.IsScreenshot && !item.IsGif);
 
@@ -85,19 +93,29 @@ public static class ClipCommands
     public static event Action<string>? ClipAdded;
 
     /// <summary>Сообщить страницам, что в папке записей что-то поменялось.</summary>
-    public static void NotifyLibraryChanged() => LibraryChanged?.Invoke();
+    public static void NotifyLibraryChanged() =>
+        Core.Observers.Notify("Library", LibraryChanged, static send => send());
 
     /// <summary>Сообщить страницам про один новый файл.</summary>
     public static void NotifyClipAdded(string path)
     {
-        if (Core.Storage.ClipIndex.IsLibraryFile(path)) ClipAdded?.Invoke(path);
+        if (Core.Storage.ClipIndex.IsLibraryFile(path))
+            Core.Observers.Notify("Library", ClipAdded, send => send(path));
+    }
+
+    // Файл уже опубликован. Сбой индекса, плагина или всплывающего уведомления
+    // не должен маскировать успешный экспорт и мешать остальным подписчикам.
+    private static void AfterSave(string action, Action notify)
+    {
+        try { notify(); }
+        catch (Exception ex) { Log.Warn("Library", $"{action} после сохранения: {ex}"); }
     }
 
     internal static void RegisterSavedVideo(string path)
     {
         string relative = Path.GetRelativePath(Services.Settings.Current.SaveRootPath, Path.GetFullPath(path));
         if (Path.IsPathRooted(relative) || relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar)) return;
-        Services.Storage.RegisterSaved(path);
+        AfterSave("Индекс", () => Services.Storage.RegisterSaved(path));
         NotifyClipAdded(path);
     }
 
@@ -150,7 +168,7 @@ public static class ClipCommands
         public void Execute(object? parameter)
         {
             if (parameter is IReadOnlyList<ClipItem> items && items.Count > 0)
-                AfterMenuCloses(() => action(items));
+                AfterMenuCloses(() => action(items.DistinctBy(i => i.FullPath, StringComparer.OrdinalIgnoreCase).ToArray()));
         }
     }
 
@@ -266,27 +284,32 @@ public static class ClipCommands
 
         name = name.Trim();
         if (name.Length == 0 || name == item.Title) return;
-        if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        string extension = Path.GetExtension(item.FullPath);
+        if (!FileNaming.IsValidStem(name, extension))
         {
-            Dialogs.Say(Loc.Text("Недопустимое имя", "Invalid name"), Loc.Text("В имени файла есть символы, которые Windows не разрешает.", "The file name contains characters that Windows does not allow."));
+            bool temporary = extension.Equals(".mp4", StringComparison.OrdinalIgnoreCase) && FileNaming.IsWorkingMp4Stem(name);
+            Dialogs.Say(Loc.Text("Недопустимое имя", "Invalid name"), temporary
+                ? Loc.Text("Имена с окончанием .part или .cut с номером зарезервированы для временных файлов.",
+                           "Names ending in .part or .cut followed by digits are reserved for temporary files.")
+                : Loc.Text("Проверьте длину имени, запрещённые символы и зарезервированные имена Windows.",
+                           "Check the name length, invalid characters and reserved Windows names."));
             return;
         }
 
-        string target = Path.Combine(Path.GetDirectoryName(item.FullPath)!, name + Path.GetExtension(item.FullPath));
+        string target = Path.Combine(Path.GetDirectoryName(item.FullPath)!, name + extension);
         try
         {
-            if (File.Exists(target))
+            if (FileNaming.IsTaken(target))
             {
                 Dialogs.Say(Loc.Text("Файл уже есть", "File already exists"), Loc.Text("В этой папке уже лежит файл с таким именем.", "This folder already contains a file with that name."));
                 return;
             }
-            bool protect = item.IsProtected;
-            if (protect) ClipItem.Protected.Set(target, true);
-            await Task.Run(() => File.Move(item.FullPath, target));
-            if (protect) ClipItem.Protected.Set(item.FullPath, false);
+            using var saving = App.Installation.TryBeginWrite();
+            if (saving is null) return;
+            await Task.Run(() => ClipItem.Protected.Rename(item.FullPath, target));
             ClipThumbnails.Forget(item);                 // ключ кэша построен на старом пути
             Services.Storage.Rename(item.FullPath, target);
-            LibraryChanged?.Invoke();
+            NotifyLibraryChanged();
         }
         catch (Exception ex) { Dialogs.Say(Loc.Text("Не удалось переименовать", "Could not rename"), ex.Message); }
     }
@@ -300,9 +323,9 @@ public static class ClipCommands
     /// длительности и при нехватке опускает разрешение — 1440p на 400 кбит/с
     /// выглядит хуже, чем 720p на тех же килобитах.
     /// </summary>
-    private static async void CompressAsync(ClipItem item)
+    private static async void CompressAsync(ClipItem item, Func<string, bool> copyFile)
     {
-        try { await CompressPathAsync(item.FullPath, item.Duration); }
+        try { await CompressPathAsync(item.FullPath, item.Duration, copyFile); }
         catch (Exception ex)
         {
             Log.Error("Library", ex);
@@ -311,9 +334,9 @@ public static class ClipCommands
     }
 
     /// <summary>Пережать файл по пути под лимит вложения и сразу скопировать результат в буфер обмена.</summary>
-    public static void CompressPath(string path) => _ = CompressPathAsync(path, null);
+    public static void CompressPath(string path) => _ = CompressPathAsync(path, null, TryCopyFileQuietly);
 
-    private static async Task CompressPathAsync(string path, TimeSpan? knownDuration)
+    private static async Task CompressPathAsync(string path, TimeSpan? knownDuration, Func<string, bool> copyFile)
     {
         if (_compression is { } active)
         {
@@ -341,12 +364,14 @@ public static class ClipCommands
         Aura.Notifications.ToastWindow? toast = null;
         try
         {
+            using var saving = App.Installation.TryBeginWrite();
+            if (saving is null) return;
             toast = Services.Notifications.ShowCompression((Loc.English ? $"Compressing to {limit} MB…" : $"Сжимаю до {limit} МБ…"), cancellation.Cancel);
             string output = await Core.Tools.Ffmpeg.CompressAsync(ffmpeg, path, duration.Value, limit, cancellation.Token);
-            Services.Storage.RegisterSaved(output);
-            Services.Plugins.Publish(new(PluginSdk.EventKind.Compressed, output));
-            Services.Notifications.ShowExport(output, copied: TryCopyFileQuietly(output));
-            LibraryChanged?.Invoke();
+            AfterSave("Индекс", () => Services.Storage.RegisterSaved(output));
+            AfterSave("Плагины", () => Services.Plugins.Publish(new(PluginSdk.EventKind.Compressed, output)));
+            AfterSave("Уведомление", () => Services.Notifications.ShowExport(output, copied: copyFile(output)));
+            NotifyLibraryChanged();
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
@@ -404,6 +429,8 @@ public static class ClipCommands
         Aura.Notifications.ToastWindow? toast = null;
         try
         {
+            using var saving = App.Installation.TryBeginWrite();
+            if (saving is null) return;
             if (ffmpeg is null || !Core.Tools.Ffmpeg.SupportsGif(ffmpeg))
             {
                 toast = Services.Notifications.ShowCompression(Loc.Text("Скачиваю FFmpeg…", "Downloading FFmpeg…"), cancellation.Cancel);
@@ -418,14 +445,15 @@ public static class ClipCommands
             }
 
             string output = await Core.Tools.Ffmpeg.ExportGifAsync(ffmpeg, item.FullPath, duration.Value, ct: cancellation.Token);
-            long size = new FileInfo(output).Length;
-            Services.Storage.RegisterSaved(output);
-            bool copied = TryCopyFileQuietly(output);
-            string detail = copied
-                ? (Loc.English ? $"{Core.Storage.ByteSize.Format(size)} · copied to clipboard" : $"{Core.Storage.ByteSize.Format(size)} · скопировано в буфер")
-                : Core.Storage.ByteSize.Format(size);
-            Services.Notifications.Show(Core.Notifications.NotificationKind.Saved, Loc.Text("GIF готов", "GIF ready"), detail);
-            Services.Plugins.Publish(new(PluginSdk.EventKind.GifSaved, output));
+            AfterSave("Индекс", () => Services.Storage.RegisterSaved(output));
+            AfterSave("Уведомление", () =>
+            {
+                string detail = ByteSize.Format(new FileInfo(output).Length);
+                if (TryCopyFileQuietly(output))
+                    detail += Loc.Text(" · скопировано в буфер", " · copied to clipboard");
+                Services.Notifications.Show(Core.Notifications.NotificationKind.Saved, Loc.Text("GIF готов", "GIF ready"), detail);
+            });
+            AfterSave("Плагины", () => Services.Plugins.Publish(new(PluginSdk.EventKind.GifSaved, output)));
             NotifyClipAdded(output);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -475,6 +503,8 @@ public static class ClipCommands
         {
             toast = Services.Notifications.ShowCompression(Loc.Text("Скачиваю FFmpeg…", "Downloading FFmpeg…"), cancellation.Cancel);
             var progress = new Progress<string>(text => toast?.UpdateBusyTitle(text));
+            using var saving = App.Installation.TryBeginWrite();
+            if (saving is null) return null;
             string installed = await Core.Tools.FfmpegInstaller.InstallAsync(progress, cancellation.Token);
             Services.Settings.Update(s => s.FfmpegPath = installed, "tools");
             return installed;
@@ -501,21 +531,24 @@ public static class ClipCommands
     {
         try
         {
-            bool converted = await Task.Run(() =>
-                Core.Saving.Mp4.Mp4Defragment.IsFragmented(item.FullPath) &&
-                Core.Saving.Mp4.Mp4Defragment.ConvertFile(item.FullPath));
-            if (converted)
+            string output = FileNaming.NextAvailablePath(Path.ChangeExtension(item.FullPath, ".mp4"), suffix: " (Vegas)");
+            bool converted;
+            using (var saving = App.Installation.TryBeginWrite())
             {
-                Log.Info("Library", $"Сделан обычный MP4: {item.FileName}");
-                Services.Notifications.Show(Core.Notifications.NotificationKind.Info,
-                                            Loc.Text("Готово: файл откроется в Vegas", "Ready to open in Vegas"), item.FileName);
+                if (saving is null) return;
+                converted = await Task.Run(() => Core.Saving.Mp4.Mp4Defragment.ConvertCopy(item.FullPath, output));
             }
-            else
-                Dialogs.Say(Loc.Text("Уже совместим", "Already compatible"), Loc.Text("Этот файл и так обычный MP4: его откроет любой редактор.", "This is a standard MP4 file. You can open it in any editor."));
-        }
-        catch (IOException ex)
-        {
-            Dialogs.Say(Loc.Text("Файл занят", "File in use"), (Loc.English ? $"Close the app using this clip and try again. {ex.Message}" : $"Закрой программу, в которой открыт клип, и попробуй снова. {ex.Message}"));
+            if (!converted)
+            {
+                Dialogs.Say(Loc.Text("Копия не создана", "No copy created"),
+                    Loc.Text("Файл уже обычный MP4 или его фрагменты не удалось прочитать. Оригинал сохранён.",
+                             "The file is already a regular MP4 or its fragments could not be read. The original is unchanged."));
+                return;
+            }
+            RegisterSavedVideo(output);
+            Log.Info("Library", $"Создана копия для Vegas: {Path.GetFileName(output)}");
+            Services.Notifications.Show(Core.Notifications.NotificationKind.Info,
+                Loc.Text("Копия для Vegas готова", "Vegas copy ready"), Path.GetFileName(output));
         }
         catch (Exception ex)
         {
@@ -536,24 +569,47 @@ public static class ClipCommands
         catch { return null; }
     }
 
+    private static ClipProtection.DeletionTarget? SelectForDeletion(ClipItem item)
+    {
+        try { return ClipItem.Protected.SelectForDeletion(item.FullPath, item.SizeBytes, item.Created.ToUniversalTime()); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warn("Library", $"Проверка защиты перед удалением: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static void ExplainSkippedDeletion() =>
+        Dialogs.Say(Loc.Text("Удаление отменено", "Deletion cancelled"), Loc.Text(
+            "Файл изменился, недоступен или защищён. Обновите список и проверьте защиту записи.",
+            "The file has changed, is unavailable or is protected. Refresh the library and check its protection."));
+
+    private static async Task DeleteConfirmedAsync(ClipItem item, ClipProtection.DeletionTarget target, string root)
+    {
+        var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(target.Path);
+        if (!ClipItem.Protected.CanDelete(target))
+            throw new IOException(Loc.Text("Файл изменился или защищён. Обновите список.",
+                "The file has changed or is protected. Refresh the library."));
+        await file.DeleteAsync(Windows.Storage.StorageDeleteOption.Default);
+        if (File.Exists(target.Path)) return; // A replacement owns its own metadata.
+        ClipCleanup.RemoveTraces(item, root);
+        Services.Storage.Forget(target.Path);
+    }
+
     private static async void DeleteAsync(ClipItem item)
     {
-        if (item.IsProtected) { Dialogs.Say(Loc.Text("Запись защищена", "Recording protected"), Loc.Text("Сначала снимите защиту в меню записи.", "Remove protection from the recording menu first.")); return; }
+        var target = SelectForDeletion(item);
+        if (target is null) { ExplainSkippedDeletion(); return; }
         bool ok = Dialogs.Ask(Loc.Text("Удалить запись?", "Delete recording?"),
             (Loc.English ? $"{item.FileName} ({item.SizeText}) will move to the Recycle Bin. You can restore it later." : $"«{item.FileName}» ({item.SizeText}) уедет в корзину. Оттуда её можно вернуть."), Loc.Text("Удалить", "Delete"));
         if (!ok) return;
 
         try
         {
-            var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(item.FullPath);
-            // Default вместо PermanentDelete — файл уходит в корзину
-            await file.DeleteAsync(Windows.Storage.StorageDeleteOption.Default);
-
-            // Кэш миниатюры, обрывки .part/.tmp и опустевшая папка игры уходят следом:
-            // иначе от удалённой записи остаётся невидимый хвост на диске.
-            ClipCleanup.RemoveTraces(item, Services.Settings.Current.SaveRootPath);
-            Services.Storage.Forget(item.FullPath);      // индекс папки и статистика
-            LibraryChanged?.Invoke();
+            using var deleting = App.Installation.TryBeginWrite();
+            if (deleting is null) return;
+            await DeleteConfirmedAsync(item, target, Services.Settings.Current.SaveRootPath);
+            NotifyLibraryChanged();
         }
         catch (Exception ex) { Dialogs.Say(Loc.Text("Не удалось удалить", "Could not delete"), ex.Message); }
     }
@@ -565,12 +621,16 @@ public static class ClipCommands
     /// </summary>
     private static async void DeleteManyAsync(IReadOnlyList<ClipItem> items)
     {
-        int skipped = items.Count(i => i.IsProtected);
-        items = items.Where(i => !i.IsProtected).ToArray();
-        if (items.Count == 0) { Dialogs.Say(Loc.Text("Записи защищены", "Recordings protected"), Loc.Text("Сначала снимите защиту в меню записи.", "Remove protection from the recording menu first.")); return; }
+        var selection = items.ToArray();
+        var targets = await Task.Run(() => selection.Select(i => (Item: i, Target: SelectForDeletion(i)))
+            .Where(p => p.Target != null).ToArray());
+        if (App.Installation.Closing) return;
+        int skipped = selection.Length - targets.Length;
+        items = targets.Select(p => p.Item).ToArray();
+        if (items.Count == 0) { ExplainSkippedDeletion(); return; }
         string preview = string.Join("\n", items.Take(6).Select(i => "• " + i.FileName));
         if (items.Count > 6) preview += (Loc.English ? $"\n… and {items.Count - 6} more" : $"\n… и ещё {items.Count - 6}");
-        if (skipped > 0) preview += (Loc.English ? $"\nProtected recordings to keep: {skipped}" : $"\nОстанутся защищённые записи: {skipped}");
+        if (skipped > 0) preview += (Loc.English ? $"\nProtected, unavailable or changed files to keep: {skipped}" : $"\nПропущено защищённых, недоступных или изменённых файлов: {skipped}");
         long bytes = items.Sum(i => i.SizeBytes);
         bool ok = Dialogs.Ask((Loc.English ? $"Delete {Plural(items.Count)}?" : $"Удалить {Plural(items.Count)}?"),
             (Loc.English ? $"{Core.Storage.ByteSize.Format(bytes)} will move to the Recycle Bin.\n{preview}" : $"{Core.Storage.ByteSize.Format(bytes)} будут отправлены в корзину.\n{preview}"), Loc.Text("Удалить", "Delete"));
@@ -578,20 +638,22 @@ public static class ClipCommands
 
         string root = Services.Settings.Current.SaveRootPath;
         var failed = new List<string>();
-        foreach (var item in items)
+        foreach (var (item, target) in targets)
         {
             try
             {
-                if (item.IsProtected) continue;
-                var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(item.FullPath);
-                await file.DeleteAsync(Windows.Storage.StorageDeleteOption.Default);
-                ClipCleanup.RemoveTraces(item, root);
-                Services.Storage.Forget(item.FullPath);
+                using var deleting = App.Installation.TryBeginWrite();
+                if (deleting is null) break;
+                await DeleteConfirmedAsync(item, target!, root);
             }
-            catch { failed.Add(item.FileName); }
+            catch (Exception ex)
+            {
+                Log.Warn("Library", $"Не удалось удалить {item.FileName}: {ex.Message}");
+                failed.Add(item.FileName);
+            }
         }
 
-        LibraryChanged?.Invoke();
+        NotifyLibraryChanged();
         if (failed.Count > 0)
             Dialogs.Say(Loc.Text("Удалились не все", "Some files could not be deleted"),
                 (Loc.English ? $"{failed.Count} remaining: {string.Join(", ", failed.Take(5))}" : $"Осталось {failed.Count}: {string.Join(", ", failed.Take(5))}") +

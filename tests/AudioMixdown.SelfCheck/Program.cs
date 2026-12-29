@@ -18,6 +18,7 @@ static Mp4Trim.AacClip Tone(double frequency, int channels)
                 pcm[j * channels + ch] = (float)(0.15 * Math.Sin(2 * Math.PI * frequency * (at + j) / 48000));
         encoder.Encode(pcm, 480, (long)at * 10_000_000 / 48000);
     }
+    encoder.Complete();
     return new Mp4Trim.AacClip(48000, channels, encoder.AudioSpecificConfig.ToArray(), 192000, frames, 0);
 }
 
@@ -27,6 +28,7 @@ static List<float> Decode(Mp4Trim.AacClip clip)
     using var decoder = new AacDecoder(clip.SampleRate, clip.Channels, clip.Config);
     for (int i = 0; i < clip.Frames.Count; i++)
         decoder.Decode(clip.Frames[i], (long)i * 1024 * 10_000_000 / 48000, pcm);
+    decoder.Complete(pcm);
     return pcm;
 }
 
@@ -45,6 +47,7 @@ static double Amplitude(List<float> pcm, double hz, double start, double seconds
 MediaFactory.MFStartup();
 try
 {
+    MixerCheck.Run();
     var game = Tone(440, 2);
     var mic = Tone(880, 1) with { StartSeconds = 0.5 };
     var mixed = AudioMixdown.Mix([game, mic]);
@@ -63,6 +66,15 @@ try
         try { AudioMixdown.Mix([game, mic], canceled.Token); }
         catch (OperationCanceledException) { observed = true; }
         Require(observed, "Mixing ignored cancellation");
+    }
+    // At 13 hours, positioning the second track requires more than int.MaxValue PCM samples.
+    using (var stop = new CancellationTokenSource())
+    {
+        bool observed = false;
+        try { AudioMixdown.Mix([game, mic with { StartSeconds = 13 * 3600 }], stop.Token,
+            (_, _) => { stop.Cancel(); return 1f; }); }
+        catch (OperationCanceledException) { observed = true; }
+        Require(observed, "Long timeline overflowed or ignored cancellation");
     }
 
     // Reuse compressed frame references so this measures the mixer, not fixture allocation.

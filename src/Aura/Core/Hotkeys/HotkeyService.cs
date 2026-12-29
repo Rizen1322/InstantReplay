@@ -29,8 +29,11 @@ public sealed class HotkeyService : IDisposable
     public bool Suspended
     {
         get => Environment.TickCount64 < Interlocked.Read(ref _suspendUntilTicks);
-        set => Interlocked.Exchange(ref _suspendUntilTicks,
-            value ? Environment.TickCount64 + 15_000 : 0); // максимум 15 сек на захват
+        set
+        {
+            Interlocked.Exchange(ref _suspendUntilTicks, value ? Environment.TickCount64 + 15_000 : 0);
+            if (value) lock (_mapLock) ReleasePushToTalk();
+        }
     }
 
     private readonly SettingsManager _settings;
@@ -52,8 +55,9 @@ public sealed class HotkeyService : IDisposable
     private readonly HashSet<uint> _keysDown = [];
 
     /// <summary>
-    /// Push-to-talk: клавиша, пока зажата, открывает микрофон. Отдельно от _map:
-    /// действия съедают нажатие, а эта клавиша обязана дойти до Discord и игры.
+    /// Push-to-talk включается по нажатию основной кнопки с нужными модификаторами.
+    /// Лишние модификаторы разрешены, например Shift для бега в игре. Нажатие
+    /// передаём дальше, чтобы его также получили игра и Discord.
     /// </summary>
     private (uint vk, bool ctrl, bool shift, bool alt, bool win)? _pushToTalk;
     private bool _pushToTalkHeld;
@@ -64,28 +68,49 @@ public sealed class HotkeyService : IDisposable
     private static long NowTicks() => (long)(System.Diagnostics.Stopwatch.GetTimestamp() *
                                              (10_000_000.0 / System.Diagnostics.Stopwatch.Frequency));
 
-    /// <summary>Нажатие или отпускание кнопки: не наша ли это push-to-talk.</summary>
-    private void TrackPushToTalk(uint vk, bool down)
+    private readonly Func<int, bool> _isKeyDown;
+
+    internal void TrackPushToTalk(uint vk, bool down)
     {
-        (uint vk, bool ctrl, bool shift, bool alt, bool win)? binding;
-        lock (_mapLock) binding = _pushToTalk;
-        if (binding is not { } key || key.vk != vk) return;
-        if (down)
+        lock (_mapLock)
         {
-            if (_pushToTalkHeld) return;
-            // Модификаторы из сочетания обязаны быть зажаты, лишние не мешают:
-            // в игре с зажатым Shift говорить тоже надо
-            if (key.ctrl && (GetAsyncKeyState(0x11) & 0x8000) == 0) return;
-            if (key.shift && (GetAsyncKeyState(0x10) & 0x8000) == 0) return;
-            if (key.alt && (GetAsyncKeyState(0x12) & 0x8000) == 0) return;
-            if (key.win && ((GetAsyncKeyState(0x5B) | GetAsyncKeyState(0x5C)) & 0x8000) == 0) return;
-            _pushToTalkHeld = true;
-        }
-        else
-        {
+            if (_disposed || Suspended || _pushToTalk is not { } key) return;
+            if (down)
+            {
+                if (vk == key.vk && !_pushToTalkHeld && ModifiersHeld(key)) SetPushToTalk(true);
+                return;
+            }
             if (!_pushToTalkHeld) return;
-            _pushToTalkHeld = false;
+            bool modifier = vk is 0x10 or 0x11 or 0x12 or 0x5B or 0x5C or >= 0xA0 and <= 0xA5;
+            if (vk == key.vk || (modifier && !ModifiersHeld(key, vk))) ReleasePushToTalk();
         }
+    }
+
+    private bool ModifiersHeld((uint vk, bool ctrl, bool shift, bool alt, bool win) key, uint releasing = 0)
+    {
+        // WH_KEYBOARD_LL приходит раньше смены физического состояния клавиши.
+        // При отпускании одной стороны читаем только противоположную.
+        bool Held(int generic, int left, int right)
+        {
+            if (releasing == left) return _isKeyDown(right);
+            if (releasing == right) return _isKeyDown(left);
+            if (generic == 0) return _isKeyDown(left) || _isKeyDown(right);
+            return releasing != generic && _isKeyDown(generic);
+        }
+        return (!key.ctrl  || Held(0x11, 0xA2, 0xA3)) &&
+               (!key.shift || Held(0x10, 0xA0, 0xA1)) &&
+               (!key.alt   || Held(0x12, 0xA4, 0xA5)) &&
+               (!key.win   || Held(0, 0x5B, 0x5C));
+    }
+
+    private void ReleasePushToTalk()
+    {
+        if (_pushToTalkHeld) SetPushToTalk(false);
+    }
+
+    private void SetPushToTalk(bool held)
+    {
+        _pushToTalkHeld = held;
         // Прямо из хука, а не через пул потоков: там нажатие и отпускание могли
         // выполниться в обратном порядке, и микрофон остался бы открытым. Обработчик
         // только кладёт отметку в список под замком, это микросекунды.
@@ -94,9 +119,12 @@ public sealed class HotkeyService : IDisposable
     }
     private readonly HashSet<uint> _consumedKeys = [];
 
-    public HotkeyService(SettingsManager settings)
+    public HotkeyService(SettingsManager settings) : this(settings, key => (GetAsyncKeyState(key) & 0x8000) != 0) { }
+
+    internal HotkeyService(SettingsManager settings, Func<int, bool> isKeyDown)
     {
         _settings = settings;
+        _isKeyDown = isKeyDown;
         _settings.Changed += SettingsChanged;
         RebuildMap();
     }
@@ -145,12 +173,8 @@ public sealed class HotkeyService : IDisposable
         {
             if (msg.message == WmUpdateMouseHook)
             {
-                if (_pushToTalkHeld)
-                {
-                    _pushToTalkHeld = false;
-                    try { PushToTalkChanged?.Invoke(false, NowTicks()); }
-                    catch (Exception ex) { Log.Warn("Hotkeys", ex.Message); }
-                }
+                // Старое удержание уже закрыто атомарно при перестройке карты.
+                // Запоздалое сообщение не должно прерывать новое нажатие.
                 UpdateMouseHook();
                 continue;
             }
@@ -184,17 +208,26 @@ public sealed class HotkeyService : IDisposable
     /// ввод низкоуровневому хуку не приходит, или хук в этот момент переустанавливался).
     /// Без этой сверки микрофон оставался бы открытым навсегда.
     /// </summary>
-    private void ResetStuckPushToTalk()
+    internal void ResetStuckPushToTalk()
     {
-        if (!_pushToTalkHeld) return;
-        (uint vk, bool ctrl, bool shift, bool alt, bool win)? binding;
-        lock (_mapLock) binding = _pushToTalk;
-        // Бинд сняли или сменили, пока клавиша была зажата: отпускания старой клавиши
-        // уже не будет, и держать микрофон открытым не за что.
-        if (binding is { } key && (GetAsyncKeyState((int)key.vk) & 0x8000) != 0) return;
-        _pushToTalkHeld = false;
-        try { PushToTalkChanged?.Invoke(false, NowTicks()); }
-        catch (Exception ex) { Log.Warn("Hotkeys", $"Push-to-talk: {ex.Message}"); }
+        lock (_mapLock)
+        {
+            if (!_pushToTalkHeld) return;
+            if (_pushToTalk is { } key)
+            {
+                if (_isKeyDown((int)key.vk))
+                {
+                    if (ModifiersHeld(key)) return;
+                }
+                else
+                {
+                    // Пропущен KEYUP. Следующее настоящее нажатие не автоповтор.
+                    _keysDown.Remove(key.vk);
+                    _consumedKeys.Remove(key.vk);
+                }
+            }
+            ReleasePushToTalk();
+        }
     }
 
     /// <summary>Compare physical keyboard/button state with events received by our hooks.</summary>
@@ -399,8 +432,8 @@ public sealed class HotkeyService : IDisposable
             TryAdd(s.HotkeyScreenshot, HotkeyAction.Screenshot);
             TryAdd(s.HotkeyScreenshotRegion, HotkeyAction.ScreenshotRegion);
             TryAdd(s.HotkeyOpenFolder, HotkeyAction.OpenFolder);
-            _pushToTalk = !string.IsNullOrWhiteSpace(s.HotkeyPushToTalk) &&
-                          HotkeyParser.TryParse(s.HotkeyPushToTalk, out var ptt) ? ptt : null;
+            ReleasePushToTalk();
+            _pushToTalk = HotkeyParser.TryParse(s.HotkeyPushToTalk, out var ptt) ? ptt : null;
             _mouseBound = _map.Keys.Any(k => HotkeyParser.IsMouseButton(k.vk)) ||
                           _pushToTalk is { } p && HotkeyParser.IsMouseButton(p.vk);
         }
@@ -413,7 +446,10 @@ public sealed class HotkeyService : IDisposable
         // Пустой бинд — действие намеренно без горячей клавиши, это не ошибка
         if (string.IsNullOrWhiteSpace(combo)) return;
         if (HotkeyParser.TryParse(combo, out var key))
-            _map[key] = action;
+        {
+            if (!_map.TryAdd(key, action))
+                Log.Warn("Hotkeys", $"Сочетание {combo} уже занято действием {_map[key]}, пропускаю {action}");
+        }
         else
             Log.Warn("Hotkeys", $"Не удалось разобрать комбинацию '{combo}' для {action}");
     }
@@ -421,6 +457,7 @@ public sealed class HotkeyService : IDisposable
     public void Dispose()
     {
         _disposed = true;
+        lock (_mapLock) ReleasePushToTalk();
         _settings.Changed -= SettingsChanged;
         if (_threadId != 0) PostThreadMessageW(_threadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
         if (_thread is not null && !_thread.Join(2000))

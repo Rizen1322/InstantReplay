@@ -1,4 +1,5 @@
 using Aura.Core.Settings;
+using System.Collections.Immutable;
 namespace Aura.Core.Tools;
 
 public sealed record VideoSegment(string Path, TimeSpan Start, TimeSpan End, int AudioTrack = -1)
@@ -57,20 +58,22 @@ public sealed record VideoSegment(string Path, TimeSpan Start, TimeSpan End, int
 /// <summary>Оставшиеся фрагменты и история монтажа, отдельно от границ выделения.</summary>
 internal sealed class VideoMontage
 {
-    private readonly IReadOnlyList<VideoSegment> _source;
-    private readonly Stack<IReadOnlyList<VideoSegment>> _history = new();
+    private readonly ImmutableList<VideoSegment> _source;
+    private readonly EditHistory<ImmutableList<VideoSegment>> _history =
+        new(parts => EditSnapshot.EstimateBytes(parts), allowRedo: false);
 
-    public VideoMontage(VideoSegment source) => Segments = _source = [source];
+    public VideoMontage(VideoSegment source) => Segments = _source = ImmutableList.Create(source);
 
-    public IReadOnlyList<VideoSegment> Segments { get; private set; }
+    public ImmutableList<VideoSegment> Segments { get; private set; }
     public bool HasCuts => !ReferenceEquals(Segments, _source);
-    public bool CanUndo => _history.Count > 0;
+    public bool CanUndo => _history.UndoCount > 0;
+    public void ClearHistory() => _history.Clear();
 
     public bool Remove(TimeSpan start, TimeSpan end)
     {
         var kept = VideoSegment.Remove(Segments, start, end);
         if (kept.SequenceEqual(Segments)) return false;
-        Apply(kept);
+        Apply(EditSnapshot.Capture(kept, Segments));
         return true;
     }
 
@@ -83,14 +86,14 @@ internal sealed class VideoMontage
 
     public bool Undo()
     {
-        if (!_history.TryPop(out var previous)) return false;
+        if (!_history.TryUndo(Segments, out var previous)) return false;
         Segments = previous;
         return true;
     }
 
-    private void Apply(IReadOnlyList<VideoSegment> segments)
+    private void Apply(ImmutableList<VideoSegment> segments)
     {
-        _history.Push(Segments);
+        _history.Remember(Segments);
         Segments = segments;
     }
 }

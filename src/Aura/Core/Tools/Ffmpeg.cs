@@ -48,7 +48,10 @@ public static class Ffmpeg
                 string candidate = Path.Combine(dir.Trim(), "ffmpeg.exe");
                 if (ExecutableTrust.IsProtected(candidate)) return Path.GetFullPath(candidate);
             }
-            catch { }
+            catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+            {
+                Log.Info("Ffmpeg", $"Пропущен недоступный каталог PATH: {ex.Message}");
+            }
         }
 
         foreach (string candidate in TypicalLocations())
@@ -77,13 +80,35 @@ public static class Ffmpeg
     private static string[] EncodersOf(string ffmpeg) => CodecsOf(ffmpeg, "-encoders", EncoderCache);
     private static string[] DecodersOf(string ffmpeg) => CodecsOf(ffmpeg, "-decoders", DecoderCache);
 
+    // У процесса свой срок завершения. Потеря прав на Kill или зависшая труба
+    // не должны блокировать отмену экспорта и скрывать первоначальную ошибку.
+    internal static async Task StopAsync(Process process, Task? readers = null)
+    {
+        try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        catch (Exception ex) { Log.Warn("Ffmpeg", $"Не удалось прервать FFmpeg: {ex.Message}"); }
+        using var grace = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        try
+        {
+            await process.WaitForExitAsync(grace.Token).ConfigureAwait(false);
+            if (readers is not null) await readers.WaitAsync(grace.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (grace.IsCancellationRequested)
+        {
+            Log.Warn("Ffmpeg", "За 3 с не дождались завершения FFmpeg и закрытия его потоков.");
+        }
+        catch (Exception ex) { Log.Warn("Ffmpeg", $"Сбой при завершении FFmpeg: {ex.Message}"); }
+    }
+
     private static string[] CodecsOf(string ffmpeg, string option, System.Collections.Concurrent.ConcurrentDictionary<string, string[]> cache)
     {
         ffmpeg = Path.GetFullPath(ffmpeg);
-        if (cache.TryGetValue(ffmpeg, out var cached) && cached.Length > 0) return cached;
         try
         {
-            var psi = new ProcessStartInfo(ExecutableTrust.RequireProtected(ffmpeg))
+            ffmpeg = ExecutableTrust.RequireProtected(ffmpeg);
+            var file = new FileInfo(ffmpeg);
+            string key = $"{ffmpeg}|{file.Length}|{file.LastWriteTimeUtc.Ticks}";
+            if (cache.TryGetValue(key, out var cached) && cached.Length > 0) return cached;
+            var psi = new ProcessStartInfo(ffmpeg)
             {
                 WorkingDirectory = Path.GetDirectoryName(ffmpeg),
                 Environment = { ["PATH"] = Path.GetDirectoryName(ffmpeg) + Path.PathSeparator + System.Environment.SystemDirectory },
@@ -100,19 +125,17 @@ public static class Ffmpeg
             Task<string> stderr = process.StandardError.ReadToEndAsync();
             if (!process.WaitForExit(5000))
             {
-                try { process.Kill(entireProcessTree: true); } catch { }
-                try { process.WaitForExit(2000); } catch { }
-                // Дочитываем ограниченно: после Kill трубы закрываются, но если
-                // процесс так и не умер, ждать чтения бесконечно нельзя.
-                try { Task.WaitAll(new[] { stdout, stderr }, 2000); } catch { }
+                StopAsync(process, Task.WhenAll(stdout, stderr)).GetAwaiter().GetResult();
                 // Половина списка энкодеров хуже, чем никакого: пусть сработает
                 // общий catch с логом, а не выбор энкодера по обрывку ответа.
                 throw new TimeoutException(Loc.Text("ffmpeg не ответил за 5 секунд", "FFmpeg did not respond within 5 seconds"));
             }
             // WaitForExit(int) не ждёт асинхронных чтений — строки берём из задач.
-            string output = stdout.GetAwaiter().GetResult() + stderr.GetAwaiter().GetResult();
+            string output = string.Join("\n", Task.WhenAll(stdout, stderr).WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult());
+            if (process.ExitCode != 0)
+                throw new InvalidDataException($"ffmpeg {option}: {process.ExitCode}, {string.Join(" ", output.Split('\n').TakeLast(3)).Trim()}");
             string[] lines = output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-            if (lines.Length > 0) cache[ffmpeg] = lines;
+            if (lines.Length > 0) cache[key] = lines;
             return lines;
         }
         catch (Exception ex)
@@ -150,7 +173,7 @@ public static class Ffmpeg
         string desiredOutput = Path.Combine(
             Path.GetDirectoryName(input)!,
             Path.GetFileNameWithoutExtension(input) + ".gif");
-        string output = FileNaming.NextAvailablePath(desiredOutput, File.Exists);
+        string output = FileNaming.NextAvailablePath(desiredOutput);
         string partPath = Path.Combine(
             Path.GetDirectoryName(output)!,
             ".aura-gif-" + Guid.NewGuid().ToString("N") + ".gif");
@@ -183,10 +206,9 @@ public static class Ffmpeg
                 errors = await process.StandardError.ReadToEndAsync(ct);
                 await process.WaitForExitAsync(ct);
             }
-            catch (OperationCanceledException)
+            catch
             {
-                try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
-                try { await process.WaitForExitAsync(CancellationToken.None); } catch { }
+                await StopAsync(process).ConfigureAwait(false);
                 throw;
             }
 
@@ -198,39 +220,37 @@ public static class Ffmpeg
             if (!File.Exists(partPath) || new FileInfo(partPath).Length == 0)
                 throw new InvalidOperationException(Loc.Text("ffmpeg создал пустой GIF", "FFmpeg created an empty GIF"));
 
-            if (File.Exists(output)) output = FileNaming.NextAvailablePath(desiredOutput, File.Exists);
+            if (File.Exists(output)) output = FileNaming.NextAvailablePath(desiredOutput);
             ct.ThrowIfCancellationRequested();
             File.Move(partPath, output);
             return output;
         }
         catch
         {
-            try { File.Delete(partPath); } catch { }
+            VideoAssembly.DeleteTemporary(partPath);
             throw;
         }
     }
 
-    private static bool Has(string ffmpeg, string encoder) =>
-        EncodersOf(ffmpeg).Any(line => line.Contains(encoder, StringComparison.OrdinalIgnoreCase));
+    private static readonly string[] H264Order = ["h264_nvenc", "h264_qsv", "h264_amf", "libx264"];
 
-    /// <summary>
-    /// Выбрать аппаратный H.264-энкодер, который реально есть в этом ffmpeg.
-    /// NVENC быстрее программного x264 в разы; при отсутствии — libx264/mpeg4.
-    /// </summary>
-    public static string SelectVideoEncoder(string ffmpeg)
+    internal static string[] H264Candidates(IEnumerable<string> lines, bool softwareOnly = false)
     {
-        foreach (string encoder in new[] { "h264_nvenc", "h264_qsv", "h264_amf" })
-            if (Has(ffmpeg, encoder)) return encoder;
-        return Has(ffmpeg, "libx264") ? "libx264" : "mpeg4";
+        var listed = lines.Select(line => line.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            .Where(fields => fields.Length >= 2 && fields[0].StartsWith('V'))
+            .Select(fields => fields[1]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return H264Order.Where(name => (!softwareOnly || name == "libx264") && listed.Contains(name)).ToArray();
     }
 
-    /// <summary>Запасной программный энкодер для повторной попытки без GPU.</summary>
-    public static string SelectSoftwareEncoder(string ffmpeg) => Has(ffmpeg, "libx264") ? "libx264" : "mpeg4";
+    internal static string[] VideoEncoders(string ffmpeg, bool softwareOnly = false) =>
+        H264Candidates(EncodersOf(ffmpeg), softwareOnly);
 
-    /// <summary>
-    /// Есть ли в этом ffmpeg декодер для видеокодека с данным FourCC (как его называет VLC).
-    /// Неизвестный кодек или нечитаемый список декодеров — «да»: пусть решит сам ffmpeg.
-    /// </summary>
+    public static string SelectVideoEncoder(string ffmpeg) => VideoEncoders(ffmpeg).FirstOrDefault()
+        ?? throw new NotSupportedException(Loc.Text("В FFmpeg нет кодировщика H.264.", "FFmpeg has no H.264 encoder."));
+
+    public static string SelectSoftwareEncoder(string ffmpeg) => VideoEncoders(ffmpeg, softwareOnly: true).FirstOrDefault()
+        ?? throw new NotSupportedException(Loc.Text("В FFmpeg нет программного кодировщика H.264.", "FFmpeg has no software H.264 encoder."));
+
     public static bool CanDecode(string ffmpeg, string? fourcc)
     {
         string[]? names = fourcc?.ToLowerInvariant() switch
@@ -265,10 +285,8 @@ public static class Ffmpeg
     {
         if (duration <= TimeSpan.Zero) throw new InvalidOperationException(Loc.Text("не удалось определить длительность клипа", "Could not determine clip duration"));
 
-        string desiredOutput = Path.Combine(
-            Path.GetDirectoryName(input)!,
-            Path.GetFileNameWithoutExtension(input) + (Loc.English ? $" ({targetMegabytes} MB).mp4" : $" ({targetMegabytes} МБ).mp4"));
-        string output = FileNaming.NextAvailablePath(desiredOutput, File.Exists);
+        string suffix = Loc.English ? $" ({targetMegabytes} MB)" : $" ({targetMegabytes} МБ)";
+        string output = FileNaming.NextAvailablePath(Path.ChangeExtension(input, ".mp4"), suffix: suffix);
 
         var info = await VideoAssembly.ReadInfoAsync(input, ct);
         TimeSpan end = info.Duration > TimeSpan.Zero ? info.Duration : duration;
@@ -279,8 +297,8 @@ public static class Ffmpeg
     }
 
     /// <summary>
-    /// Быстро вырезать диапазон без перекодирования видео. Граница попадает на
-    /// ближайший ключевой кадр — это ограничение stream-copy. Одна выбранная
+    /// Вырезать диапазон без перекодирования видео с начала файла либо
+    /// точно с ключевого кадра. Одна выбранная
     /// аудиодорожка тоже копируется; режим «вместе» сводит дорожки в AAC.
     /// </summary>
     public static async Task<string> TrimLosslessAsync(
@@ -291,6 +309,10 @@ public static class Ffmpeg
         byte[]? moov;
         using (var source = File.OpenRead(input)) moov = Saving.Mp4.Mp4Keyframes.ReadTopLevel(source, "moov");
         if (moov is not null) Saving.Mp4.Mp4Keyframes.RequireSimpleEdits(moov);
+        if (start > TimeSpan.Zero &&
+            (moov is null || !Saving.Mp4.Mp4Keyframes.FromMoov(moov).Any(k => Math.Abs(k - start.TotalSeconds) < 1e-6)))
+            throw new NotSupportedException(Loc.Text("Начало не совпадает с ключевым кадром. Выберите точный экспорт.",
+                                                      "The selection does not start at a keyframe. Choose precise export."));
         string output = VideoEditor.CreateOutputPath(input);
         string partPath = Path.Combine(
             Path.GetDirectoryName(output)!,
@@ -310,18 +332,14 @@ public static class Ffmpeg
         // консоли stdin — унаследованный дескриптор приложения, и чтение из него
         // может встать намертво: ffmpeg ждёт ввода, мы ждём ffmpeg.
         psi.ArgumentList.Add("-nostdin");
-        // Копия видео может начаться только с ключевого кадра, и ffmpeg с -ss перед
-        // входом берёт его ДО точки старта, а звук режет ровно по точке: в начале
-        // фрагмента была секунда-другая картинки без звука. Поэтому старт ставим
-        // на сам ключевой кадр (чуть после него, чтобы поиск попал именно в него),
-        // и звук идёт с того же места.
-        TimeSpan from = start;
-        if (moov is not null && Saving.Mp4.Mp4Keyframes.StartFor(Saving.Mp4.Mp4Keyframes.FromMoov(moov),
-                start.TotalSeconds, end.TotalSeconds) is double key)
-            from = TimeSpan.FromSeconds(key) + TimeSpan.FromMilliseconds(1);
-        psi.ArgumentList.Add("-ss"); psi.ArgumentList.Add(Seconds(from));
+        // -ss до входа в режиме stream-copy возвращает предыдущую группу
+        // кадров. Для точного произвольного начала используется общий рендер.
         psi.ArgumentList.Add("-i"); psi.ArgumentList.Add(input);
-        psi.ArgumentList.Add("-t"); psi.ArgumentList.Add(Seconds(end - from));
+        if (start > TimeSpan.Zero)
+        {
+            psi.ArgumentList.Add("-ss"); psi.ArgumentList.Add(Seconds(start));
+        }
+        psi.ArgumentList.Add("-t"); psi.ArgumentList.Add(Seconds(end - start));
 
         bool mixAudio = audioTrackIndex < 0 && audioTrackCount > 1;
         if (mixAudio)
@@ -346,13 +364,11 @@ public static class Ffmpeg
         }
         psi.ArgumentList.Add("-map_metadata"); psi.ArgumentList.Add("0");
         psi.ArgumentList.Add("-map_chapters"); psi.ArgumentList.Add("0");
-        psi.ArgumentList.Add("-avoid_negative_ts"); psi.ArgumentList.Add("make_zero");
         psi.ArgumentList.Add("-movflags"); psi.ArgumentList.Add("+faststart");
         psi.ArgumentList.Add("-f"); psi.ArgumentList.Add("mp4");
         psi.ArgumentList.Add(partPath);
 
-        Log.Info("Editor", $"Быстрый экспорт {Path.GetFileName(input)}: {start} — {end} " +
-                           $"(с ключевого кадра {from}), audio={audioTrackIndex}");
+        Log.Info("Editor", $"Быстрый экспорт {Path.GetFileName(input)}: {start} — {end}, audio={audioTrackIndex}");
         try
         {
             using var process = Process.Start(psi) ?? throw new InvalidOperationException(Loc.Text("не удалось запустить ffmpeg", "Could not start FFmpeg"));
@@ -362,10 +378,9 @@ public static class Ffmpeg
                 errors = await process.StandardError.ReadToEndAsync(ct);
                 await process.WaitForExitAsync(ct);
             }
-            catch (OperationCanceledException)
+            catch
             {
-                try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
-                try { await process.WaitForExitAsync(CancellationToken.None); } catch { }
+                await StopAsync(process).ConfigureAwait(false);
                 throw;
             }
 
@@ -384,7 +399,7 @@ public static class Ffmpeg
         }
         catch
         {
-            try { File.Delete(partPath); } catch { }
+            VideoAssembly.DeleteTemporary(partPath);
             throw;
         }
     }
@@ -420,12 +435,10 @@ public static class Ffmpeg
         }
         catch
         {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
-            await process.WaitForExitAsync(CancellationToken.None);
-            try { await errors; } catch (IOException) { }
+            await StopAsync(process, errors).ConfigureAwait(false);
             throw;
         }
-        finally { try { File.Delete(part); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        finally { VideoAssembly.DeleteTemporary(part); }
     }
 
     /// <summary>
@@ -437,9 +450,19 @@ public static class Ffmpeg
     /// всё выше срезалось, и в редакторе хрипели и игра, и голос, хотя в самом файле
     /// дорожки чистые. Лимитер после сведения мягко прижимает только такие пики.
     /// </summary>
-    internal static string MixFilter(string inputs, int trackCount) =>
-        $"{inputs}amix=inputs={trackCount}:duration=longest:normalize=0," +
-        VideoSyncTiming.MixLimiter + "[aout]";
+    internal static string MixFilter(string inputs, int trackCount)
+    {
+        string[] labels = inputs.Split(']', StringSplitOptions.RemoveEmptyEntries);
+        if (labels.Length != trackCount || trackCount < 1) throw new ArgumentException(nameof(inputs));
+        // amix не восполняет паузу в начале второй дорожки. Каждая дорожка
+        // получает собственную шкалу с тишиной до первого PTS и в разрывах.
+        string synchronize = VideoSyncTiming.BuildFfmpegAudioPostFilter(1, 0);
+        var graph = new System.Text.StringBuilder();
+        for (int i = 0; i < labels.Length; i++) graph.Append($"{labels[i]}]{synchronize}[sync{i}];");
+        for (int i = 0; i < labels.Length; i++) graph.Append($"[sync{i}]");
+        return graph.Append($"amix=inputs={trackCount}:duration=longest:normalize=0,")
+            .Append(VideoSyncTiming.MixLimiter).Append("[aout]").ToString();
+    }
 
     private static string Seconds(TimeSpan value) =>
         value.TotalSeconds.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture);

@@ -46,8 +46,8 @@ internal sealed class CaptureOutputHeldException : InvalidOperationException
 /// а не при любом WAIT_TIMEOUT или отсутствии картинки.
 ///
 /// Пометка НЕ снимается «на всякий случай»: дупликацию мог освободить только
-/// сам зависший поток, и без доказанного освобождения снимать её нельзя. Живёт
-/// до выхода процесса — владелец Aura честно просит перезапуск.
+/// сам зависший поток. Снимаем её только после выхода потока и освобождения
+/// дупликации именно того поколения, которое пометило выход.
 /// </summary>
 internal static class HeldCaptureOutputs
 {
@@ -86,7 +86,7 @@ internal static class HeldCaptureOutputs
             Held[monitorDeviceId] = held;
             Log.Error("Capture",
                 $"Выход монитора помечен как удерживаемый незавершившейся сессией DDA: {held.Describe()}. " +
-                "Новые нативные DuplicateOutput для него запрещены до выхода из процесса.");
+                "Новые нативные DuplicateOutput для него запрещены до подтверждения остановки.");
             return true;
         }
     }
@@ -110,6 +110,16 @@ internal static class HeldCaptureOutputs
     }
 
     public static bool IsHeld(string? monitorDeviceId) => IsHeld(monitorDeviceId, out _);
+
+    internal static void ReleaseAfterStop(string? monitorDeviceId, long generation)
+    {
+        if (string.IsNullOrWhiteSpace(monitorDeviceId)) return;
+        lock (Sync)
+        {
+            if (Held.TryGetValue(monitorDeviceId, out var held) && held.Generation == generation)
+                Held.Remove(monitorDeviceId);
+        }
+    }
 
     public static IReadOnlyList<HeldCaptureOutput> Snapshot()
     {

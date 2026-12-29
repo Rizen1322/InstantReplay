@@ -41,6 +41,8 @@
                 <Border Style="{StaticResource Card}">
                     <StackPanel x:Name="Rows2"/>
                 </Border>
+                <TextBlock Style="{StaticResource RowSub}" Margin="4,8,4,0" TextWrapping="Wrap"
+                           Text="{l:Tr 'Чтобы говорить, зажми модификаторы и нажми основную клавишу. Отпустишь любую из них — микрофон выключится. Другие клавиши не мешают.', 'For push to talk, hold the modifiers and press the main key. Release any required key to mute. Extra keys are allowed.'}"/>
             </StackPanel>
         </ScrollViewer>
 

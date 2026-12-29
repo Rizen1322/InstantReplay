@@ -60,11 +60,11 @@ public sealed class DriverWatch(SettingsManager settings, NvidiaDriverService nv
                 g.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase));
             if (gpu is null) return; // не NVIDIA — проверять нечего, и дату не двигаем
 
-            var status = await nvidia.CheckAsync(gpu);
-            if (status is null)
+            var result = await nvidia.CheckAsync(gpu);
+            if (result.Driver is not { } status)
             {
                 // Сеть/эндпоинт подвели — попробуем в следующий цикл, дату не трогаем
-                Log.Info("DriverWatch", "Проверка драйвера не удалась, повторим позже");
+                Log.Info("DriverWatch", $"Проверка драйвера не удалась ({result.Issue}), повторим позже");
                 return;
             }
 

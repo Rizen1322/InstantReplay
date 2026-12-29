@@ -22,16 +22,26 @@ using Aura.Views;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
 
-internal static class Program
+internal static partial class Program
 {
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
         var temp = Directory.CreateTempSubdirectory("AuraPluginTest-");
         Environment.SetEnvironmentVariable("AURA_DATA_DIR", temp.FullName);
         if (SettingsManager.Dir != temp.FullName) throw new Exception("Test directory override failed");
         try
         {
+            if (args is ["--screen"])
+            {
+                TestDisplayAffinity();
+                return;
+            }
+            if (args is ["--ci"])
+            {
+                TestHeadless();
+                return;
+            }
             TestSourceWatcher();
             TestPlugin();
             TestCompositor();
@@ -48,6 +58,126 @@ internal static class Program
     private static void Check(bool success, string reason)
     {
         if (!success) throw new Exception(reason);
+    }
+
+    // Never open a window, poll input, inspect installed plugins or capture a display on CI.
+    private static void TestHeadless()
+    {
+        LoadTheme();
+        TestPageActivity();
+        TestSettingsRouting();
+        TestDriverPage();
+        TestHardwareCoalescing();
+        TestProfileVideoValues();
+        var source = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "PluginTemplate", "Keyframe.cs"));
+        _ = PluginCompiler.Compile("Keyframe.cs", source, default);
+        var package = PluginCompiler.Compile("Overlay.cs", System.Text.Encoding.UTF8.GetBytes(Source), default);
+        using var session = new PluginSession("Overlay.cs", () => { });
+        session.Start(package);
+        Check(session.Layer is not null, "Synthetic overlay was not created");
+        var ink = new InkLayer();
+        ink.Shapes.Add(new InkShape { Tool = InkTool.Blur, Start = new Point(1, 1), End = new Point(7, 7) });
+        var frame = new RenderTargetBitmap(8, 8, 96, 96, PixelFormats.Pbgra32);
+        var visual = new DrawingVisual();
+        int[] pixels = new int[64];
+        for (int i = 0; i < 10; i++)
+        {
+            using (var dc = visual.RenderOpen())
+            {
+                dc.DrawRectangle(i % 2 == 0 ? Brushes.White : Brushes.Blue, null, new Rect(0, 0, 8, 8));
+                ink.DrawShapes(dc);
+            }
+            frame.Clear();
+            frame.Render(visual);
+            frame.CopyPixels(pixels, 32, 0);
+            Check(pixels[0] == (i % 2 == 0 ? -1 : unchecked((int)0xff0000ff)), "Stale overlay pixels");
+            Check(pixels[36] == unchecked((int)0xff000000), "Missing blur image exposed the original pixel");
+            session.SetOverlay(frame);
+        }
+        TestDisappearingOverlay(session, package);
+        TestFinalJournal();
+        Console.WriteLine("PASS: Keyframe compilation, synthetic plugin, redraw, missing blur mask and final ClipLog entries");
+    }
+
+    private static void TestProfileVideoValues()
+    {
+        var page = new CapturePage();
+        var resolutions = (ListBox)page.FindName("ResolutionSeg");
+        var slider = (Slider)page.FindName("Bitrate");
+        var cursor = (Aura.Controls.Switch)page.FindName("CursorSwitch");
+        foreach (var (height, rate) in new[] { (900, 160), (4320, 200), (360, 1), (1080, 20) })
+        {
+            var profile = new AppSettings
+            {
+                VerticalResolution = height, BitrateMbps = rate, Fps = 97, ReplayLengthSeconds = 1800,
+                BitDepth = VideoBitDepth.Ten, RecordCursor = true
+            };
+            page.LoadVideoValues(profile);
+            Check(slider.Value == rate && ((ListBoxItem)resolutions.SelectedItem).Tag.ToString() == height.ToString(),
+                "Controls did not display profile video values");
+            Check(resolutions.Items.Count == (height == 1080 ? 4 : 5), "Stale custom resolution");
+            cursor.IsChecked = false;
+            page.CollectPending()(profile);
+            Check(!profile.RecordCursor && profile.VerticalResolution == height && profile.BitrateMbps == rate &&
+                  profile.Fps == 97 && profile.ReplayLengthSeconds == 1800 && !profile.ManualBitrate &&
+                  profile.BitDepth == VideoBitDepth.Ten, "An unrelated cursor change modified the external profile");
+        }
+        Console.WriteLine("PASS: profile video settings, custom 900p and 160 Mbps, min/max and no stale entries");
+    }
+
+    private static void TestDisappearingOverlay(PluginSession first, PluginPackage package)
+    {
+        using var second = new PluginSession("Overlay2.cs", () => { });
+        second.Start(package);
+        var window = new OverlayEditorWindow([first, second], first);
+        var root = (Grid)window.Content;
+        var size = new Size(1280, 720);
+        root.Measure(size);
+        root.Arrange(new Rect(size));
+        root.UpdateLayout();
+        window.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent));
+        window.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent));
+        var picker = (ComboBox)window.FindName("LayerPicker");
+        var firstPreview = ((Canvas)window.FindName("Stage")).Children.OfType<Image>().First();
+        var box = (Grid)window.FindName("Box");
+        var zoom = (Slider)window.FindName("Zoom");
+        var apply = (Button)window.FindName("ApplyLayout");
+        first.SetOverlay(null);
+        Check(firstPreview.Source is null && firstPreview.Visibility == Visibility.Collapsed &&
+              picker.Items.Count == 1 && picker.SelectedIndex == 0 && zoom.IsEnabled, "Removed overlay still selectable");
+        second.SetOverlay(null);
+        Check(!zoom.IsEnabled && !apply.IsEnabled && box.Visibility == Visibility.Collapsed && picker.Items.Count == 0,
+            "Can edit or commit an invisible overlay");
+        window.Move(10, 10, 4);
+        var replacement = new RenderTargetBitmap(180, 90, 96, 96, PixelFormats.Pbgra32);
+        first.SetOverlay(replacement);
+        Check(zoom.IsEnabled && apply.IsEnabled && ReferenceEquals(firstPreview.Source, replacement) &&
+              picker.Items.Count == 1 && box.Visibility == Visibility.Visible && Math.Abs(box.Width - 2 * box.Height) < .001,
+              "Replacement image did not restore the selection and bounds");
+        first.SetOverlay(replacement);
+        Check(picker.Items.Count == 1, "Duplicate picker item after refresh");
+        window.Close();
+        Console.WriteLine("PASS: overlay removal, empty editor and restoration with changed aspect ratio");
+    }
+
+    private static void TestFinalJournal()
+    {
+        var source = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "PluginTemplate", "Plugin.cs"));
+        var package = PluginCompiler.Compile("ClipLog.cs", source, default);
+        var session = new PluginSession("ClipLog.cs", () => { });
+        session.Start(package);
+        string file = Path.Combine(session.DataDirectory, "clips.txt");
+        using (var host = new PluginHost())
+        {
+            host.Entries.Add(new PluginEntry(session.Id, source: true) { Session = session });
+            host.BeginShutdown();
+            host.Publish(new(EventKind.RecordingSaved, "final.mp4"));
+            host.Publish(new(EventKind.VideoExported, "export.mp4"));
+            Check(!File.Exists(file), "Called a third-party plugin before all writers drained");
+        }
+        var journal = File.ReadAllLines(file);
+        Check(journal.Length == 2 && journal[0].EndsWith("\tRecordingSaved\tfinal.mp4") &&
+            journal[1].EndsWith("\tVideoExported\texport.mp4"), "Shutdown did not deliver the final writes exactly once");
     }
 
     private static void PumpUntil(Func<bool> done)
@@ -81,6 +211,9 @@ internal static class Program
     {
         using var host = new PluginHost();
         host.Initialize(false);
+        Check(host.Entries.Single() is { Compiled: null, SourceBytes: null, Building: false },
+            "An inactive plugin loaded source or started compilation at startup");
+        _ = host.ScanSourcesAsync();
         PumpUntil(() => host.Entries.Any(e => e.Compiled != null || e.Error != null));
         var keyframe = host.Entries.Single();
         Check(keyframe.Id == PluginHost.DefaultFile && keyframe.Compiled != null && keyframe.Session == null,
@@ -186,9 +319,6 @@ internal static class Program
         Check(PluginsPage.Prompt().Contains("PluginUi.Render"), "Missing design API in AI prompt");
         Console.WriteLine("OK: overlay placement, persistence, zoom, reset and prompt");
     }
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    private static extern bool GetWindowDisplayAffinity(nint hwnd, out uint affinity);
 
     private static IEnumerable<T> Descendants<T>(DependencyObject root) where T : DependencyObject
     {
@@ -315,7 +445,7 @@ internal static class Program
         const int required = NativeMethods.WS_EX_NOACTIVATE | NativeMethods.WS_EX_TOOLWINDOW |
             NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_TOPMOST;
         Check((styles & required) == required && NativeMethods.GetForegroundWindow() == foreground, "Overlay captured focus or mouse");
-        Check(GetWindowDisplayAffinity(hwnd, out var affinity) && affinity == NativeMethods.WDA_EXCLUDEFROMCAPTURE,
+        Check(NativeMethods.GetWindowDisplayAffinity(hwnd, out var affinity) && affinity == NativeMethods.WDA_EXCLUDEFROMCAPTURE,
             "Desktop overlay is not excluded from capture");
         Check(ReferenceEquals(before, host.Overlays) && session.IsPreviewVisible, "Screen mode affected recording");
         var placement = new OverlayPlacement(0.7, 0.4, 0.65);
@@ -409,7 +539,7 @@ internal static class Program
         {
             context.ClearRenderTargetView(target, new Vortice.Mathematics.Color4(0, 0, 1, 1));
             var layer = new OverlayImage(1, 1, [0, 0, 128, 128], Corner.BottomLeft, 12);
-            var second = layer with { Corner = Corner.TopRight, Pixels = [0, 255, 0, 255] };
+            var second = new OverlayImage(1, 1, [0, 255, 0, 255], Corner.TopRight, 12);
             var result = compositor.Composite(frame, [layer, second]);
             var pixels = ScreenshotService.ReadPixels(device, context, result).Bgra;
             int first = ((1080 - 13) * 1920 + 12) * 4;
@@ -452,8 +582,14 @@ internal static class Program
         var system = Loc.Lang;
         var settings = Services.Settings;
         settings.Current.SaveRootPath = settings.Current.ScreenshotFolder = SettingsManager.Dir;
-        var page = new AppSettingsPage();
-        page.OnShown();
+        var page = new AppSettingsPage(() => 0, () => new DrawingImage());
+        var oldContext = SynchronizationContext.Current;
+        try
+        {
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+            page.SetActive(true);
+        }
+        finally { SynchronizationContext.SetSynchronizationContext(oldContext); }
         var combo = (ComboBox)page.FindName("LanguageChoice");
         void Apply(string group)
         {
@@ -476,19 +612,24 @@ internal static class Program
                 Check(PluginsPage.Prompt().Contains(english ? "Plugin task" : "Задача плагина"), "Prompt language");
             }
         }
-        finally { settings.Changed -= Apply; }
+        finally { settings.Changed -= Apply; page.SetActive(false); }
         Console.WriteLine("OK: App language selector, live translation, prompt, persistence and system language");
     }
 
-    private static void TestVideoSettings()
+    private static void LoadTheme()
     {
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         foreach (var resource in new[] { "Palette.Dark", "Icons", "Base", "Controls", "Clips" })
             app.Resources.MergedDictionaries.Add(new ResourceDictionary
                 { Source = new Uri($"/Aura;component/Theme/{resource}.xaml", UriKind.Relative) });
+    }
+
+    private static void TestVideoSettings()
+    {
+        LoadTheme();
         Services.Settings.Current.Fps = 165;
         var page = new CapturePage();
-        page.OnShown();
+        page.SetActive(true);
         var text = (TextBox)page.FindName("CustomFps");
         Check(text.Text == "165", "Custom FPS lost");
         text.Text = "97";
@@ -504,6 +645,7 @@ internal static class Program
         Check(text.Text == "240", "Monitor button did not enforce engine limit");
         page.RevertPending();
         Check(text.Text == "97", "FPS revert failed");
+        page.SetActive(false);
         Console.WriteLine("OK: custom FPS, apply, monitor selection and revert");
     }
 }

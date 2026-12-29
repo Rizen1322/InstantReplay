@@ -1,5 +1,6 @@
 using System.IO;
 using System.IO.Compression;
+using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
@@ -10,6 +11,29 @@ namespace InstantReplaySetup;
 public static class InstallerPayloadVerification
 {
     public sealed record Report(string Version, Dictionary<string, string> Files, long TotalBytes);
+
+    public static Stream OpenEmbedded() =>
+        typeof(InstallerPayloadVerification).Assembly.GetManifestResourceStream("InstantReplaySetup.payload.zip")
+            ?? throw new InvalidDataException("Нет встроенной поставки payload.zip. Соберите через build_setup.ps1.");
+
+    public static Report VerifyEmbedded(Stream payload, string? expectedVersion = null, string? expectedHash = null)
+    {
+        string version = typeof(InstallerPayloadVerification).Assembly
+            .GetCustomAttributes<AssemblyMetadataAttribute>().SingleOrDefault(a => a.Key == "AuraPayloadVersion")?.Value
+            ?? throw new InvalidDataException("В установщике не указана версия Aura.");
+        if (expectedVersion is not null && version != expectedVersion)
+            throw new InvalidDataException($"Установщик собран для Aura {version}, ожидалась {expectedVersion}.");
+        // При publish --no-build в DLL может остаться другой архив той же версии.
+        if (expectedHash is not null)
+        {
+            if (!Convert.ToHexString(SHA256.HashData(payload)).Equals(expectedHash, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Встроенная поставка отличается от payload.zip. Пересоберите установщик.");
+            payload.Position = 0;
+        }
+        var report = Verify(payload, version);
+        payload.Position = 0;
+        return report;
+    }
 
     public static Report Verify(Stream payload, string expectedVersion)
     {

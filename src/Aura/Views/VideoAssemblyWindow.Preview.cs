@@ -1,4 +1,5 @@
 using Aura.Core.Settings;
+using System.Collections.Immutable;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -17,9 +18,11 @@ public partial class VideoAssemblyWindow
     private readonly HashSet<string> _capturedThumbs = new(StringComparer.OrdinalIgnoreCase);
 
 
-    private sealed record AssemblySnapshot(VideoSegment[] Parts, AssemblyAudioTrack[] Tracks, int Selected, int AudioTrack, double AudioSource, double Position, int AudioEvent);
-    private readonly Stack<AssemblySnapshot> _assemblyHistory = new();
-    private readonly Stack<AssemblySnapshot> _assemblyRedo = new();
+    private sealed record AssemblySnapshot(ImmutableList<VideoSegment> Parts, ImmutableList<AssemblyAudioTrack> Tracks,
+        int Selected, int AudioTrack, double AudioSource, double Position, int AudioEvent);
+    private readonly EditHistory<AssemblySnapshot> _assemblyHistory =
+        new(state => EditSnapshot.EstimateBytes(state.Parts, state.Tracks.Count));
+    private bool _restoringAssembly;
     private readonly DispatcherTimer _assemblyTimer = new() { Interval = TimeSpan.FromMilliseconds(80) };
     private readonly DispatcherTimer _assemblyFrameRefresh = new() { Interval = TimeSpan.FromMilliseconds(75) };
     private readonly SemaphoreSlim _assemblyPlayback = new(1, 1);
@@ -157,7 +160,7 @@ public partial class VideoAssemblyWindow
             if (revision != _selectionRevision || _lifetime.IsCancellationRequested) return;
             LoadAssemblyClip(Segments.SelectedIndex, sourceTime ?? part.Start.TotalSeconds);
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { return; }
         catch (Exception ex) { Status.Text = ex.Message; Log.Error("Editor", ex); }
         finally { _changingAssembly = false; }
     }
@@ -176,9 +179,9 @@ public partial class VideoAssemblyWindow
         double start = Math.Clamp(clampedSource, part.Start.TotalSeconds, Math.Max(part.Start.TotalSeconds, part.End.TotalSeconds - 0.05));
         _waitingAssemblyFrame = true;
         _assemblyOpening = true;
+        _placedAudioRetryAfter.Clear();
         foreach (var audio in _audioPlayers.ToArray())
-            try { if (!continuous || !_placedAudioPlayers.ContainsKey(audio.Player)) audio.Player.Mute = true; }
-            catch (ObjectDisposedException) { }
+            if (!continuous || !_placedAudioPlayers.ContainsKey(audio.Player)) PreviewCleanup.Mute(audio.Player);
         bool acquired = false;
         try
         {
@@ -198,28 +201,10 @@ public partial class VideoAssemblyWindow
                 clampedSource = start = Math.Min(part.End.TotalSeconds - .05, start + (Environment.TickCount64 - loadTicks) / 1000.0);
             }
             bool keepPausedInitial = !_wantAssemblyPlaying || _assemblyScrubbing || _tailPosition is not null || _gapPosition is not null;
-            var old = _assemblyMedia;
-            var media = new Media(vlc, new Uri(part.Path));
-            media.AddOption(":start-time=" + start.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture));
-            if (keepPausedInitial) media.AddOption(":start-paused");
-            _assemblyMedia = media;
-            player.Mute = true;
-            // Keep VLC's audio clock through its dummy output, without a second audible copy.
-            // Смена файла останавливает видеовывод: ему может понадобиться свободный UI-поток.
-            bool played = await Task.Run(() => player.Play(media));
-            old?.Dispose();
+            bool played = await PlayAssemblyVideoAsync(player, vlc, part.Path, start, keepPausedInitial);
+            if (_lifetime.IsCancellationRequested || revision != _assemblyLoadRevision) return;
             if (!played)
-            {
-                if (!ReferenceEquals(_assemblyMedia, media)) media.Dispose();
                 throw new InvalidOperationException(Loc.Text("Не удалось открыть видео для предпросмотра.", "Could not open video for preview."));
-            }
-            if (_lifetime.IsCancellationRequested || revision != _assemblyLoadRevision)
-            {
-                // Быстрые перемотки могли уже заменить media; не оставляем
-                // осиротевший нативный объект до сборки мусора.
-                if (!ReferenceEquals(_assemblyMedia, media)) media.Dispose();
-                return;
-            }
             if (_pendingSeekSource is double pending)
             {
                 _pendingSeekSource = null;
@@ -258,14 +243,57 @@ public partial class VideoAssemblyWindow
                 if (!_assemblyFrameRefresh.IsEnabled) _assemblyFrameRefresh.Start();
             }
         }
-        catch (OperationCanceledException) { if (revision == _assemblyLoadRevision) _waitingAssemblyFrame = false; }
-        catch (ObjectDisposedException) { if (revision == _assemblyLoadRevision) _waitingAssemblyFrame = false; }
-        catch (Exception ex) { if (revision == _assemblyLoadRevision) _waitingAssemblyFrame = false; if (!_lifetime.IsCancellationRequested) { Status.Text = ex.Message; Log.Error("Editor", ex); } }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { return; }
+        catch (Exception ex)
+        {
+            if (_lifetime.IsCancellationRequested || revision != _assemblyLoadRevision) return;
+            Status.Text = ex.Message;
+            Log.Error("Editor", ex);
+            if (acquired) await AbortPreviewLoadAsync();
+        }
         finally
         {
             if (revision == _assemblyLoadRevision) { _assemblyOpening = false; _loadingIndex = -1; }
             if (acquired) _assemblyPlayback.Release();
         }
+    }
+
+    private async Task<bool> PlayAssemblyVideoAsync(MediaPlayer player, LibVLC vlc, string path, double start, bool paused)
+    {
+        var old = _assemblyMedia;
+        var media = new Media(vlc, new Uri(path));
+        _assemblyMedia = media;
+        try
+        {
+            media.AddOption(":start-time=" + start.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture));
+            if (paused) media.AddOption(":start-paused");
+            // Используем часы VLC, у видео отключён второй экземпляр звука.
+            player.Mute = true;
+            // Смена файла останавливает видеовывод, которому может понадобиться свободный UI-поток.
+            return await Task.Run(() => player.Play(media));
+        }
+        finally
+        {
+            if (old is not null) PreviewCleanup.Run("Закрытие предыдущего видео", old.Dispose);
+        }
+    }
+
+    // Вызывается под _assemblyPlayback. При сбое второй дорожки первую тоже нужно освободить.
+    private Task AbortPreviewLoadAsync()
+    {
+        _waitingAssemblyFrame = _wantAssemblyPlaying = false;
+        _previewIndex = -1;
+        _assemblyFrameRefresh.Stop();
+        PlayAssembly.Content = Loc.Text("▶ Смотреть ролик", "▶ Play video");
+        var players = DetachPreviewAudio();
+        var player = _assemblyPlayer;
+        var media = _assemblyMedia;
+        _assemblyMedia = null;
+        return Task.Run(() =>
+        {
+            ReleasePreviewAudio(players);
+            PreviewCleanup.ReleaseMedia(player, media, disposePlayer: false);
+        });
     }
 
     private void AssemblyPreview_Tick(object? sender, EventArgs e)
@@ -492,7 +520,7 @@ public partial class VideoAssemblyWindow
         if (_wantAssemblyPlaying)
         {
             if (_gapPosition is not null) { _gapTicks = Environment.TickCount64; }
-            else if (VideoTimeline.GapAt(_segments, AssemblyPosition.Value).Index >= 0) SeekAssembly(AssemblyPosition.Value);
+            else if (_previewIndex < 0 || VideoTimeline.GapAt(_segments, AssemblyPosition.Value).Index >= 0) SeekAssembly(AssemblyPosition.Value);
             else if (AssemblyPosition.Value >= AssemblyPosition.Maximum - 0.1 || _tailPosition is null && _assemblyPlayer.State == VLCState.Ended) SeekAssembly(0);
             else if (_tailPosition is null) _assemblyPlayer.SetPause(false);
         }
@@ -506,12 +534,19 @@ public partial class VideoAssemblyWindow
     private void RememberAssembly()
     {
         _lastAudioEdit = 0;
-        _assemblyHistory.Push(CaptureAssembly()); _assemblyRedo.Clear();
-        UndoAssembly.IsEnabled = true;
+        _assemblyHistory.Remember(CaptureAssembly());
+        UndoAssembly.IsEnabled = _assemblyHistory.UndoCount > 0;
+        if (!UndoAssembly.IsEnabled)
+            Status.Text = Loc.Text("Проект превышает лимит памяти для отмены правок.", "Project exceeds the undo memory limit.");
         RedoAssembly.IsEnabled = false;
     }
-    private AssemblySnapshot CaptureAssembly() => new(_segments.ToArray(), _audioTracks.ToArray(), Segments.SelectedIndex,
-        Timeline.SelectedAudioTrack, Timeline.SelectedAudioSeconds, Timeline.Position, Timeline.SelectedAudioEvent);
+    private AssemblySnapshot CaptureAssembly()
+    {
+        var previous = _assemblyHistory.Nearest;
+        return new(EditSnapshot.Capture(_segments, previous?.Parts), EditSnapshot.Capture(_audioTracks, previous?.Tracks),
+            Segments.SelectedIndex, Timeline.SelectedAudioTrack, Timeline.SelectedAudioSeconds, Timeline.Position,
+            Timeline.SelectedAudioEvent);
+    }
     private void SplitAssembly_Click(object sender, RoutedEventArgs e)
     {
         if (Timeline.SelectedAudioEvent < 0 && Timeline.SelectedAudioTrack >= 0 && Segments.SelectedItem is VideoSegment { AudioDetached: true } detachedPart)
@@ -577,14 +612,12 @@ public partial class VideoAssemblyWindow
     }
     private void UndoAssembly_Click(object sender, RoutedEventArgs e)
     {
-        if (_export is not null || !_assemblyHistory.TryPop(out var previous)) return;
-        _assemblyRedo.Push(CaptureAssembly());
+        if (_export is not null || !_assemblyHistory.TryUndo(CaptureAssembly(), out var previous)) return;
         RestoreAssembly(previous);
     }
     private void RedoAssembly_Click(object sender, RoutedEventArgs e)
     {
-        if (_export is not null || !_assemblyRedo.TryPop(out var next)) return;
-        _assemblyHistory.Push(CaptureAssembly());
+        if (_export is not null || !_assemblyHistory.TryRedo(CaptureAssembly(), out var next)) return;
         RestoreAssembly(next);
     }
     private void RestoreAssembly(AssemblySnapshot snapshot)
@@ -596,27 +629,38 @@ public partial class VideoAssemblyWindow
         _gapPosition = null; _tailPosition = null;
         _assemblyPlayer?.SetPause(true);
         var prevPreview = _previewIndex >= 0 && _previewIndex < _segments.Count ? _segments[_previewIndex] : null;
-        var nextPreview = _previewIndex >= 0 && _previewIndex < snapshot.Parts.Length ? snapshot.Parts[_previewIndex] : null;
+        var nextPreview = _previewIndex >= 0 && _previewIndex < snapshot.Parts.Count ? snapshot.Parts[_previewIndex] : null;
         if (prevPreview is not null && (nextPreview is null ||
             !string.Equals(prevPreview.Path, nextPreview.Path, StringComparison.OrdinalIgnoreCase) ||
             prevPreview.AudioTrack != nextPreview.AudioTrack))
             _previewIndex = -1;
-        _changingAssembly = true;
-        _audioTracks.Clear(); _audioTracks.AddRange(snapshot.Tracks);
-        _segments.Clear(); foreach (var part in snapshot.Parts) _segments.Add(part);
-        Timeline.SelectedAudioTrack = snapshot.AudioTrack; Timeline.SelectedAudioSeconds = snapshot.AudioSource;
-        Timeline.SelectedAudioEvent = snapshot.AudioEvent;
-        if (snapshot.AudioTrack >= 0) _activeAudioTrack = snapshot.AudioTrack;
-        Segments.SelectedIndex = Math.Clamp(snapshot.Selected, -1, _segments.Count - 1);
-        _changingAssembly = false;
-        UndoAssembly.IsEnabled = _assemblyHistory.Count > 0;
-        RedoAssembly.IsEnabled = _assemblyRedo.Count > 0;
-        if (_segments.Count > 0) { RefreshTimeline(); SeekAssembly(Math.Clamp(snapshot.Position, 0, AssemblyPosition.Maximum)); }
-        if (_segments.Count == 0)
+        // Пересчёт длительности и обновление всей шкалы нужны один раз, когда
+        // восстановлены и клипы, и все параметры звука.
+        _changingAssembly = _restoringAssembly = true;
+        try
         {
-            _wantAssemblyPlaying = false; _assemblyPlayer?.SetPause(true);
-            TrimPanel.IsEnabled = false; Timeline.Position = 0; AssemblyPosition.Value = 0;
+            _audioTracks.Clear();
+            _audioTracks.AddRange(snapshot.Tracks);
+            int i = 0;
+            foreach (var part in snapshot.Parts)
+            {
+                if (i == _segments.Count) _segments.Add(part);
+                else if (!ReferenceEquals(_segments[i], part)) _segments[i] = part;
+                i++;
+            }
+            while (_segments.Count > i) _segments.RemoveAt(_segments.Count - 1);
+            Timeline.SelectedAudioTrack = snapshot.AudioTrack;
+            Timeline.SelectedAudioSeconds = snapshot.AudioSource;
+            Timeline.SelectedAudioEvent = snapshot.AudioEvent;
+            if (snapshot.AudioTrack >= 0) _activeAudioTrack = snapshot.AudioTrack;
+            Segments.SelectedIndex = Math.Clamp(snapshot.Selected, -1, _segments.Count - 1);
         }
+        finally { _changingAssembly = _restoringAssembly = false; }
+        UndoAssembly.IsEnabled = _assemblyHistory.UndoCount > 0;
+        RedoAssembly.IsEnabled = _assemblyHistory.RedoCount > 0;
+        UpdateSummary();
+        if (_segments.Count > 0) SeekAssembly(Math.Clamp(snapshot.Position, 0, AssemblyPosition.Maximum));
+        else ResetEmptyPreview();
     }
     private void Trim_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
@@ -671,54 +715,93 @@ public partial class VideoAssemblyWindow
     private async Task CaptureAssemblyThumbnailAsync(string path)
     {
         if (_assemblyPlayer is not { } player || !_thumbs.TryGetValue(path, out var item) || item.Thumbnail is not null || !_capturedThumbs.Add(path)) return;
-        string dir = Path.Combine(Path.GetTempPath(), "Aura", "thumbs");
-        Directory.CreateDirectory(dir);
-        string temp = Path.Combine(dir, "thumb-" + Guid.NewGuid().ToString("N") + ".png");
+        string? temp = null;
+        bool subscribed = false;
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         bool finished = false;
         void Taken(object? sender, MediaPlayerSnapshotTakenEventArgs args)
         {
             if (args.Filename == temp)
             {
-                if (finished) try { File.Delete(temp); } catch { }
+                if (Volatile.Read(ref finished) && temp is not null) VideoAssembly.DeleteTemporary(temp);
                 else ready.TrySetResult();
             }
         }
-        player.SnapshotTaken += Taken;
         try
         {
-            if (!player.TakeSnapshot(0, temp, 320, 0)) return;
+            string dir = Path.Combine(Path.GetTempPath(), "Aura", "thumbs");
+            Directory.CreateDirectory(dir);
+            temp = Path.Combine(dir, "thumb-" + Guid.NewGuid().ToString("N") + ".png");
+            player.SnapshotTaken += Taken;
+            subscribed = true;
+            if (!player.TakeSnapshot(0, temp, 320, 0))
+            {
+                Log.Info("Editor", $"VLC не удалось снять миниатюру {Path.GetFileName(path)}");
+                return;
+            }
             await ready.Task.WaitAsync(TimeSpan.FromSeconds(3), _lifetime.Token);
             using var stream = File.OpenRead(temp);
             var bitmap = new System.Windows.Media.Imaging.BitmapImage();
             bitmap.BeginInit(); bitmap.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
             bitmap.StreamSource = stream; bitmap.EndInit(); bitmap.Freeze(); item.Thumbnail = bitmap;
         }
-        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException or IOException or NotSupportedException)
-        { }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { return; }
+        catch (Exception ex)
+        {
+            Log.Info("Editor", $"Миниатюра {Path.GetFileName(path)} недоступна: {ex.Message}");
+        }
         finally
         {
-            finished = true;
-            try { player.SnapshotTaken -= Taken; } catch (ObjectDisposedException) { }
-            try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            Volatile.Write(ref finished, true);
+            if (subscribed) PreviewCleanup.Run("Отключение события снимка", () => player.SnapshotTaken -= Taken);
+            if (temp is not null) VideoAssembly.DeleteTemporary(temp);
         }
     }
+    private void ResetEmptyPreview(bool closing = false)
+    {
+        ++_selectionRevision;
+        ++_assemblyLoadRevision;
+        _previewIndex = _loadingIndex = _gapIndex = -1;
+        _wantAssemblyPlaying = _assemblyOpening = _waitingAssemblyFrame = _assemblyScrubbing = false;
+        _reversePreviewRate = _previewStart = 0;
+        _gapPosition = _tailPosition = _pausedSeekTarget = _pendingSeekSource = _reverseSourceTime = null;
+        _assemblyFrameRefresh.Stop();
+        var players = DetachPreviewAudio();
+        var player = _assemblyPlayer;
+        var media = _assemblyMedia;
+        _assemblyMedia = null;
+        if (player is not null) PreviewCleanup.Mute(player);
+        _ = QueuePreviewCleanupAsync(() =>
+        {
+            ReleasePreviewAudio(players);
+            PreviewCleanup.ReleaseMedia(player, media, disposePlayer: false);
+        });
+        if (closing) return;
+        TrimPanel.IsEnabled = false;
+        _changingAssembly = true;
+        Timeline.Position = 0;
+        AssemblyPosition.Value = 0;
+        PreviewTime.Text = $"{Clock(0)} / {Clock(0)}";
+        SelectedClipName.Text = "";
+        _changingAssembly = false;
+    }
+
     private void CloseAssemblyPreview()
     {
         _assemblyTimer.Stop();
-        _assemblyFrameRefresh.Stop();
-        AssemblyPreview.MediaPlayer = null;
+        _assemblyHistory.Clear();
+        ResetEmptyPreview(closing: true);
+        PreviewCleanup.Run("Отключение видеовывода", () => AssemblyPreview.MediaPlayer = null);
         foreach (var item in _thumbs.Values) item.PropertyChanged -= OnThumbPropertyChanged;
-        var player = _assemblyPlayer; var media = _assemblyMedia; var engine = _assemblyVlc;
+        var player = _assemblyPlayer; var engine = _assemblyVlc;
         _assemblyPlayer = null;
         _assemblyMedia = null;
         _assemblyVlc = null;
 
-        _ = Task.Run(async () =>
+        _ = QueuePreviewCleanupAsync(() =>
         {
-            await _assemblyPlayback.WaitAsync();
-            try { await StopPreviewAudioAsync(); player?.Stop(); player?.Dispose(); media?.Dispose(); engine?.Dispose(); }
-            finally { _assemblyPlayback.Release(); }
+            if (player is not null) PreviewCleanup.Run("Закрытие видеоплеера", player.Dispose);
+            if (engine is not null) PreviewCleanup.Run("Закрытие VLC", engine.Dispose);
         });
     }
 }

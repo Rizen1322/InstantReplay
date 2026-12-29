@@ -53,6 +53,25 @@ internal static class GpuInfo
         return new Adapter(d.Description.Trim(), d.Luid);
     }
 
+    internal static Adapter? ForEncoder(Adapter? capture, bool directNvenc, long? mftLuid)
+    {
+        if (directNvenc) return capture;
+        if (mftLuid is not long id) return null;
+        if (capture?.Luid == id) return capture;
+        try
+        {
+            using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+            for (uint i = 0; factory.EnumAdapters1(i, out IDXGIAdapter1 adapter).Success; i++)
+                using (adapter)
+                {
+                    var current = Describe(adapter);
+                    if (current.Luid == id) return current;
+                }
+        }
+        catch (Exception ex) { Log.Warn("Encoder", $"Не прочитано имя адаптера MFT 0x{id:X16}: {ex.Message}"); }
+        return new Adapter($"GPU 0x{id:X16}", id);
+    }
+
     /// <summary>Адаптер, к которому подключён монитор с этим индексом.</summary>
     public static Adapter? ForMonitor(int monitorIndex)
     {

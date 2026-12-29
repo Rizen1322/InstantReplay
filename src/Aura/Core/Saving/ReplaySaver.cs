@@ -21,14 +21,11 @@ public static class ReplaySaver
     /// <summary>Какие дорожки кладём в файл при данном режиме и том, что есть в снимке.</summary>
     public static List<AudioTrackKind> TracksFor(AudioTrackMode mode, bool hasGame, bool hasMic)
     {
-        bool wantGame = hasGame && mode is not AudioTrackMode.MicOnly;
-        bool wantMic = hasMic && mode is not AudioTrackMode.GameOnly;
-        if (!wantGame && !wantMic) return [];
-        if (mode == AudioTrackMode.Separate && wantGame && wantMic)
-            return [AudioTrackKind.Game, AudioTrackKind.Mic];
-        return [!wantMic ? AudioTrackKind.Game
-              : !wantGame ? AudioTrackKind.Mic
-              : AudioTrackKind.Mixed];
+        var selection = new AudioSelection(mode, hasGame, hasMic);
+        if (!hasGame && !hasMic) return [];
+        if (selection.CompatibleMode == AudioTrackMode.Mixed) return [AudioTrackKind.Mixed];
+        if (selection.IncludesGame && selection.IncludesMic) return [AudioTrackKind.Game, AudioTrackKind.Mic];
+        return [selection.IncludesGame ? AudioTrackKind.Game : AudioTrackKind.Mic];
     }
 
     /// <summary>
@@ -58,14 +55,20 @@ public static class ReplaySaver
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         long baseTicks = video[0].PtsTicks;
-        double clipSeconds = (video[video.Count - 1].PtsTicks - baseTicks) / 10_000_000.0;
+        long endTicks = EndTicks(video);
+        double clipSeconds = (endTicks - baseTicks) / (double)TimeSpan.TicksPerSecond;
+        var coverage = new List<PresentationInterval>(audioTracks.Count);
 
         var inputs = new List<Mp4AudioInput>();
         int audioFrames = 0;
         foreach (var (kind, format) in audioTracks)
         {
             var track = audio[kind];
-            if (track is null || track.Frames.Count == 0) continue;
+            if (track is null || track.Frames.Count == 0)
+                throw new InvalidDataException($"Нет ожидаемых пакетов AAC ({kind}). Повтор можно сохранить повторно.");
+            coverage.Add(new PresentationInterval(
+                ((track.ExpectedStartTicks ?? baseTicks) - baseTicks) / (double)TimeSpan.TicksPerSecond,
+                ((track.ExpectedEndTicks ?? endTicks) - baseTicks) / (double)TimeSpan.TicksPerSecond));
             inputs.Add(new Mp4AudioInput(format, track.Frames, track.FirstPtsTicks - baseTicks));
             audioFrames += track.Frames.Count;
         }
@@ -73,10 +76,37 @@ public static class ReplaySaver
         var prepared = Mp4ProgressiveWriter.Prepare(videoFormat, new SnapshotSource(video), inputs);
         long prepareMs = sw.ElapsedMilliseconds;
 
+        DiskSpace.Require(filePath, prepared.TotalBytes, Loc.Text("клипа", "the clip"));
         Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
         string partPath = filePath + ".part";
+        var (fileBytes, openMs, writeMs, bufferedFlushMs) = WritePart(partPath, prepared, progress);
+        // Читаем закрытый .part до публикации. При несовпадении готовый файл
+        // остаётся доступен восстановлению, а вызывающий не объявляет успех.
+        try { Mp4Recording.Inspect(partPath).Require(clipSeconds, audioTracks.Count, video.Count, coverage); }
+        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+        {
+            throw new InvalidDataException($"Проверка MP4 не прошла ({ex.Message}). Файл оставлен: «{partPath}»", ex);
+        }
+        long publishStart = sw.ElapsedMilliseconds;
+        string published = Publish(partPath, filePath);
+        long ms = sw.ElapsedMilliseconds;
+        string fps = clipSeconds > 0.5 ? $", реально {video.Count / clipSeconds:F1} fps" : "";
+        Log.Info("Saver", $"Сохранено: {published} ({videoFormat.Width}x{videoFormat.Height}, {video.Count} кадров за {clipSeconds:F1} с{fps}, " +
+                          $"звук: {inputs.Count} дорожк., {audioFrames} кадров AAC); " +
+                          $"{fileBytes / (1024 * 1024)} МБ за {ms} мс" +
+                          (ms > 0 ? $", {fileBytes / 1024.0 / 1024 / (ms / 1000.0):F0} МБ/с" : ""));
+        Log.Info("Saver", $"Этапы: подготовка таблиц {prepareMs} мс, открытие+prealloc {openMs} мс, " +
+                          $"запись в FileStream {writeMs} мс, Flush {bufferedFlushMs} мс, " +
+                          $"публикация {ms - publishStart} мс");
+        return published;
+    }
+
+    private static (long Bytes, long OpenMs, long WriteMs, long FlushMs) WritePart(
+        string partPath, Mp4ProgressiveWriter.Prepared prepared, Action<double>? progress)
+    {
         long fileBytes;
         long openMs, writeMs, bufferedFlushMs;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         bool opened = false, written = false;
         try
         {
@@ -93,7 +123,13 @@ public static class ReplaySaver
                     long now = sw.ElapsedMilliseconds;
                     if (now - last > longest) { longest = now - last; slowAt = fraction; }
                     last = now;
-                    progress?.Invoke(fraction);
+                    if (progress is null) return;
+                    try { progress(fraction); }
+                    catch (Exception ex)
+                    {
+                        progress = null;
+                        Log.Warn("Saver", $"Обновление индикатора записи отключено: {ex.Message}");
+                    }
                 });
                 if (longest >= 250)
                     Log.Warn("Saver", $"Долгий участок записи: {longest} мс около {slowAt:P0} файла");
@@ -102,14 +138,15 @@ public static class ReplaySaver
                 file.Flush();
                 bufferedFlushMs = sw.ElapsedMilliseconds - bufferedFlushStart;
             }
-            if (fileBytes != new FileInfo(partPath).Length)
+            if (fileBytes != prepared.TotalBytes || fileBytes != new FileInfo(partPath).Length)
                 throw new InvalidDataException("Размер записанного клипа не соответствует таблицам MP4");
             written = true;
+            return (fileBytes, openMs, writeMs, bufferedFlushMs);
         }
         catch (IOException ex) when (DiskFull(ex))
         {
             throw new InsufficientDiskSpaceException(
-                $"Клип не поместился на диск: закончилось место в {Path.GetPathRoot(filePath)}. " +
+                $"Клип не поместился на диск: закончилось место в {Path.GetPathRoot(partPath)}. " +
                 "Освободите место или выберите другую папку записей.");
         }
         finally
@@ -120,19 +157,6 @@ public static class ReplaySaver
                 catch (Exception ex) { Log.Warn("Saver", $"Не удалось убрать незавершённый файл: {ex.Message}"); }
             }
         }
-
-        long publishStart = sw.ElapsedMilliseconds;
-        string published = Publish(partPath, filePath);
-        long ms = sw.ElapsedMilliseconds;
-        string fps = clipSeconds > 0.5 ? $", реально {video.Count / clipSeconds:F1} fps" : "";
-        Log.Info("Saver", $"Сохранено: {published} ({videoFormat.Width}x{videoFormat.Height}, {video.Count} кадров за {clipSeconds:F1} с{fps}, " +
-                          $"звук: {inputs.Count} дорожк., {audioFrames} кадров AAC); " +
-                          $"{fileBytes / (1024 * 1024)} МБ за {ms} мс" +
-                          (ms > 0 ? $", {fileBytes / 1024.0 / 1024 / (ms / 1000.0):F0} МБ/с" : ""));
-        Log.Info("Saver", $"Этапы: подготовка таблиц {prepareMs} мс, открытие+prealloc {openMs} мс, " +
-                          $"запись в FileStream {writeMs} мс, Flush {bufferedFlushMs} мс, " +
-                          $"публикация {ms - publishStart} мс");
-        return published;
     }
 
     private static FileStream OpenPartFile(string partPath, long preallocationSize)
@@ -168,7 +192,7 @@ public static class ReplaySaver
         }
         catch (Exception ex)
         {
-            string recovered = FileNaming.NextAvailablePath(filePath, File.Exists);
+            string recovered = FileNaming.NextAvailablePath(filePath);
             try
             {
                 File.Move(partPath, recovered);
@@ -186,6 +210,18 @@ public static class ReplaySaver
     }
 
     /// <summary>Кадры снимка для мультиплексора: время от начала клипа.</summary>
+    internal static long EndTicks(VideoSnapshot snapshot)
+    {
+        long end = long.MinValue;
+        // Выход может быть в порядке декодирования (включая B-кадры).
+        for (int i = 0; i < snapshot.Count; i++)
+        {
+            var frame = snapshot[i];
+            end = Math.Max(end, frame.PtsTicks + Math.Max(1, frame.DurationTicks));
+        }
+        return end;
+    }
+
     private sealed class SnapshotSource(VideoSnapshot snapshot) : IMp4VideoSource
     {
         private readonly long _base = snapshot[0].PtsTicks;

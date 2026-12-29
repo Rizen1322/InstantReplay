@@ -22,6 +22,7 @@ internal sealed class PipelineSession(long id)
     public DateTime StartedUtc { get; } = DateTime.UtcNow;
 
     public IScreenCapture? Capture;
+    public GpuInfo.Adapter? CaptureAdapter, EncoderAdapter;
     public VideoProcessorNv12? Processor;
     /// <summary>Уменьшение кадра Ланцошем до видеопроцессора; null — размер не меняется.</summary>
     public LanczosScaler? Scaler;
@@ -63,9 +64,8 @@ internal sealed class PipelineSession(long id)
 
 /// <summary>
 /// Брошенные конвейеры: видеокарта не отпустила их объекты, освобождать их под
-/// висящим потоком нельзя. Держим до конца процесса (финализатор на зависшем
-/// устройстве повесил бы сборку мусора), но не без счёта: каждый держит
-/// видеопамять, и после <see cref="Limit"/> штук повтор останавливается.
+/// висящим потоком нельзя. Без подтверждённой остановки держим до конца
+/// процесса. После <see cref="Limit"/> таких сеансов повтор останавливается.
 /// С хостом NVENC сюда попадают только зависшие захваты: энкодер в хосте
 /// просто убивается вместе с процессом.
 /// </summary>
@@ -79,12 +79,30 @@ internal static class AbandonedPipelines
     {
         lock (s_sessions)
         {
+            if (s_sessions.Contains(session)) return s_sessions.Count;
             s_sessions.Add(session);
             Log.Error("Engine", $"{session} брошен целиком: его объекты держит зависшая видеокарта " +
-                                $"(брошено за запуск: {s_sessions.Count} из {Limit})");
+                                $"(ожидают остановки: {s_sessions.Count} из {Limit})");
             return s_sessions.Count;
         }
     }
+
+    // Сюда попадают только сеансы с уже завершёнными обработчиками кадров.
+    // Даже если Stop завершился за мгновение до постановки продолжения,
+    // закрытие драйвера не должно выполняться под замком движка.
+    public static Task RetireAfterCaptureStop(PipelineSession session, Task stop) => Task.Run(async () =>
+    {
+        try
+        {
+            await stop.ConfigureAwait(false);
+            if (session.Capture?.StopCompleted != true) return;
+            session.DisposeOrdered();
+            if (!session.IsEmpty) return;
+            lock (s_sessions) s_sessions.Remove(session);
+            Log.Info("Engine", $"{session} освобождён после поздней остановки захвата");
+        }
+        catch (Exception ex) { Log.Error("Engine", $"Не удалось освободить {session}: {ex.Message}"); }
+    });
 
     public static int Count
     {

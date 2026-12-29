@@ -23,43 +23,48 @@ public partial class FilesPage : PageBase
         InitializeComponent();
         AddTips(Aside, "files");
         HideAsideWhenNarrow(AsideCol, Aside);
-        Action<StorageStats> onStatsChanged = stats => Dispatcher.BeginInvoke(() => ShowStats(stats));
-        Services.Storage.StatsChanged += onStatsChanged;
-        bool hookedWindowClose = false;
-        Loaded += (_, _) =>
-        {
-            Load();
-            if (!hookedWindowClose && Window.GetWindow(this) is { } window)
-            {
-                hookedWindowClose = true;
-                window.Closed += (_, _) => Services.Storage.StatsChanged -= onStatsChanged;
-            }
-        };
     }
 
     public override bool FillsWindow => true;
 
     public override void OnShown()
     {
+        Services.Storage.StatsChanged += OnStatsChanged;
         Load();
         ShowStats(Services.Storage.GetStats());
         _ = LoadTopGamesAsync();
     }
 
+    public override void OnHidden() => Services.Storage.StatsChanged -= OnStatsChanged;
+    public override void OnLanguageChanged() { if (IsPageActive) ShowStats(Services.Storage.GetStats()); }
+
+    private void OnStatsChanged(StorageStats stats) =>
+        Dispatcher.BeginInvoke(() => { if (IsPageActive) ShowStats(stats); });
+
     private void Load()
     {
         _loading = true;
         var s = Services.Settings.Current;
-        PathText.Text = s.SaveRootPath;
+        ShowRecordingFolder(s);
         ShotsPathText.Text = s.ScreenshotFolder;
-        GroupSub.Text = Loc.Text("Отдельная папка на каждую игру: ", "Separate folder for each game · ") + Path.Combine(s.SaveRootPath, "Counter-Strike 2");
         GroupByGame.IsChecked = s.GroupByGame;
         LimitBox.Text = s.AttachmentSizeMb.ToString();
         _loading = false;
     }
 
+    private void ShowRecordingFolder(AppSettings s)
+    {
+        PathText.Text = s.TemporarySaveRoot is null ? s.ConfiguredSaveRootPath :
+            Loc.Text("Временно · ", "Temporary · ") + s.SaveRootPath;
+        PathText.ToolTip = s.ConfiguredSaveRootPath;
+        GroupSub.Text = Loc.Text("Отдельная папка на каждую игру: ", "Separate folder for each game · ") + Path.Combine(s.SaveRootPath, "Counter-Strike 2");
+    }
+
     private void ShowStats(StorageStats stats)
     {
+        var current = Services.Settings.Current;
+        if (!string.Equals(stats.RootPath, current.SaveRootPath, StringComparison.OrdinalIgnoreCase)) return;
+        ShowRecordingFolder(current);
         CountText.Text = stats.ClipCount.ToString();
         UsedText.Text = ByteSize.Format(stats.FolderBytes);
         FreeText.Text = ByteSize.Format(stats.FreeDiskBytes);
@@ -88,8 +93,9 @@ public partial class FilesPage : PageBase
                 .Take(4)
                 .ToList());
         }
-        catch { return; }
+        catch (Exception ex) { Core.Logging.Log.Warn("Storage", $"Объём папок игр: {ex.Message}"); return; }
 
+        if (!IsPageActive || !string.Equals(root, Services.Settings.Current.SaveRootPath, StringComparison.OrdinalIgnoreCase)) return;
         TopGames.Children.Clear();
         TopGames.RowDefinitions.Clear();
         for (int i = 0; i < top.Count; i++)
@@ -160,10 +166,11 @@ public partial class FilesPage : PageBase
     {
         try
         {
-            Directory.CreateDirectory(folder);
-            string probe = Path.Combine(folder, $".aura-{Guid.NewGuid():N}.tmp");
-            File.WriteAllBytes(probe, []);
-            File.Delete(probe);
+            if (Core.SystemIntegration.InstallLocation.IsProgramFolder(folder, AppContext.BaseDirectory))
+                throw new IOException(Loc.Text(
+                    "При обновлении файлы программы заменяются. Выберите папку вне каталога приложения.",
+                    "Updates replace the program files. Choose a folder outside the application directory."));
+            SettingsManager.CheckWritableDirectory(folder);
             return true;
         }
         catch (Exception ex)

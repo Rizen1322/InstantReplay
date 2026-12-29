@@ -26,13 +26,15 @@ public sealed class VideoEncoder : IDisposable
     public event Action<EncodedFrame>? FrameEncoded;
 
     /// <summary>
-    /// Энкодер сломался и сам уже не оправится (неисправимая ошибка NVENC). Движок
-    /// пересобирает конвейер; прямой NVENC к этому моменту выключен до перезапуска,
-    /// так что новый энкодер будет MFT.
+    /// Неустранимый отказ действующего сеанса NVENC или MFT. Движок выбирает способ восстановления.
+
     /// </summary>
     public event Action<string>? Failed;
 
     public IMFMediaType? OutputMediaType { get; private set; }
+    // После первого выхода исходный тип может ещё читать сохраняющий поток.
+    // Держим его до общей остановки вместе с уточнённым типом.
+    private IMFMediaType? _initialOutputType;
 
     /// <summary>
     /// Независимая копия выходного типа — её отдают тем, кто переживёт энкодер.
@@ -74,12 +76,16 @@ public sealed class VideoEncoder : IDisposable
         var type = OutputMediaType;
         if (type is null) return null;
         try { return type.GetBlob(MediaTypeAttributeKeys.MpegSequenceHeader); }
-        catch { return null; }
+        catch (Exception ex) { ReportOptionalMftError(1, "MpegSequenceHeader", ex); return null; }
     }
 
     public int Width { get; private set; }
     public int Height { get; private set; }
     public int Fps { get; private set; }
+    internal VideoCodec ActiveCodec { get; private set; }
+    internal string? AppliedRateControl { get; private set; }
+    internal long? MftAdapterLuid { get; private set; }
+    internal int? HostProcessId => (_nvenc as RemoteNvencSession)?.ProcessId;
 
     /// <summary>Читаемое имя выбранного MFT, например "NVIDIA H.264 Encoder MFT".</summary>
     public string EncoderName { get; private set; } = "";
@@ -98,15 +104,20 @@ public sealed class VideoEncoder : IDisposable
     private volatile bool _running;
     private volatile bool _mftDraining;
     private int _disposeStarted;
+    private int _abandonStopRequested;
     private volatile bool _resourcesAbandoned;
     internal bool ResourcesAbandoned { get => _resourcesAbandoned; private set => _resourcesAbandoned = value; }
     private long _lastDeliveredDts = long.MinValue;
+    private long _lastQueuedPts = long.MinValue;
+    /// <summary>Последняя метка показа уже принятого входа, до перестановки B-кадров.</summary>
+    public long LastQueuedPts => Interlocked.Read(ref _lastQueuedPts);
 
-    internal void WaitForOutputThrough(long ticks)
+    internal bool WaitForOutputThrough(long ticks)
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();
         while (_running && Interlocked.Read(ref _lastDeliveredDts) < ticks && clock.ElapsedMilliseconds < 2000)
             Thread.Sleep(5);
+        return Interlocked.Read(ref _lastDeliveredDts) >= ticks;
     }
 
     // Запросы NeedInput от MFT. КРИТИЧНО: запрос нельзя терять — асинхронный MFT
@@ -137,20 +148,15 @@ public sealed class VideoEncoder : IDisposable
     private readonly Queue<EncoderInputFrame> _inputQueue = new();
     private readonly object _queueLock = new();
 
-    // Семафор — это ТОЛЬКО «разбудить того, кто ждёт кадр», а не счётчик кадров:
-    // сколько кадров на самом деле лежит в очереди, знает _inputQueue. Раньше
-    // считалось, что сигнал == кадр, и счётчик расходился с глубиной очереди:
-    // вытеснение кадра пыталось его уменьшить проверкой CurrentCount и отдельным
-    // Wait(0) (между ними счётчик менялся), TakeInput съедал сигнал и возвращал
-    // false на пустой очереди, а Clear при закрытии сигналы не трогал вовсе.
-    // Лишние разрешения будили вхолостую, а потерянное заставляло ждать кадр,
-    // который уже лежит в очереди, до самого таймаута. Источник правды — очередь,
-    // см. TakeInput.
+    // Один сигнал на прирост очереди. При замене кадра её глубина не меняется,
+    // даже если потребитель уже забрал сигнал и ещё ждёт _queueLock.
+    // Дополнительное пробуждение допустимо только при остановке.
     private readonly SemaphoreSlim _inputAvailable = new(0);
     private long _frameDurationTicks;
 
     /// <summary>Кольцо текстур-копий на входе (см. <see cref="EncoderTexturePool"/>).</summary>
     private EncoderTexturePool? _copyPool;
+    private EncoderSurfaceBudget _surfaceBudget;
 
     // CFR: таймстампы кадров квантуются к сетке 1/fps. Сырые времена WGC привязаны
     // к vsync монитора (на 144 Гц — интервалы 13.9/20.8 мс вперемешку) — плееры
@@ -181,9 +187,7 @@ public sealed class VideoEncoder : IDisposable
 
     /// <summary>Читается один раз: смена сетки посреди записи разорвала бы PTS.</summary>
     private readonly bool _pullPacing = PullPacing.Enabled;
-    private readonly object _pullLock = new();
     private PullCandidate _pullCandidate;
-    private long _pullSequence;
     private long _pullLastClosedSlot = -1;
     private long _pullLastContentTicks = long.MinValue;
     private long _pullLastPreparedSlot = -1;
@@ -259,23 +263,42 @@ public sealed class VideoEncoder : IDisposable
     /// <summary>Сколько кадров сейчас ждёт в очереди — для посекундной диагностики.</summary>
     public int QueueDepth { get { lock (_queueLock) return _inputQueue.Count; } }
 
-    /// <summary>
-    /// Очередь забита: новый реальный кадр войдёт в неё только вместо другого.
-    ///
-    /// Нужна ДО преобразования кадра в NV12. Раньше порядок был обратный: кадр
-    /// сначала прогонялся через видеопроцессор и копировался в пул, и лишь потом
-    /// выяснялось, что в очереди нет места и кто-то будет вытеснен. Пока энкодер
-    /// работает, это стоит недорого. Но когда он встаёт — а встаёт он ровно тогда,
-    /// когда видеокарта занята игрой, — получается худшее из возможного: на
-    /// перегруженной видеокарте мы делаем по сорок преобразований в секунду, все
-    /// результаты выбрасываем и этим же продлеваем затор. В логе такой эпизод
-    /// выглядел как «запросов MFT 0, очередь 33/33, дропов 46» подряд секунд по
-    /// двадцать.
-    /// </summary>
+    /// <summary>Свободных мест для повторов нет.</summary>
     public bool InputQueueSaturated { get { lock (_queueLock) return _inputQueue.Count >= _maxInputQueue; } }
 
-    /// <summary>Кадры, не дошедшие даже до преобразования: очередь была забита.</summary>
+    // До преобразования в NV12 отсекаем кадр, только если он вытеснит
+    // другой настоящий кадр. Место повтора всегда доступно свежему изображению.
+    internal bool ShouldDeferConversion
+    {
+        get
+        {
+            lock (_queueLock)
+                return _inputQueue.Count >= _maxInputQueue && FirstDuplicateIndexLocked() < 0;
+        }
+    }
+
+    private int FirstDuplicateIndexLocked()
+    {
+        int index = 0;
+        foreach (var frame in _inputQueue)
+        {
+            if (frame.IsDuplicate) return index;
+            index++;
+        }
+        return -1;
+    }
+
+    /// <summary>Попытки преобразования при полной очереди. Один кадр может быть отложен несколько раз.</summary>
     public long FramesSkippedBeforeConvert;
+    public long FramesDeferredBeforeConvert;
+    private long _lastDeferredSource = long.MinValue;
+
+    internal void NoteSaturatedInput(long sourceTimestamp)
+    {
+        Interlocked.Increment(ref FramesSkippedBeforeConvert);
+        if (Interlocked.Exchange(ref _lastDeferredSource, sourceTimestamp) != sourceTimestamp)
+            Interlocked.Increment(ref FramesDeferredBeforeConvert);
+    }
     public long FramesSkippedSameSlot;
 
     /// <summary>Размер кольца текстур и потолок очереди — их считает бюджет видеопамяти.</summary>
@@ -295,8 +318,11 @@ public sealed class VideoEncoder : IDisposable
     public void Initialize(ID3D11Device device, int width, int height, int fps, long bitrateBps,
                            VideoCodec codec, bool preferTenBit = false)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeStarted) != 0, this);
         _device = device;
         Width = width; Height = height; Fps = fps;
+        ActiveCodec = codec;
+        AppliedRateControl = null;
         _frameDurationTicks = 10_000_000L / fps;
 
         // Десять бит просим у HEVC и AV1. У H.264 десятибитный профиль почти не
@@ -310,14 +336,31 @@ public sealed class VideoEncoder : IDisposable
         // вперёд, адаптивное квантование, B-кадры). Не открылся — обычный путь MFT.
         if (TryInitializeNvenc(device, width, height, fps, bitrateBps, codec)) return;
 
-        _copyPool = new EncoderTexturePool(device, width, height, TenBit);
-        _maxInputQueue = Math.Max(8, _copyPool.Slots - 8); // запас на кадры в работе у MFT
+        try { InitializeMft(device, width, height, fps, bitrateBps, codec); }
+        catch
+        {
+            // Даже отказ SetOutputType происходит после открытия аппаратной сессии.
+            // Освободить её до следующей попытки, независимо от вызывающего кода.
+            Dispose();
+            throw;
+        }
+    }
+
+    private void InitializeMft(ID3D11Device device, int width, int height, int fps, long bitrateBps,
+                               VideoCodec codec)
+    {
         // Слот входа возвращается в пул, только когда MFT сам отпустил образец (см.
         // MftTrackedSamples). Не вышло завести отслеживание — прежний порядок по выходам.
         try
         {
             var tracked = new MftTrackedSamples();
             tracked.Released += texture => _copyPool?.Release(texture);
+            tracked.CallbackFailed += ex =>
+            {
+                string message = $"MFT не вернул входной образец (0x{ErrorCode(ex):X8}): {ex.Message}";
+                if (_running && ReferenceEquals(_mftTracked, tracked)) FailWorkerOnce(message);
+                else Log.Warn("Encoder", message);
+            };
             _mftTracked = tracked;
         }
         catch (Exception ex) { Log.Warn("Encoder", $"Отслеживание входов MFT недоступно ({ex.Message}) — слот по выходу"); }
@@ -328,10 +371,11 @@ public sealed class VideoEncoder : IDisposable
 
         Guid subtype = HardwareEncoders.SubtypeFor(codec);
 
-        (_transform, EncoderName) = HardwareEncoders.Find(subtype, AdapterLuidOf(device)) is { } found
+        (_transform, EncoderName) = HardwareEncoders.Find(subtype, AdapterLuidOf(device), out var mftLuid) is { } found
             ? found
             : throw new NotSupportedException($"Аппаратный энкодер {codec} не найден. " +
                "Проверьте драйвер GPU или выберите H264.");
+        MftAdapterLuid = mftLuid;
         EncoderVendor = HardwareEncoders.VendorOf(EncoderName);
         EncoderLabel = $"{codec.ToString().ToLowerInvariant()}_{HardwareEncoders.VendorTag(EncoderName)}";
 
@@ -347,60 +391,15 @@ public sealed class VideoEncoder : IDisposable
         _codecApi = CodecApi.For(_transform);
         ConfigureCodecApiEarly(bitrateBps);
 
-        // --- Выходной (сжатый) тип: у энкодеров задаётся ПЕРВЫМ ---
-        var outType = MediaFactory.MFCreateMediaType();
-        outType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
-        outType.Set(MediaTypeAttributeKeys.Subtype, subtype);
-        outType.Set(MediaTypeAttributeKeys.AvgBitrate, (uint)bitrateBps);
-        outType.Set(MediaTypeAttributeKeys.FrameSize, PackLong(width, height));
-        outType.Set(MediaTypeAttributeKeys.FrameRate, PackLong(fps, 1));
-        outType.Set(MediaTypeAttributeKeys.InterlaceMode, (uint)VideoInterlaceMode.Progressive);
-        // GOP 2 секунды: буфер режется по ключевым кадрам, значит минимальная
-        // "гранулярность" начала клипа = 2 сек — разумный компромисс размер/точность.
-        outType.Set(MediaTypeAttributeKeys.MaxKeyframeSpacing, (uint)(fps * 2));
-        if (codec == VideoCodec.H264)
-            outType.Set(MediaTypeAttributeKeys.Mpeg2Profile, 100u /* eAVEncH264VProfile_High */);
-        else
-            // Номера профилей у HEVC и AV1 совпадают: eAVEncH265VProfile_Main_420_8/10
-            // и eAVEncAV1VProfile_Main_420_8/10 — это 1 и 2 (codecapi.h).
-            outType.Set(MediaTypeAttributeKeys.Mpeg2Profile, TenBit ? Main10Profile : Main8Profile);
-        SetColorInfo(outType);
-        _transform.SetOutputType(0, outType, 0);
-        OutputMediaType = outType;
-
-        LogInputFormats();
-
-        // --- Входной тип: NV12 или P010 того же размера ---
-        //
-        // Порядок здесь обратный привычному: выходной тип у энкодеров задаётся
-        // первым, а профиль живёт именно в нём. Поэтому десятибитный профиль
-        // приходится объявлять ДО того, как выяснится, примет ли энкодер P010 на
-        // вход. Если не примет, ниже мы переобъявим оба типа восьмибитными: пока
-        // поток не пошёл, менять типы можно сколько угодно.
-        if (!TrySetInputFormat(width, height, fps, TenBit) && TenBit)
-        {
-            Log.Info("Encoder", "Энкодер не принял P010 — возвращаюсь к восьми битам");
-            TenBit = false;
-
-            // Профиль живёт в выходном типе, поэтому его надо переобъявить целиком.
-            var eightBitOut = MediaFactory.MFCreateMediaType();
-            outType.CopyAllItems(eightBitOut);
-            eightBitOut.Set(MediaTypeAttributeKeys.Mpeg2Profile, Main8Profile);
-            _transform.SetOutputType(0, eightBitOut, 0);
-            OutputMediaType = eightBitOut;
-            outType.Dispose();
-
-            if (!TrySetInputFormat(width, height, fps, tenBit: false))
-                throw new InvalidOperationException("Энкодер не принял ни P010, ни NV12");
-
-            // Пул создавался в расчёте на десять бит, то есть на кадр вдвое тяжелее.
-            // На восьми битах в тот же бюджет видеопамяти помещается вдвое больше
-            // кадров, и отдавать этот запас незачем: от числа слотов зависит глубина
-            // входной очереди, то есть то, сколько конвейер выдержит без потерь.
-            _copyPool?.Dispose();
-            _copyPool = new EncoderTexturePool(device, width, height, tenBit: false);
-            _maxInputQueue = Math.Max(8, _copyPool.Slots - 8);
-        }
+        // Выходная конфигурация задаётся перед входной. При отказе любой
+        // половины десятибитной пары согласовываем оба типа заново.
+        TenBit = MftFormatNegotiation.Configure(TenBit, codec,
+            tenBit => SetOutputFormat(subtype, codec, width, height, fps, bitrateBps, tenBit),
+            tenBit => SetInputFormat(width, height, fps, tenBit));
+        _surfaceBudget = EncoderSurfaceBudget.Plan(EncoderSurfaceBudget.Available(device),
+            width, height, TenBit, _pullPacing);
+        _copyPool = new EncoderTexturePool(device, _surfaceBudget);
+        _maxInputQueue = _surfaceBudget.QueueLength;
 
         if (TenBit) Log.Info("Encoder", "Глубина цвета: десять бит (P010, профиль Main 4:2:0 10)");
 
@@ -408,6 +407,7 @@ public sealed class VideoEncoder : IDisposable
 
         _eventGen = _transform.QueryInterface<IMFMediaEventGenerator>();
 
+        _adapterClock.Restart();
         _running = true;
         _transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, UIntPtr.Zero);
         _transform.ProcessMessage(TMessageType.MessageNotifyStartOfStream, UIntPtr.Zero);
@@ -419,23 +419,16 @@ public sealed class VideoEncoder : IDisposable
         _pacerThread = new Thread(PacerLoop) { IsBackground = true, Name = "VideoEncoder.Pacer", Priority = ThreadPriority.AboveNormal };
         _pacerThread.Start();
 
-        int slots = _copyPool.Slots;
         Log.Info("Encoder", $"HW-энкодер инициализирован: {codec}, {width}x{height}@{fps}, {bitrateBps / 1_000_000} Mbps");
-        Log.Info("Encoder", $"Очередь кодирования: {_maxInputQueue} кадров " +
-            $"(~{_maxInputQueue * 1000 / Math.Max(fps, 1)} мс запаса), пул {slots} текстур " +
-            $"= {(long)width * height * 3 / 2 * slots / (1024 * 1024)} МБ видеопамяти");
+        LogSurfaceBudget();
     }
 
     // ---------------- NVENC напрямую ----------------
     //
-    // УСТРОЙСТВО. У NVENC своё устройство D3D11 на той же видеокарте, как в OBS
-    // (plugins/obs-nvenc/nvenc-d3d11.c). Захват и пейсер копируют кадры в общие
-    // текстуры пула на своём устройстве (keyed mutex, см. EncoderTexturePool), а
-    // поток NVENC переносит каждый кадр в собственную входную текстуру на своём.
-    // Прежде NVENC работал на общем с захватом устройстве, и драйвер внутри вызова
-    // NVENC держал замок этого устройства, пока наши потоки захвата, пейсера и
-    // копий ждали его же: в играх конвейер вставал намертво.
+    // По умолчанию NVENC использует то же устройство D3D11, что и захват.
+    // Для отдельного процесса применяются общие текстуры с keyed mutex.
     //
+
     // ПОТОК ОДИН. Подача, забор выхода и снятие отображения идут из одного потока,
     // как у OBS. Прежде подача и выдача шли из двух потоков параллельно.
 
@@ -498,7 +491,8 @@ public sealed class VideoEncoder : IDisposable
     }
 
     private NvencLoadAdapter? _nvencAdapter;
-    private (int Multipass, bool Aq)? _pendingReconfigure;
+    private sealed record ReconfigureRequest(int Multipass, bool Aq, int? Level, string Reason, int Attempt = 1);
+    private ReconfigureRequest? _pendingReconfigure;
 
     /// <summary>Настройки NVENC сейчас, коротко для строки провала; пусто — кодирует MFT.</summary>
     public string NvencDescription
@@ -531,10 +525,17 @@ public sealed class VideoEncoder : IDisposable
     public bool DirectNvenc => _nvenc is not null;
 
     /// <summary>Ресурсы кодирования для строки диагностики памяти.</summary>
-    public string ResourceSummary() => _nvenc is { } session
-        ? $"NVENC напрямую: входных поверхностей {_nvencInputs.Length}, выходных буферов {session.Settings.BufferCount}, " +
-          $"общий пул {_copyPool?.Slots ?? 0} слотов"
-        : $"MFT: пул копий {_copyPool?.Slots ?? 0} слотов";
+    public string ResourceSummary() => _copyPool is { } pool
+        ? $"{(_nvenc is null ? "MFT" : "NVENC")}: {_surfaceBudget.Describe(pool.AllocatedSlots, pool.AllocatedRepeats)}"
+        : "пул закрыт";
+
+    private void LogSurfaceBudget()
+    {
+        string info = $"Очередь кодирования: {_maxInputQueue} кадров, {ResourceSummary()}";
+        if (_surfaceBudget.OverBudget)
+            Log.Warn("Encoder", info + ". Минимальное число поверхностей превышает ориентир, очередь сокращена");
+        else Log.Info("Encoder", info);
+    }
 
     /// <summary>Поток готов к записи в файл: энкодер знает свои заголовки.</summary>
     public bool StreamReady => _nvenc is not null || OutputMediaType is not null;
@@ -561,7 +562,7 @@ public sealed class VideoEncoder : IDisposable
                 var reason = device.DeviceRemovedReason;
                 if (reason.Failure) return $"{name}: 0x{unchecked((uint)reason.Code):X8}";
             }
-            catch { }
+            catch (Exception ex) { Log.Warn("Encoder", $"Не прочитано состояние устройства {name}: {ex.Message}"); }
         }
         return null;
     }
@@ -574,15 +575,20 @@ public sealed class VideoEncoder : IDisposable
         if (DirectNvencDisabled)
         {
             Interlocked.Increment(ref NvencStats.FallbackCount);
+            Log.Info("Encoder", "Выбран MFT: прямой NVENC отключён после ошибки в этом запуске");
             return false;
         }
         string adapter = AdapterDescriptionOf(device);
-        if (!NvencSession.Available(adapter)) return false;
-
-        // Сначала отдельный процесс: зависший в нём драйвер не держит Aura (см.
-        // RemoteNvencSession). Не поднялся — кодируем в своём процессе, как раньше.
-        if (!RemoteHostDisabled && TryInitializeRemoteNvenc(device, width, height, fps, bitrateBps, codec))
+        if (!NvencSession.Available(adapter))
+        {
+            Log.Info("Encoder", $"Выбран MFT: прямой NVENC недоступен для адаптера «{adapter}»");
+            return false;
+        }
+        if (RemoteHostDisabled)
+            Log.Info("Encoder", "Пробую NVENC в процессе Aura: отдельный процесс не запрошен или отключён");
+        else if (TryInitializeRemoteNvenc(device, width, height, fps, bitrateBps, codec))
             return true;
+
 
         ID3D11Device? encoderDevice = null;
         ID3D11DeviceContext? encoderContext = null;
@@ -599,7 +605,9 @@ public sealed class VideoEncoder : IDisposable
             encoderDevice = device.QueryInterface<ID3D11Device>();
             encoderContext = encoderDevice.ImmediateContext;
 
+            long limit = EncoderSurfaceBudget.Available(device);
             var config = NvencSession.ConfigFor(codec, width, height, fps, bitrateBps, TenBit, BitrateMode);
+            config.BufferCount = EncoderSurfaceBudget.RequestedInputs(limit, width, height, TenBit, _pullPacing, config.BufferCount);
             session = NvencSession.TryCreate(encoderDevice.NativePointer, config, out string error);
             if (session is null)
             {
@@ -628,12 +636,10 @@ public sealed class VideoEncoder : IDisposable
             for (int i = 0; i < buffers; i++)
                 inputs[i] = EncoderTexturePool.KeepResident(Aura.Core.Diagnostics.GpuResourceLedger.Track(encoderDevice.CreateTexture2D(inputDesc), "входы NVENC"));
             // Обычный пул на устройстве захвата: очередь плюс запас, без ключей.
-            // На 1440p60 и тяжелее пул 12 слотов вместо 24: очередь там в рабочих
-            // сессиях не глубже одного кадра (8 ноября 2026), а 12 кадров P010 —
-            // это 130 МБ видеопамяти, которые нужны игре. Ниже — как было.
             bool heavyStream = !NvencSession.UsesExtras(width, height, fps);
-            pool = new EncoderTexturePool(device, width, height, tenBit,
-                                          minSlots: heavyStream ? 12 : 24, maxSlots: heavyStream ? 12 : 96);
+            _surfaceBudget = EncoderSurfaceBudget.Plan(limit, width, height, tenBit, _pullPacing,
+                buffers, maxSlots: heavyStream ? 12 : 96);
+            pool = new EncoderTexturePool(device, _surfaceBudget);
             // Пул сломан, а не NVENC: пересобираем конвейер, прямой NVENC не запрещаем
             pool.Corrupted += reason =>
             {
@@ -649,6 +655,7 @@ public sealed class VideoEncoder : IDisposable
             _nvencInputs = inputs;
             _copyPool = pool;
             TenBit = tenBit;
+            AppliedRateControl = config.RateMode == 1 ? "CQ (VBR)" : "CBR";
             _nvenc = session;
         }
         catch (Exception ex)
@@ -663,7 +670,7 @@ public sealed class VideoEncoder : IDisposable
             return false;
         }
 
-        StartNvenc(session, width, height, fps, bitrateBps, codec, "на устройстве захвата, один поток");
+        StartNvenc(session, width, height, fps, bitrateBps, codec, "в процессе Aura, на устройстве захвата, один поток");
         return true;
     }
 
@@ -671,36 +678,34 @@ public sealed class VideoEncoder : IDisposable
     private void StartNvenc(INvencSession session, int width, int height, int fps, long bitrateBps,
                             VideoCodec codec, string where)
     {
-        _maxInputQueue = Math.Max(8, _copyPool!.Slots - 4);
+        _maxInputQueue = _surfaceBudget.QueueLength;
         _nvencHeader = session.SequenceHeader();
 
         EncoderName = "NVIDIA NVENC (напрямую)";
         EncoderVendor = "NVIDIA";
         EncoderLabel = $"{codec.ToString().ToLowerInvariant()}_nvenc";
 
+        _adapterClock.Restart();
         _running = true;
         _eventThread = new Thread(NvencLoop) { IsBackground = true, Name = "VideoEncoder.Nvenc", Priority = ThreadPriority.AboveNormal };
         _eventThread.Start();
         _pacerThread = new Thread(PacerLoop) { IsBackground = true, Name = "VideoEncoder.Pacer", Priority = ThreadPriority.AboveNormal };
         _pacerThread.Start();
 
-        long frameBytes = TenBit ? (long)width * height * 3 : (long)width * height * 3 / 2;
-        int inputs = session is RemoteNvencSession ? session.Settings.BufferCount : _nvencInputs.Length;
         Log.Info("Encoder", $"HW-энкодер: NVENC напрямую ({where}), {codec}, " +
                             $"{width}x{height}@{fps}, {bitrateBps / 1_000_000} Мбит/с " +
                             $"({RateControlPolicy.For(BitrateMode, codec, width, height, fps, bitrateBps, NvencSession.UsesExtras(width, height, fps))}); " +
                             session.Describe());
         if (session.RcInfo() is { Length: > 0 } rc) Log.Info("Encoder", $"NVENC, битрейт: {rc}");
-        Log.Info("Encoder", $"Очередь кодирования: {_maxInputQueue} кадров, общий пул {_copyPool.Slots} " +
-                            $"+ входов энкодера {inputs} = " +
-                            $"{frameBytes * (_copyPool.Slots + inputs) / (1024 * 1024)} МБ видеопамяти");
+        LogSurfaceBudget();
     }
 
     // ---------------- NVENC в отдельном процессе ----------------
 
     /// <summary>
-    /// Хост NVENC выключен: нет AURA_NVENC_HOST=1 или хост уже не раз умирал за этот
-    /// запуск. Тогда NVENC работает в процессе Aura, как до выноса.
+    /// Хост требует явного разрешения. Исчерпание лимита отказов
+    /// блокирует также локальный NVENC через DirectNvencDisabled.
+
     /// </summary>
     // По умолчанию NVENC работает в процессе Aura на устройстве захвата: хост с отдельным
     // устройством и keyed mutex под RE4 давал 78–86% настоящих кадров и остановки по
@@ -711,9 +716,8 @@ public sealed class VideoEncoder : IDisposable
         Volatile.Read(ref s_hostFailures) >= MaxHostFailures;
 
     /// <summary>
-    /// Сколько раз хост NVENC умирал или зависал. Каждый раз Aura поднимает новый —
-    /// с тем же NVENC, поэтому повтор не очищается. После третьего раза видеокарта
-    /// явно не в порядке: дальше MFT, как раньше после первого зависания.
+    /// Отказы с паузой не более получаса между соседними событиями.
+
     /// </summary>
     private static int s_hostFailures;
     private const int MaxHostFailures = 3;
@@ -732,18 +736,47 @@ public sealed class VideoEncoder : IDisposable
         remote.Kill(reason, expected: true);
     }
 
+    /// <summary>
+    /// Остановить генерацию повторов и подачу, не ожидая зависшего драйвера.
+    /// Ресурсы остаются у PipelineSession до подтверждённой остановки.
+    /// </summary>
+    internal void StopAbandonedWork()
+    {
+        if (Interlocked.Exchange(ref _abandonStopRequested, 1) != 0) return;
+        PreparePullFrame = null;
+        _running = false;
+        _mftDraining = false;
+        if (Volatile.Read(ref _disposeStarted) == 0)
+        {
+            _needInput.Release();
+            _inputAvailable.Release();
+        }
+        AbortHost("конвейер брошен", countFailure: false);
+    }
+
     /// <summary>Когда хост отказал последний раз (Environment.TickCount64).</summary>
     private static long s_lastHostFailure;
+    private static readonly object HostFailureLock = new();
+    private int _hostFailureCounted;
 
     /// <summary>Полчаса без отказов — прошлые отказы забываются: долгая сессия не копит их до MFT.</summary>
     private const long HostFailureMemoryMs = 30 * 60 * 1000;
 
-    private static void NoteHostFailure()
+    internal static int FailuresAfter(int count, long last, long now) =>
+        count == 0 || now - last > HostFailureMemoryMs ? 1 : count + 1;
+
+    private void NoteHostFailure()
     {
-        long now = Environment.TickCount64;
-        long last = Interlocked.Exchange(ref s_lastHostFailure, now);
-        if (last != 0 && now - last > HostFailureMemoryMs) Interlocked.Exchange(ref s_hostFailures, 0);
-        int failures = Interlocked.Increment(ref s_hostFailures);
+        if (Interlocked.Exchange(ref _hostFailureCounted, 1) != 0) return;
+        int failures;
+        lock (HostFailureLock)
+        {
+            long now = Environment.TickCount64;
+            failures = FailuresAfter(s_hostFailures, s_lastHostFailure, now);
+            Volatile.Write(ref s_hostFailures, failures);
+            s_lastHostFailure = now;
+        }
+
         if (failures >= MaxHostFailures)
         {
             DirectNvencDisabled = true;
@@ -751,16 +784,19 @@ public sealed class VideoEncoder : IDisposable
         }
     }
 
-    private static readonly Lazy<int> s_gpuPriorityClass = new(() =>
-        Hardware.GpuScheduling.HagsEnabled() == false
+    internal static int HostGpuPriority(bool? hagsEnabled) =>
+        hagsEnabled == false
             ? Interop.NativeMethods.D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME
-            : Interop.NativeMethods.D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH);
+            : Interop.NativeMethods.D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH;
 
     private bool TryInitializeRemoteNvenc(ID3D11Device device, int width, int height, int fps, long bitrateBps, VideoCodec codec)
     {
         if (AdapterLuidOf(device) is not long luid) return false;
+        long limit = EncoderSurfaceBudget.Available(device);
         var config = NvencSession.ConfigFor(codec, width, height, fps, bitrateBps, TenBit, BitrateMode);
-        var session = RemoteNvencSession.TryStart(luid, s_gpuPriorityClass.Value, config, out string error);
+        config.BufferCount = EncoderSurfaceBudget.RequestedInputs(limit, width, height, TenBit, _pullPacing, config.BufferCount);
+        int priority = HostGpuPriority(Hardware.GpuScheduling.HagsEnabled(luid));
+        var session = RemoteNvencSession.TryStart(luid, priority, config, out string error);
         if (session is null)
         {
             Log.Info("Encoder", $"Хост NVENC не поднялся ({error}) — NVENC в процессе Aura");
@@ -771,7 +807,9 @@ public sealed class VideoEncoder : IDisposable
         try
         {
             bool tenBit = session.Settings.TenBit == 1;
-            pool = new EncoderTexturePool(device, forHost: true, width, height, tenBit, slots: 24);
+            _surfaceBudget = EncoderSurfaceBudget.Plan(limit, width, height, tenBit, _pullPacing,
+                session.Settings.BufferCount, maxSlots: 24);
+            pool = new EncoderTexturePool(device, forHost: true, width, height, tenBit, slots: _surfaceBudget.Slots);
             if (!session.Attach(pool.SharedHandles, out string attachError))
                 throw new InvalidOperationException(attachError);
             pool.Corrupted += reason =>
@@ -789,6 +827,7 @@ public sealed class VideoEncoder : IDisposable
             _nvencInputs = [];
             _copyPool = pool;
             TenBit = tenBit;
+            AppliedRateControl = config.RateMode == 1 ? "CQ (VBR)" : "CBR";
         }
         catch (Exception ex)
         {
@@ -810,7 +849,7 @@ public sealed class VideoEncoder : IDisposable
             using var adapter = dxgiDevice.GetAdapter();
             return adapter.Description.Description;
         }
-        catch { return ""; }
+        catch (Exception ex) { Log.Warn("Encoder", $"Не удалось определить адаптер NVENC: {ex.Message}"); return ""; }
     }
 
     /// <summary>
@@ -850,16 +889,15 @@ public sealed class VideoEncoder : IDisposable
                 // Проверка в --dev: энкодер один раз замолкает, как при зависании
                 if (Interlocked.Exchange(ref TestStallMs, 0) is int stallMs and > 0) Thread.Sleep(stallMs);
                 bool worked = false;
-                while (session.PendingCount > 0 && session.TryGet(0) is { } done)
+                while (!_nvencFailed && session.PendingCount > 0 && session.TryGet(0) is { } done)
                 {
                     DeliverNvenc(done.Data, done.Pts, done.PictureType, reorderTicks);
                     worked = true;
-                    if (session.ReleaseFailed)
-                    {
-                        FailNvenc("NVENC не отпустил буфер выхода или вход (UnlockBitstream/UnmapInputResource)");
-                        break;
-                    }
+                    if (session.ReleaseFailed) break;
                 }
+                // Ошибка может прийти вместе с последним целым кадром. До
+                // следующей CopyResource её должен обработать верх цикла.
+                if (!_running || _nvencFailed || session.ReleaseFailed || session is RemoteNvencSession { Dead: true }) continue;
                 if (session.PendingCount < buffers && TakeInput(0, out var item))
                 {
                     SubmitNvenc(session, item);
@@ -876,62 +914,40 @@ public sealed class VideoEncoder : IDisposable
                 {
                     // Буфер свободен: ждём кадр, но не дольше пары миллисекунд, если
                     // в работе есть выходы, которые пора забирать
-                    Volatile.Write(ref _inputRequestWaitingForFrame, 1);
-                    bool got;
-                    EncoderInputFrame next;
-                    try { got = TakeInput(session.PendingCount > 0 ? 2 : 20, out next); }
-                    finally { Volatile.Write(ref _inputRequestWaitingForFrame, 0); }
-                    if (got) SubmitNvenc(session, next);
+                    if (TakeInput(session.PendingCount > 0 ? 2 : 20, out var next))
+                        SubmitNvenc(session, next);
                 }
             }
             catch (Exception ex)
             {
                 if (!_running) break;
-                Log.Error("Encoder", ex);
-                Thread.Sleep(5);
+                FailNvenc($"Ошибка подачи или получения NVENC (0x{ErrorCode(ex):X8}): {ex.Message}");
             }
         }
     }
 
-    /// <summary>
-    /// Взять кадр из очереди, подождав не дольше <paramref name="timeoutMs"/>.
-    ///
-    /// Сигнал семафора — только повод заглянуть в очередь, а не «кадр»: кадры
-    /// считает сама очередь под _queueLock. Поэтому ждём сигнал, затем проверяем
-    /// очередь, и если она пуста (сигналов могло накопиться больше, чем кадров, —
-    /// их не трогают при вытеснении и Clear), ждём следующий сигнал с остатком
-    /// таймаута. Под _queueLock семафор не ждём: иначе Enqueue не отпустит замок
-    /// и сигнала не будет никогда.
-    /// </summary>
+    // NVENC запрашивает кадр сам. У MFT запросы считаются в TransformNeedInput.
     private bool TakeInput(int timeoutMs, out EncoderInputFrame item)
     {
+        if (!TryDequeueInput(timeoutMs, out item)) return false;
+        Interlocked.Increment(ref InputRequests);
+        return true;
+    }
+
+    private bool TryDequeueInput(int timeoutMs, out EncoderInputFrame item)
+    {
         item = default;
-        long startQpc = System.Diagnostics.Stopwatch.GetTimestamp();
-        while (true)
+        if (!_inputAvailable.Wait(timeoutMs) || Volatile.Read(ref _abandonStopRequested) != 0)
+            return false;
+
+        lock (_queueLock)
         {
-            int remainingMs = 0;
-            if (timeoutMs > 0)
-            {
-                long elapsedMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(startQpc).TotalMilliseconds;
-                remainingMs = (int)Math.Max(0L, timeoutMs - elapsedMs);
-            }
-
-            bool signaled = _inputAvailable.Wait(remainingMs);
-
-            lock (_queueLock)
-            {
-                if (_inputQueue.Count > 0)
-                {
-                    item = _inputQueue.Dequeue();
-                    NoteDequeued(item);
-                    Interlocked.Increment(ref InputRequests);
-                    return true;
-                }
-            }
-
-            // Сигнал был, но кадр успели забрать/вытеснить — ждём следующий.
-            if (!signaled || remainingMs == 0) return false;
+            // При остановке поток будят и без кадра. При тайм-ауте Wait
+            // пришедший одновременно кадр остаётся вместе со своим сигналом.
+            if (!_running || !_inputQueue.TryDequeue(out item)) return false;
         }
+        NoteDequeued(item);
+        return true;
     }
 
     /// <summary>Перенести кадр на устройство энкодера и отправить в NVENC.</summary>
@@ -960,21 +976,13 @@ public sealed class VideoEncoder : IDisposable
             return;
         }
 
-        bool forceIdr = _keyframeRequested;
-        if (forceIdr) _keyframeRequested = false;
+        bool forceIdr = TakeNvencKeyframeRequest(item.Ticks);
 
-        if (_pendingReconfigure is { } wanted)
-        {
-            _pendingReconfigure = null;
-            int status = session.Reconfigure(wanted.Multipass, wanted.Aq);
-            Log.Info("Encoder", status == 0
-                ? $"NVENC перенастроен на ходу: второй проход {(wanted.Multipass > 0 ? "вкл" : "выкл")}, AQ {(wanted.Aq ? "вкл" : "выкл")}"
-                : $"NVENC не перенастроился ({NvencSession.StatusName(-status)}), оставляю как было");
-        }
+        ApplyPendingReconfigure(session);
 
         long start = Diagnostics.PipelineProbe.Now();
         int result;
-        bool slotHandled = false;
+        RemoteNvencSession.EncodeReply reply;
         for (int busyRetries = 0; ; busyRetries++)
         {
             long submitStart = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -988,22 +996,14 @@ public sealed class VideoEncoder : IDisposable
             while (inFlight > (peak = Interlocked.Read(ref MaxInFlight)))
                 if (Interlocked.CompareExchange(ref MaxInFlight, inFlight, peak) == peak) break;
 
-            result = session.EncodeSlot(slot, item.Ticks, forceIdr, retry: busyRetries > 0);
+            reply = session.EncodeSlot(slot, item.Ticks, forceIdr, retry: busyRetries > 0);
+            result = reply.Result;
             double submitMs = System.Diagnostics.Stopwatch.GetElapsedTime(submitStart).TotalMilliseconds;
             _submitWindow.Add(submitMs);
             _submitMinute.Add(submitMs);
             _submitSession.Add(submitMs);
 
-            if (!slotHandled)
-            {
-                slotHandled = true;
-                if (result == RemoteNvencSession.EncodeSlotTimeout || result == RemoteNvencSession.HostDead)
-                    pool.Release(item.Texture);           // слот так и стоит на ключе 1 — вернём его
-                else if (result == RemoteNvencSession.EncodeSlotAbandoned)
-                    pool.ReportAbandonedFromHost();
-                else
-                    pool.ReleaseAfterHost(item.Texture);  // хост скопировал кадр и вернул ключ 0
-            }
+            pool.CompleteHostTransfer(item.Texture, reply.Slot);
             if (result >= 0) break;
 
             lock (_nvencInputPts) { RemoveLast(_nvencInputPts); RemoveLast(_nvencSubmitQpc); }
@@ -1016,22 +1016,23 @@ public sealed class VideoEncoder : IDisposable
                 DeliverNvenc(done.Data, done.Pts, done.PictureType, _nvencReorderTicks);
             else
                 Thread.Sleep(1);
+            if (session.ReleaseFailed || _nvencFailed || session.Dead) break;
         }
-        if (result is RemoteNvencSession.HostDead or RemoteNvencSession.EncodeSlotTimeout or RemoteNvencSession.EncodeSlotAbandoned)
+        if (reply.Slot == RemoteNvencSession.SlotAction.Quarantine ||
+            result is RemoteNvencSession.EncodeSlotTimeout or RemoteNvencSession.EncodeNoInput)
         {
-            if (forceIdr) _keyframeRequested = true;         // просьба ключевого кадра не теряется
+            if (forceIdr) RequestKeyframe();         // просьба ключевого кадра не теряется
             Diagnostics.PipelineProbe.ProcessInput.Add(start, Diagnostics.PipelineProbe.Now());
-        }
-        if (result == RemoteNvencSession.HostDead) { FailNvencHost(session, session.DeathReason); return; }
-        if (result == RemoteNvencSession.EncodeSlotTimeout)
-        {
             Interlocked.Increment(ref FramesDroppedRealQueue);
             Interlocked.Increment(ref NvencStats.DroppedInputFrames);
-            if (Interlocked.Increment(ref _nvencAcquireFailures) is 1 or 100)
+            if (result == RemoteNvencSession.HostDead)
+                FailNvencHost(session, session.DeathReason);
+            else if (result != RemoteNvencSession.EncodeSlotTimeout)
+                FailNvenc(reply.FailureReason);
+            else if (Interlocked.Increment(ref _nvencAcquireFailures) is 1 or 100)
                 Log.Warn("Encoder", $"NVENC: слот общего пула не получен хостом за 200 мс ({_nvencAcquireFailures} раз)");
             return;
         }
-        if (result == RemoteNvencSession.EncodeSlotAbandoned) return;
         FinishSubmit(result, forceIdr, start);
     }
 
@@ -1044,8 +1045,8 @@ public sealed class VideoEncoder : IDisposable
             // тем же замком, что копии захвата. Сам вызов NVENC — вне замка: прежде он ждал
             // видеокарту внутри замка устройства, и вставал весь конвейер.
             var slotInput = _nvencInputs[(int)(_nvencSubmitted % _nvencInputs.Length)];
-            lock (_device!) _nvencContext!.CopyResource(slotInput, item.Texture);
-            pool.Release(item.Texture);   // перезапись слота встанет на видеокарте после этой копии
+            try { lock (_device!) _nvencContext!.CopyResource(slotInput, item.Texture); }
+            finally { pool.Release(item.Texture); } // перезапись встанет на видеокарте после копии
             EncodeInProcess(session, item, slotInput);
             return;
         }
@@ -1064,8 +1065,8 @@ public sealed class VideoEncoder : IDisposable
             return;
         }
         var input = _nvencInputs[(int)(_nvencSubmitted % _nvencInputs.Length)];
-        _nvencContext!.CopyResource(input, shared);
-        pool.ReleaseFromEncoder(item.Texture);        // слот свободен: копия уже в очереди видеокарты
+        try { _nvencContext!.CopyResource(input, shared); }
+        finally { pool.ReleaseFromEncoder(item.Texture); }
         EncodeInProcess(session, item, input);
     }
 
@@ -1074,19 +1075,11 @@ public sealed class VideoEncoder : IDisposable
         long start = Diagnostics.PipelineProbe.Now();
 
         // Просьба ключевого кадра (буфер потерял кадр или начал копить заново)
-        bool forceIdr = _keyframeRequested;
-        if (forceIdr) _keyframeRequested = false;
+        bool forceIdr = TakeNvencKeyframeRequest(item.Ticks);
 
-        // Ступень нагрузки меняется здесь, с потока отправки: API NVENC не терпит
-        // перенастройку параллельно с кодированием
-        if (_pendingReconfigure is { } wanted)
-        {
-            _pendingReconfigure = null;
-            int status = session.Reconfigure(wanted.Multipass, wanted.Aq);
-            Log.Info("Encoder", status == 0
-                ? $"NVENC перенастроен на ходу: второй проход {(wanted.Multipass > 0 ? "вкл" : "выкл")}, AQ {(wanted.Aq ? "вкл" : "выкл")}"
-                : $"NVENC не перенастроился ({NvencSession.StatusName(-status)}), оставляю как было");
-        }
+        // NVENC требует сериализовать перенастройку с отправкой кадра.
+        ApplyPendingReconfigure(session);
+
 
         int result;
         for (int busyRetries = 0; ; busyRetries++)
@@ -1125,6 +1118,7 @@ public sealed class VideoEncoder : IDisposable
                 DeliverNvenc(done.Data, done.Pts, done.PictureType, _nvencReorderTicks);
             else
                 Thread.Sleep(1);
+            if (session.ReleaseFailed || _nvencFailed) break;
         }
         FinishSubmit(result, forceIdr, start);
     }
@@ -1136,7 +1130,7 @@ public sealed class VideoEncoder : IDisposable
         {
             Interlocked.Increment(ref FramesDroppedRealQueue);
             Interlocked.Increment(ref NvencStats.DroppedInputFrames);
-            if (forceIdr) _keyframeRequested = true;         // просьба ключевого кадра не теряется
+            if (forceIdr) RequestKeyframe();         // просьба ключевого кадра не теряется
             int status = -result;
             if (NvencSession.IsTransient(status))
             {
@@ -1153,7 +1147,7 @@ public sealed class VideoEncoder : IDisposable
             Interlocked.Decrement(ref _inFlight);
             Interlocked.Increment(ref FramesDroppedRealQueue);
             Interlocked.Increment(ref NvencStats.DroppedInputFrames);
-            if (forceIdr) _keyframeRequested = true;
+            if (forceIdr) RequestKeyframe();
             return;
         }
         if (result == NvencSession.AcceptedNeedMoreInput) Interlocked.Increment(ref NvencStats.NeedMoreInputCount);
@@ -1220,7 +1214,9 @@ public sealed class VideoEncoder : IDisposable
         var handler = Failed;
         if (handler is not null) _ = Task.Run(() =>
         {
-            if (_running) handler(reason);
+            if (!_running) return;
+            try { handler(reason); }
+            catch (Exception ex) { Log.Error("Encoder", $"Ошибка обработчика отказа NVENC: {ex}"); }
         });
     }
 
@@ -1262,7 +1258,7 @@ public sealed class VideoEncoder : IDisposable
             {
                 Log.Warn("Encoder", $"NVENC: {session?.LastSkipReason} — кадр пропущен, жду ключевой");
                 _nvencResync = true;
-                _keyframeRequested = true;
+                RequestKeyframe();
             }
             return;
         }
@@ -1346,7 +1342,9 @@ public sealed class VideoEncoder : IDisposable
         var clock = System.Diagnostics.Stopwatch.StartNew();
         string phase = drainTail ? "EOS" : "destroy";
         bool completedInTime = false;
-        bool Expired() => clock.ElapsedMilliseconds >= InProcessNvencShutdownMs;
+        // Join может истечь чуть раньше Stopwatch. Решение владельца оставить
+        // ресурсы окончательно, даже если заблокированный вызов уже завершился.
+        bool Expired() => ResourcesAbandoned || clock.ElapsedMilliseconds >= InProcessNvencShutdownMs;
 
         void DrainTail()
         {
@@ -1357,7 +1355,8 @@ public sealed class VideoEncoder : IDisposable
                 if (Expired()) return;
                 Volatile.Write(ref phase, "drain");
                 var drain = System.Diagnostics.Stopwatch.StartNew();
-                while (!Expired() && drain.ElapsedMilliseconds < 1000 && session.PendingCount > 0)
+                while (!Expired() && drain.ElapsedMilliseconds < 1000 && !session.ReleaseFailed &&
+                       !session.LastSkipFatal && session.PendingCount > 0)
                 {
                     if (Expired()) return;
                     if (session.TryGet(50) is { } frame && !Expired())
@@ -1409,8 +1408,8 @@ public sealed class VideoEncoder : IDisposable
     private void DisposeNvenc()
     {
         _running = false;
-        bool loopExited = _eventThread?.Join(3000) ?? true;
-        bool pacerExited = _pacerThread?.Join(5000) ?? true;
+        bool loopExited = JoinWorker(_eventThread, 3000);
+        bool pacerExited = JoinWorker(_pacerThread, 5000);
 
         var session = Interlocked.Exchange(ref _nvenc, null);
         if (!loopExited && session is RemoteNvencSession stuckHost)
@@ -1419,7 +1418,7 @@ public sealed class VideoEncoder : IDisposable
             // возвращается, и разбирать в Aura нечего бросать: видеопамять хоста
             // освобождает система.
             stuckHost.Kill("поток NVENC не завершился при закрытии", expected: true);
-            loopExited = _eventThread?.Join(3000) ?? true;
+            loopExited = JoinWorker(_eventThread, 3000);
         }
         if (!loopExited || !pacerExited)
         {
@@ -1434,7 +1433,8 @@ public sealed class VideoEncoder : IDisposable
             {
                 session.EndOfStream();
                 var clock = System.Diagnostics.Stopwatch.StartNew();
-                while (clock.ElapsedMilliseconds < 1000 && session.PendingCount > 0)
+                while (clock.ElapsedMilliseconds < 1000 && !session.ReleaseFailed &&
+                       !session.LastSkipFatal && session.PendingCount > 0)
                     if (session.TryGet(50) is { } frame)
                         DeliverNvenc(frame.Data, frame.Pts, frame.PictureType, _nvencReorderTicks);
             }
@@ -1451,6 +1451,8 @@ public sealed class VideoEncoder : IDisposable
         _nvencContext = null;
         _nvencDevice?.Dispose();
         _nvencDevice = null;
+        _needInput.Dispose();
+        _inputAvailable.Dispose();
     }
 
     /// <summary>Есть ли у кодека десятибитный профиль, который мы готовы просить.</summary>
@@ -1589,27 +1591,44 @@ public sealed class VideoEncoder : IDisposable
     /// <summary>eAVEncH265VProfile_Main_420_10.</summary>
     private const uint Main10Profile = 2;
 
-    /// <summary>Объявить входной тип кадра. false — энкодер его не принял.</summary>
-    private bool TrySetInputFormat(int width, int height, int fps, bool tenBit)
+    private void SetOutputFormat(Guid subtype, VideoCodec codec, int width, int height, int fps,
+                                 long bitrate, bool tenBit)
     {
+        var next = MediaFactory.MFCreateMediaType();
         try
         {
-            using var inType = MediaFactory.MFCreateMediaType();
-            inType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
-            inType.Set(MediaTypeAttributeKeys.Subtype,
-                       tenBit ? VideoFormatGuids.P010 : VideoFormatGuids.NV12);
-            inType.Set(MediaTypeAttributeKeys.FrameSize, PackLong(width, height));
-            inType.Set(MediaTypeAttributeKeys.FrameRate, PackLong(fps, 1));
-            inType.Set(MediaTypeAttributeKeys.InterlaceMode, (uint)VideoInterlaceMode.Progressive);
-            SetColorInfo(inType);
-            _transform!.SetInputType(0, inType, 0);
-            return true;
+            next.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
+            next.Set(MediaTypeAttributeKeys.Subtype, subtype);
+            next.Set(MediaTypeAttributeKeys.AvgBitrate, (uint)bitrate);
+            next.Set(MediaTypeAttributeKeys.FrameSize, PackLong(width, height));
+            next.Set(MediaTypeAttributeKeys.FrameRate, PackLong(fps, 1));
+            next.Set(MediaTypeAttributeKeys.InterlaceMode, (uint)VideoInterlaceMode.Progressive);
+            next.Set(MediaTypeAttributeKeys.MaxKeyframeSpacing, (uint)(fps * 2));
+            next.Set(MediaTypeAttributeKeys.Mpeg2Profile, codec == VideoCodec.H264 ? 100u
+                : tenBit ? Main10Profile : Main8Profile);
+            SetColorInfo(next);
+            _transform!.SetOutputType(0, next, 0);
         }
-        catch (Exception ex)
+        catch
         {
-            Log.Info("Encoder", $"Входной тип {(tenBit ? "P010" : "NV12")} не принят: {ex.Message}");
-            return false;
+            next.Dispose();
+            throw;
         }
+        OutputMediaType?.Dispose();
+        OutputMediaType = next;
+        LogInputFormats();
+    }
+
+    private void SetInputFormat(int width, int height, int fps, bool tenBit)
+    {
+        using var input = MediaFactory.MFCreateMediaType();
+        input.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
+        input.Set(MediaTypeAttributeKeys.Subtype, tenBit ? VideoFormatGuids.P010 : VideoFormatGuids.NV12);
+        input.Set(MediaTypeAttributeKeys.FrameSize, PackLong(width, height));
+        input.Set(MediaTypeAttributeKeys.FrameRate, PackLong(fps, 1));
+        input.Set(MediaTypeAttributeKeys.InterlaceMode, (uint)VideoInterlaceMode.Progressive);
+        SetColorInfo(input);
+        _transform!.SetInputType(0, input, 0);
     }
 
     /// <summary>
@@ -1688,8 +1707,16 @@ public sealed class VideoEncoder : IDisposable
         // держит: битрейт гулял от 15 до 58 при заданных 50.
         _codecApi.Set(CodecApiGuids.AVEncCommonRateControlMode, ConstantBitRate);
         _codecApi.Set(CodecApiGuids.AVEncCommonMeanBitRate, mean);
-        bool cbr = _codecApi.TryReadUInt(CodecApiGuids.AVEncCommonRateControlMode, out uint actual) &&
-                   actual == ConstantBitRate;
+        bool confirmed = _codecApi.TryReadUInt(CodecApiGuids.AVEncCommonRateControlMode, out uint actual);
+        bool cbr = confirmed && actual == ConstantBitRate;
+        AppliedRateControl = !confirmed ? null : actual switch
+        {
+            ConstantBitRate => "CBR",
+            1 => "VBR (peak)",
+            2 => "VBR",
+            3 => "CQ",
+            _ => $"MFT RC {actual}"
+        };
         Log.Info("Encoder", cbr
             ? $"Битрейт: CBR {mean / 1_000_000} Мбит/с"
             : $"Битрейт: энкодер не подтвердил CBR (режим {actual}), задан средний {mean / 1_000_000} Мбит/с");
@@ -1749,44 +1776,46 @@ public sealed class VideoEncoder : IDisposable
     private const long KeyframeRequestGapTicks = 5_000_000L;
 
     private long _lastKeyframeTicks = long.MinValue;
+    internal bool HasEncodedKeyframe => Interlocked.Read(ref _lastKeyframeTicks) != long.MinValue;
     private long _lastKeyframeRequestTicks = long.MinValue;
     private bool _forceKeyframeUnavailable;
 
-    /// <summary>
-    /// Попросить энкодер выдать ключевой кадр, если по ЧАСАМ их давно не было.
-    ///
-    /// Зачем вообще: и AVEncMPVGOPSize, и MF_MT_MAX_KEYFRAME_SPACING заданы В КАДРАХ
-    /// (так они и описаны у Microsoft), а не в секундах. Мы ставим fps*2 в расчёте
-    /// на «keyframe каждые 2 секунды» — но это верно, только пока энкодер реально
-    /// принимает заданные fps. Стоит ему просесть (слабая видеокарта, чужая нагрузка,
-    /// дропы перед подачей), и те же 120 кадров растягиваются на 6, 10, 25 секунд.
-    ///
-    /// Буфер повтора режется строго по keyframe, поэтому редкие ключевые кадры дают
-    /// ровно то, что видно у пользователя: длина буфера гуляет вокруг заказанной на
-    /// целый GOP, а сохранённый клип оказывается длиннее настройки.
-    /// </summary>
-    /// <summary>
-    /// Попросить ключевой кадр на ближайшем входе, не дожидаясь штатной группы.
-    ///
-    /// Зовёт буфер повтора: он потерял кадр посреди группы или начал копить заново
-    /// после сохранения и до ключевого кадра ничего не принимает. Без просьбы это
-    /// до двух секунд выброшенного видео.
-    /// </summary>
-    public void RequestKeyframe() => _keyframeRequested = true;
+    /// <summary>Буфер повтора ждёт ключевой кадр на ближайшем входе.</summary>
+    public void RequestKeyframe() => Interlocked.Exchange(ref _keyframeRequested, 1);
 
-    private volatile bool _keyframeRequested;
+    private int _keyframeRequested;
+    private long _recordingKeyframeFrom = long.MaxValue;
 
+    // Запрос начала записи нельзя потратить на старый кадр из очереди.
+    // Буфер повтора может одновременно попросить ключ на ближайшем входе.
+    internal void RequestRecordingKeyframe(long firstPts) =>
+        Interlocked.Exchange(ref _recordingKeyframeFrom, firstPts);
+
+    internal bool TakeRecordingKeyframe(long sampleTicks)
+    {
+        long from = Interlocked.Read(ref _recordingKeyframeFrom);
+        return from != long.MaxValue && sampleTicks >= from &&
+               Interlocked.CompareExchange(ref _recordingKeyframeFrom, long.MaxValue, from) == from;
+    }
+
+    private bool TakeNvencKeyframeRequest(long sampleTicks)
+    {
+        bool recording = TakeRecordingKeyframe(sampleTicks);
+        return Interlocked.Exchange(ref _keyframeRequested, 0) != 0 || recording;
+    }
+
+    /// <summary>Ограничение интервала между ключевыми кадрами по времени при падении FPS.</summary>
     private void MaybeForceKeyframe(long sampleTicks)
     {
         if (_forceKeyframeUnavailable || _codecApi is null) return;
-        bool requested = _keyframeRequested;
-        if (!requested && _lastKeyframeTicks != long.MinValue &&
+        bool recording = TakeRecordingKeyframe(sampleTicks);
+        if (!recording && Volatile.Read(ref _keyframeRequested) == 0 && _lastKeyframeTicks != long.MinValue &&
             sampleTicks - _lastKeyframeTicks < KeyframeIntervalTicks) return;
         // Просьба, пришедшая слишком скоро после прошлой, не теряется: флаг остаётся
         // и сработает на одном из следующих кадров.
-        if (_lastKeyframeRequestTicks != long.MinValue &&
+        if (!recording && _lastKeyframeRequestTicks != long.MinValue &&
             sampleTicks - _lastKeyframeRequestTicks < KeyframeRequestGapTicks) return;
-        _keyframeRequested = false;
+        Interlocked.Exchange(ref _keyframeRequested, 0);
 
         _lastKeyframeRequestTicks = sampleTicks;
 
@@ -1875,6 +1904,7 @@ public sealed class VideoEncoder : IDisposable
 
         lock (_cfrLock)
         {
+            if (!_running) return;
             // Квантование PTS к сетке CFR. Слот считается ДО копии в пул: кадр,
             // опоздавший за уже закрытый повторами слот, в энкодер не идёт вовсе.
             long pts;
@@ -1912,48 +1942,26 @@ public sealed class VideoEncoder : IDisposable
                 return;
             }
 
-            if (first)
+            // Сначала резервируем слот настоящего кадра. Повторы берут
+            // предыдущую картинку и не могут занять последнюю свободную текстуру.
+            try
             {
-                _cfrBase = ticks;
-                _lastCfrPts = ticks;
-            }
-            else
-            {
-                // Пропущенные слоты между прошлым кадром и этим — дубликаты задним числом
-                if (_copyPool!.Latest is not null &&
-                    EncoderCfrPolicy.BackfillSlots(_lastCfrPts, pts, _cfrBase, Fps, MaxBackfillSlots) > 0)
+                if (!first)
                 {
-                    while (NextSlot(_lastCfrPts) < pts)
-                    {
-                        long duplicatePts = NextSlot(_lastCfrPts);
-                        bool encoderBehind = EncoderIsBehind();
-                        if (!CanEnqueueDuplicate(encoderBehind))
-                        {
-                            Interlocked.Increment(ref FramesSuppressedDuplicates);
-                            Interlocked.Increment(ref PacerBlocked);
-                            break;
-                        }
-                        var dup = CopyIntoPool(_copyPool.Latest);
-                        if (dup is null)
-                        {
-                            Interlocked.Increment(ref PacerBlocked);
-                            break;
-                        }
-                        if (!Enqueue(dup, duplicatePts, isDuplicate: true, encoderBehind))
-                        {
-                            _copyPool!.Release(dup);
-                            Interlocked.Increment(ref PacerBlocked);
-                            break;
-                        }
-                        _lastCfrPts = duplicatePts;
-                        Interlocked.Increment(ref FramesDuplicated);
-                    }
+                    int missing = EncoderCfrPolicy.BackfillSlots(_lastCfrPts, pts, _cfrBase, Fps, MaxBackfillSlots);
+                    for (int i = 0; i < missing; i++)
+                        if (!RepeatNextSlot()) break;
                 }
-                _lastCfrPts = pts;
+                _copyPool!.KeepLatest(nv12PoolTexture, _context!);
             }
-            // Источник дубликатов — отдельная копия, НЕ текстура, ушедшая в энкодер
-            // (см. EncoderTexturePool.Latest). После досыпки: та брала прошлый кадр.
-            _copyPool!.KeepLatest(nv12PoolTexture, _context!);
+            catch
+            {
+                _copyPool!.Release(copy);
+                throw;
+            }
+            if (!Enqueue(copy, pts, isDuplicate: false)) return;
+            if (first) _cfrBase = ticks;
+            _lastCfrPts = pts;
             long lead = pts - ticks;
             if (lead > Interlocked.Read(ref MaxPtsLeadTicks)) Interlocked.Exchange(ref MaxPtsLeadTicks, lead);
             if (lead < Interlocked.Read(ref MinPtsLeadTicks)) Interlocked.Exchange(ref MinPtsLeadTicks, lead);
@@ -1964,7 +1972,6 @@ public sealed class VideoEncoder : IDisposable
             _lastRealTicks = ticks;
             _lastRealArrivalWall = NowQpcTicks();
             Interlocked.Increment(ref FramesSubmitted);
-            if (!Enqueue(copy, pts, isDuplicate: false, encoderBehind: false)) _copyPool!.Release(copy);
         }
     }
 
@@ -1974,28 +1981,18 @@ public sealed class VideoEncoder : IDisposable
     /// Кадр не занимает слот сам: он становится кандидатом. Слот закроет пейсер по
     /// часам выходного видео и возьмёт на этот момент самый свежий кандидат.
     ///
-    /// КАК У OBS. Кадр только обновляет одну свою текстуру «последний кадр» (обычную,
-    /// без межпроцессного ключа); в пул энкодера она копируется на тике, ровно 60 раз
-    /// в секунду. Раньше кандидат сразу шёл в общий пул, а источник повторов потом
-    /// читался из общей текстуры без её ключа — повторы показывали прошлое содержимое
-    /// слота, и запись прыгала вперёд-назад (замер в RE4, 7 ноября 2026).
+    /// Метка и изображение обновляются под тем же замком, что и выбор слота.
+    /// До постановки кандидата в очередь повторы берутся из предыдущего кадра.
     /// </summary>
     private void SubmitPullCandidate(ID3D11Texture2D nv12PoolTexture, long captureTicks,
                                      Diagnostics.GpuStageTimer? gpuTimer)
     {
-        // Метки вокруг копии нужны и здесь: без второй стадии замер не закрывается и
-        // время преобразования на видеокарте в лог не попадало вовсе.
-        lock (_pullLock)
+        lock (_cfrLock)
         {
-            lock (_device!)
-            {
-                gpuTimer?.Mark(_context!);
-                _copyPool!.KeepLatest(nv12PoolTexture, _context!);
-                gpuTimer?.Mark(_context!);
-            }
+            if (!_running || (_pullCandidate.HasTexture && captureTicks < _pullCandidate.CaptureTicks)) return;
+            var texture = _copyPool!.PrepareCandidate(nv12PoolTexture, _context!, gpuTimer);
             Interlocked.Increment(ref PullCandidatesWindow);
-            long ready = NowQpcTicks();
-            _pullCandidate = new PullCandidate(_copyPool.Latest, captureTicks, ready, ++_pullSequence);
+            _pullCandidate = new PullCandidate(texture, captureTicks);
         }
     }
 
@@ -2010,22 +2007,21 @@ public sealed class VideoEncoder : IDisposable
             prepare();
             preparedAt = NowQpcTicks();
         }
+        CloseDuePullSlots(NowQpcTicks(), preparedAt);
+    }
+
+    internal void CloseDuePullSlots(long now, long preparedAt = -1)
+    {
         lock (_cfrLock)
         {
-            if (_copyPool is null || _context is null) return;
-
-            long now = NowQpcTicks();
-            PullCandidate candidate;
-            lock (_pullLock) candidate = _pullCandidate;
+            if (!_running || _copyPool is null || _context is null) return;
+            PullCandidate candidate = _pullCandidate;
 
             if (_cfrBase < 0)
             {
                 if (!candidate.HasTexture) return;
                 // База сетки — время первого кадра: раньше него слотов не существует.
                 _cfrBase = candidate.CaptureTicks;
-                _lastRealPts = _cfrBase;
-                _lastRealTicks = candidate.CaptureTicks;
-                _lastRealArrivalWall = candidate.ReadyQpc;
             }
 
             if (preparedAt >= 0)
@@ -2039,8 +2035,6 @@ public sealed class VideoEncoder : IDisposable
             long wanted = PullCfrPolicy.DueCount(now, _pullLastClosedSlot, _cfrBase, Fps, int.MaxValue);
             if (wanted > plan.CloseCount)
                 Interlocked.Add(ref PullOverdue, wanted - plan.CloseCount);
-
-            bool encoderBehind = EncoderIsBehind();
 
             for (int i = 0; i < plan.CloseCount; i++)
             {
@@ -2067,7 +2061,12 @@ public sealed class VideoEncoder : IDisposable
                 // Как у OBS: отставший видеопоток не догоняет каждый слот, а берёт последний.
                 else
                 {
-                    Interlocked.Increment(ref PutRepeatIntoFrame(pts, encoderBehind) ? ref PullRepeatWindow : ref PullSkippedWindow);
+                    if (TryQueueRepeat(pts))
+                    {
+                        Interlocked.Increment(ref PullRepeated);
+                        Interlocked.Increment(ref PullRepeatWindow);
+                    }
+                    else Interlocked.Increment(ref PullSkippedWindow);
                     if (++_pullRepeatStreak > Interlocked.Read(ref PullMaxRepeatStreak))
                         Interlocked.Exchange(ref PullMaxRepeatStreak, _pullRepeatStreak);
                 }
@@ -2080,17 +2079,8 @@ public sealed class VideoEncoder : IDisposable
     /// <summary>Свежий кадр в слот. false — нет свободного слота пула или очередь не приняла.</summary>
     private bool PutCandidateIntoFrame(in PullCandidate candidate, long pts)
     {
-        // Самый свежий на этот момент: копирование и чтение метки времени под одним
-        // замком, чтобы новый кандидат не подменил пиксели отдельно от времени.
-        long captureTicks;
-        ID3D11Texture2D? texture;
-        lock (_pullLock)
-        {
-            captureTicks = Math.Max(_pullCandidate.CaptureTicks, candidate.CaptureTicks);
-            var latest = _copyPool!.Latest;
-            if (latest is null) return false;
-            texture = _copyPool.TryCopy(latest, _context!);
-        }
+        long captureTicks = candidate.CaptureTicks;
+        var texture = _copyPool!.TryCopy(candidate.Texture!, _context!);
         if (texture is null)
         {
             Interlocked.Increment(ref FramesDroppedRealQueue);
@@ -2098,16 +2088,11 @@ public sealed class VideoEncoder : IDisposable
             return false;
         }
 
-        if (!Enqueue(texture, pts, isDuplicate: false, encoderBehind: false))
-        {
-            _copyPool.Release(texture);
-            return false;
-        }
+        if (!Enqueue(texture, pts, isDuplicate: false)) return false;
 
+        _copyPool.AcceptCandidate();
+        _pullCandidate = PullCandidate.Empty;
         _pullLastContentTicks = captureTicks;
-        _lastRealPts = pts;
-        _lastRealTicks = captureTicks;
-        _lastRealArrivalWall = NowQpcTicks();
 
         long lead = pts - captureTicks;
         if (lead > Interlocked.Read(ref MaxPtsLeadTicks)) Interlocked.Exchange(ref MaxPtsLeadTicks, lead);
@@ -2121,212 +2106,118 @@ public sealed class VideoEncoder : IDisposable
         return true;
     }
 
-    /// <summary>Повтор прошлого кадра. false — повтор делать нечем или очередь его не приняла.</summary>
-    private bool PutRepeatIntoFrame(long pts, bool encoderBehind)
+    private bool RepeatNextSlot()
     {
-        ID3D11Texture2D? duplicate;
-        lock (_pullLock)
-        {
-            var latest = _copyPool!.Latest;
-            if (latest is null) return false;
-            if (!CanEnqueueDuplicate(encoderBehind))
-            {
-                Interlocked.Increment(ref FramesSuppressedDuplicates);
-                Interlocked.Increment(ref PacerBlocked);
-                return false;
-            }
+        long pts = NextSlot(_lastCfrPts);
+        if (!TryQueueRepeat(pts)) return false;
+        _lastCfrPts = pts;
+        return true;
+    }
 
-            duplicate = _copyPool.TryCopy(latest, _context!);
-        }
-        if (duplicate is null)
+    /// <summary>Повтор прошлого кадра. false — повтор делать нечем или очередь его не приняла.</summary>
+    private bool TryQueueRepeat(long pts)
+    {
+        var latest = _copyPool!.Latest;
+        if (latest is null) return false;
+        if (InputQueueSaturated)
         {
+            Interlocked.Increment(ref FramesSuppressedDuplicates);
             Interlocked.Increment(ref PacerBlocked);
             return false;
         }
-        if (!Enqueue(duplicate, pts, isDuplicate: true, encoderBehind))
+        var duplicate = _copyPool.TryCopy(latest, _context!);
+        if (duplicate is null || !Enqueue(duplicate, pts, isDuplicate: true))
         {
-            _copyPool.Release(duplicate);
             Interlocked.Increment(ref PacerBlocked);
             return false;
         }
 
         Interlocked.Increment(ref FramesDuplicated);
-        Interlocked.Increment(ref PullRepeated);
         return true;
     }
 
-    private bool Enqueue(
-        ID3D11Texture2D tex,
-        long pts,
-        bool isDuplicate,
-        bool encoderBehind)
+    /// <summary>Принимает владение копией. При отказе сразу возвращает её в пул.</summary>
+    private bool Enqueue(ID3D11Texture2D tex, long pts, bool isDuplicate)
     {
-        lock (_queueLock)
+        ID3D11Texture2D? release = tex;
+        try
         {
-            int firstDuplicate = -1;
-            if (!isDuplicate && _inputQueue.Count >= _maxInputQueue)
+            lock (_queueLock)
             {
-                int index = 0;
-                foreach (EncoderInputFrame frame in _inputQueue)
+                if (!_running) return false;
+                int firstDuplicate = !isDuplicate && _inputQueue.Count >= _maxInputQueue
+                    ? FirstDuplicateIndexLocked() : -1;
+                var admission = EncoderQueueAdmissionPolicy.Decide(
+                    isDuplicate, _inputQueue.Count, _maxInputQueue, firstDuplicate);
+                if (admission == EncoderQueueAdmission.RejectDuplicate)
                 {
-                    if (frame.IsDuplicate)
-                    {
-                        firstDuplicate = index;
-                        break;
-                    }
-                    index++;
+                    Interlocked.Increment(ref FramesSuppressedDuplicates);
+                    return false;
                 }
-            }
 
-            // Молчащий захват: повторы обязаны закрывать слоты, даже если очередь
-            // успела состариться (она стареет сама, без вины энкодера). Без этого
-            // послабления в сетке CFR остаются дыры: клип выходит короче реального
-            // времени и звук уезжает вперёд. См. CanEnqueueDuplicate.
-            bool silentCapture = isDuplicate &&
-                                 NowQpcTicks() - Interlocked.Read(ref _lastRealArrivalWall) > SilentCaptureTicks;
+                ID3D11Texture2D? displaced = null;
+                if (admission == EncoderQueueAdmission.EvictDuplicate)
+                {
+                    displaced = RemoveQueuedFrameAt(firstDuplicate);
+                    Interlocked.Increment(ref FramesDiscardedDuplicates);
+                    Interlocked.Increment(ref FramesDroppedQueue);
+                }
+                else if (admission == EncoderQueueAdmission.EvictOldestReal)
+                {
+                    displaced = _inputQueue.Dequeue().Texture;
+                    Interlocked.Increment(ref FramesDroppedRealQueue);
+                    Interlocked.Increment(ref FramesDroppedQueue);
+                }
 
-            EncoderQueueAdmission admission = silentCapture
-                ? (_inputQueue.Count < _maxInputQueue
-                    ? EncoderQueueAdmission.Append
-                    : EncoderQueueAdmission.RejectDuplicate)
-                : EncoderQueueAdmissionPolicy.Decide(
-                    isDuplicate,
-                    _inputQueue.Count,
-                    _maxInputQueue,
-                    encoderBehind,
-                    firstDuplicate,
-                    OldestQueuedAgeMillisecondsLocked());
-            if (admission == EncoderQueueAdmission.RejectDuplicate)
-            {
-                Interlocked.Increment(ref FramesSuppressedDuplicates);
-                return false;
+                _inputQueue.Enqueue(new EncoderInputFrame(tex, pts, isDuplicate, System.Diagnostics.Stopwatch.GetTimestamp()));
+                release = displaced;
+                Interlocked.Exchange(ref _lastQueuedPts, pts);
+                Diagnostics.PipelineProbe.ReportQueueDepth(_inputQueue.Count);
+                if (admission == EncoderQueueAdmission.Append) _inputAvailable.Release();
+                return true;
             }
-
-            if (admission == EncoderQueueAdmission.EvictDuplicate)
-            {
-                RemoveQueuedFrameAt(firstDuplicate);
-                Interlocked.Increment(ref FramesDiscardedDuplicates);
-                Interlocked.Increment(ref FramesDroppedQueue);
-            }
-            else if (admission == EncoderQueueAdmission.EvictOldestReal)
-            {
-                _copyPool?.Release(_inputQueue.Dequeue().Texture);
-                // Сигнал не трогаем: он лишь будит ждущего, а кадры считает очередь
-                // (см. _inputAvailable и TakeInput).
-                Interlocked.Increment(ref FramesDroppedRealQueue);
-                Interlocked.Increment(ref FramesDroppedQueue);
-            }
-
-            _inputQueue.Enqueue(new EncoderInputFrame(tex, pts, isDuplicate, System.Diagnostics.Stopwatch.GetTimestamp()));
-            Diagnostics.PipelineProbe.ReportQueueDepth(_inputQueue.Count);
         }
-        _inputAvailable.Release();
-        return true;
-    }
-
-    /// <summary>
-    /// Можно ли закрыть слот повтором.
-    ///
-    /// МОЛЧАЩИЙ ЗАХВАТ — ОТДЕЛЬНЫЙ СЛУЧАЙ, и раньше он был ошибкой. Пока настоящих
-    /// кадров нет, очередь «стареет» сама собой, и правило свежести (не догонять
-    /// старую очередь повторами) запрещало ВСЕ повторы. Сетка CFR получала дыры:
-    /// картинка в клипе замирала, звук уезжал вперёд, а длительность не сходилась
-    /// (в логе: 6183 кадра за 110,5 с вместо 6600 — почти 7 секунд расхождения).
-    ///
-    /// Пока захват молчит, повторы обязаны закрывать слоты: сам повтор почти ничего
-    /// не стоит (одинаковые кадры), а настоящий кадр, пришедший следом, вытеснит
-    /// дубликат из очереди (см. EncoderQueueAdmissionPolicy).
-    /// </summary>
-    private bool CanEnqueueDuplicate(bool encoderBehind)
-    {
-        long silence = NowQpcTicks() - Interlocked.Read(ref _lastRealArrivalWall);
-        lock (_queueLock)
+        finally
         {
-            if (_inputQueue.Count >= _maxInputQueue) return false;
-
-            if (silence > SilentCaptureTicks) return true;
-
-            return EncoderQueueAdmissionPolicy.Decide(
-                incomingDuplicate: true,
-                queueDepth: _inputQueue.Count,
-                maximumDepth: _maxInputQueue,
-                encoderBehind: encoderBehind,
-                firstDuplicateIndex: -1,
-                oldestAgeMs: OldestQueuedAgeMillisecondsLocked()) == EncoderQueueAdmission.Append;
+            // Возврат ключа DXGI может ждать GPU. Потребитель в это время свободен.
+            if (release is not null) _copyPool?.Release(release);
         }
     }
-
-    /// <summary>Сколько тишины захвата считаем провалом, а не «очередь отстала».</summary>
-    private const long SilentCaptureTicks = 100 * 10_000;   // 100 мс
 
     private double OldestQueuedAgeMillisecondsLocked() => _inputQueue.Count == 0
         ? 0
         : System.Diagnostics.Stopwatch.GetElapsedTime(_inputQueue.Peek().EnqueuedQpc).TotalMilliseconds;
 
-    private void RemoveQueuedFrameAt(int removalIndex)
+    private ID3D11Texture2D RemoveQueuedFrameAt(int removalIndex)
     {
         int count = _inputQueue.Count;
+        ID3D11Texture2D? removed = null;
         for (int index = 0; index < count; ++index)
         {
             EncoderInputFrame frame = _inputQueue.Dequeue();
             if (index != removalIndex) _inputQueue.Enqueue(frame);
-            else _copyPool?.Release(frame.Texture);
+            else removed = frame.Texture;
         }
-        // Сигнал не трогаем: семафор — будильник, а не счётчик кадров (см. TakeInput).
+        return removed ?? throw new ArgumentOutOfRangeException(nameof(removalIndex));
     }
 
     /// <summary>
     /// Пейсер жёсткого CFR: длинные паузы захвата (статичный экран, меню) заполняет
     /// дубликатами последнего кадра в реальном времени. Каждый дубликат — СВОЯ копия
     /// в пуле: подача одной текстуры повторно заставляет NVENC сериализоваться на
-    /// поверхности, и конвейер рушится до ~10 fps. Допуск 1.75 кадра — настоящий
+    /// поверхности, и конвейер рушится до ~10 fps. Допуск в пять кадров — настоящий
     /// кадр слота всегда в приоритете; короткие гонки добирает backfill в SubmitFrame.
     /// </summary>
     private void PacerLoop()
     {
-        // Пейсер — обычный фоновый поток, и необработанное исключение в нём убивает
-        // процесс целиком, без шанса что-то записать в лог. Ронять запись из-за
-        // одного не сдублированного кадра незачем: постоянный fps — удобство, а не
-        // условие работоспособности.
-        try
-        {
-            PacerLoopCore();
-        }
+        try { PacerLoopCore(); }
         catch (Exception ex)
         {
-            Log.Error("Encoder", $"Пейсер остановлен: {ex.Message}");
+            // В pull-режиме это единственный поток подачи. Без него даже
+            // первый кадр может так и не дойти до кодировщика.
+            if (_running) FailWorkerOnce($"Пейсер остановлен (0x{ErrorCode(ex):X8}): {ex.Message}");
         }
     }
-
-    /// <summary>
-    /// Успевает ли энкодер за настроенной частотой.
-    ///
-    /// Смотрим на темп запросов MFT: подать больше, чем у нас попросили, всё равно
-    /// нельзя, и именно этот темп показывает реальный потолок кодирования. Меньше
-    /// трёх четвертей от нужного — значит очередь и так не разгребается, и добавлять
-    /// в неё дубликаты вредно.
-    /// </summary>
-    private bool EncoderIsBehind()
-    {
-        bool requestWaitingForFrame = Volatile.Read(ref _inputRequestWaitingForFrame) != 0;
-        long now = NowQpcTicks();
-        long elapsed = now - _rateWindowStart;
-        if (elapsed < 10_000_000)
-            return requestWaitingForFrame ? false : _encoderBehind;   // окно — секунда
-
-        long requests = Interlocked.Read(ref InputRequests);
-        double perSecond = (requests - _rateWindowRequests) * 10_000_000.0 / elapsed;
-
-        _rateWindowStart = now;
-        _rateWindowRequests = requests;
-        _encoderBehind = EncoderPacingPolicy.IsBehind(perSecond, Fps, requestWaitingForFrame);
-        return _encoderBehind;
-    }
-
-    private long _rateWindowStart;
-    private long _rateWindowRequests;
-    private volatile bool _encoderBehind;
-    private int _inputRequestWaitingForFrame;
 
     private void PacerLoopCore()
     {
@@ -2340,13 +2231,15 @@ public sealed class VideoEncoder : IDisposable
                 ? PullCfrPolicy.PacerWaitTicks(NowQpcTicks(), _pullLastClosedSlot, _cfrBase, Fps, 40_000)
                 : 40_000;
             timer.Wait(wait); // До 4 мс; конвертация не должна отнимать время следующего слота.
+            if (!_running) break;
             // Вне _cfrLock: смена пресета не должна держать подачу кадров
-            _quality?.Tick(Interlocked.Read(ref FramesEncoded),
+            _quality?.Tick(_adapterClock.ElapsedMilliseconds, Interlocked.Read(ref FramesEncoded),
                            Interlocked.Read(ref FramesSubmitted),
                            Interlocked.Read(ref PacerBlocked),
-                           Interlocked.Read(ref FramesDroppedRealQueue));
+                           Interlocked.Read(ref FramesDroppedRealQueue),
+                           Interlocked.Read(ref FramesDeferredBeforeConvert));
             SampleQueue();
-            TickNvencAdapter();
+            TickNvencAdapter(_adapterClock.ElapsedMilliseconds);
 
             if (_pullPacing)
             {
@@ -2363,35 +2256,8 @@ public sealed class VideoEncoder : IDisposable
                 // доставки 20-30 мс, всегда успевает занять свой слот первым.
                 long silence = NowQpcTicks() - _lastRealArrivalWall;
                 long fillTarget = _lastRealPts + silence - _frameDurationTicks * 5;
-                int catchUp = 0;
-                while (NextSlot(_lastCfrPts) <= fillTarget && catchUp++ < 4)
-                {
-                    // Дубликаты держат CFR. Настоящий кадр всё равно имеет приоритет:
-                    // при полной очереди он вытеснит первый накопленный дубликат.
-                    bool encoderBehind = EncoderIsBehind();
-                    if (!CanEnqueueDuplicate(encoderBehind))
-                    {
-                        Interlocked.Increment(ref FramesSuppressedDuplicates);
-                        Interlocked.Increment(ref PacerBlocked);
-                        break;
-                    }
-
-                    long pts = NextSlot(_lastCfrPts);
-                    var dup = CopyIntoPool(_copyPool.Latest);
-                    if (dup is null)
-                    {
-                        Interlocked.Increment(ref PacerBlocked);
-                        break;
-                    }
-                    if (!Enqueue(dup, pts, isDuplicate: true, encoderBehind))
-                    {
-                        _copyPool!.Release(dup);
-                        Interlocked.Increment(ref PacerBlocked);
-                        break;
-                    }
-                    _lastCfrPts = pts;
-                    Interlocked.Increment(ref FramesDuplicated);
-                }
+                for (int i = 0; i < 4 && NextSlot(_lastCfrPts) <= fillTarget; i++)
+                    if (!RepeatNextSlot()) break;
             }
         }
     }
@@ -2399,13 +2265,12 @@ public sealed class VideoEncoder : IDisposable
     private readonly System.Diagnostics.Stopwatch _adapterClock = System.Diagnostics.Stopwatch.StartNew();
 
     /// <summary>Раз в окно спросить контроллер нагрузки NVENC, не пора ли сменить ступень.</summary>
-    private void TickNvencAdapter()
+    private void TickNvencAdapter(long now)
     {
         var adapter = _nvencAdapter;
         if (adapter is null || _nvenc is null) return;
-        long now = _adapterClock.ElapsedMilliseconds;
         // Окно замеров снимаем только когда контроллер реально смотрит
-        if (now < _nextAdapterCheck) return;
+        if (now < _nextAdapterCheck || Volatile.Read(ref _pendingReconfigure) is not null) return;
         _nextAdapterCheck = now + NvencLoadAdapter.WindowMs;
         var window = _submitWindow.Take();
         int depthNow = QueueDepth;
@@ -2413,17 +2278,50 @@ public sealed class VideoEncoder : IDisposable
         _queueDepthWindowStart = depthNow;
         double maxAge = _maxPendingAgeWindow;
         _maxPendingAgeWindow = 0;
-        int before = adapter.Level;
         int? level = adapter.Tick(now, Interlocked.Read(ref FramesEncoded),
-                                  Interlocked.Read(ref FramesSubmitted) + Interlocked.Read(ref FramesDuplicated),
-                                  Interlocked.Read(ref FramesDroppedRealQueue), window.P99, maxAge, growth,
-                                  out string reason);
-        if (level is null) return;
-        if (level > before) _adapterDowngrades++;
-        if (level > _adapterMaxLevel) _adapterMaxLevel = level.Value;
-        _pendingReconfigure = adapter.Current;
-        Log.Warn("Encoder", $"Нагрузка NVENC: ступень {level}/{adapter.MaxLevel} «{adapter.LevelName}» ({reason})");
+                                   Interlocked.Read(ref FramesSubmitted) + Interlocked.Read(ref FramesDuplicated),
+                                   Interlocked.Read(ref FramesDroppedRealQueue), window.P99, maxAge, growth,
+                                   out string reason, Interlocked.Read(ref FramesDeferredBeforeConvert));
+        if (level is not int next) return;
+        var (multipass, aq) = adapter.SettingsFor(next);
+        Interlocked.CompareExchange(ref _pendingReconfigure, new(multipass, aq, next, reason), null);
     }
+
+    private void ApplyPendingReconfigure(INvencSession session)
+    {
+        if (Volatile.Read(ref _pendingReconfigure) is not { } wanted) return;
+        var adapter = _nvencAdapter;
+        int result = session.Reconfigure(wanted.Multipass, wanted.Aq);
+        if (result == 0)
+        {
+            if (wanted.Level is int level && adapter is not null)
+            {
+                if (level > adapter.Level) _adapterDowngrades++;
+                _adapterMaxLevel = Math.Max(_adapterMaxLevel, level);
+                adapter.Confirm(level);
+                Log.Info("Encoder", $"Нагрузка NVENC: применена ступень {level}/{adapter.MaxLevel} " +
+                                    $"«{adapter.LevelName}» ({wanted.Reason})");
+            }
+            else
+                Log.Info("Encoder", $"Перенастройка NVENC: второй проход {wanted.Multipass}, AQ {wanted.Aq}");
+        }
+        else
+        {
+            bool busy = NvencSession.IsTransient(-result);
+            if (busy && wanted.Attempt < 3)
+            {
+                // На следующем кадре, без ожидания на потоке отправки.
+                Interlocked.CompareExchange(ref _pendingReconfigure, wanted with { Attempt = wanted.Attempt + 1 }, wanted);
+                return;
+            }
+            if (!busy && wanted.Level.HasValue) adapter?.Disable();
+            Log.Warn("Encoder", $"NVENC отклонил перенастройку: {NvencSession.StatusName(-result)} " +
+                                $"({result}), попыток {wanted.Attempt}. Настройки сохранены. " +
+                                (busy ? "Повторная оценка в следующем окне." : "Драйвер отклонил операцию."));
+        }
+        Interlocked.CompareExchange(ref _pendingReconfigure, null, wanted);
+    }
+
 
     private long _nextAdapterCheck = NvencLoadAdapter.WindowMs;
 
@@ -2440,15 +2338,16 @@ public sealed class VideoEncoder : IDisposable
     {
         if (item.EnqueuedQpc > 0)
             _queueWait.Add(System.Diagnostics.Stopwatch.GetElapsedTime(item.EnqueuedQpc).TotalMilliseconds);
-        var (gapMs, pipeline) = _freezeMinute.Add(item.Ticks, item.IsDuplicate,
-            Interlocked.Read(ref FramesDroppedRealQueue) + Interlocked.Read(ref FramesDroppedLate),
-            1000.0 / Math.Max(1, Fps));
+        var (gapMs, cause) = _freezeMinute.Add(item.Ticks, item.IsDuplicate,
+            Interlocked.Read(ref FramesDroppedRealQueue), 1000.0 / Math.Max(1, Fps),
+            Interlocked.Read(ref FramesSkippedBeforeConvert), Interlocked.Read(ref FramesDroppedLate));
+
         if (gapMs <= 100) return;
         // Каждый заметный стоп-кадр отдельной строкой со временем: по минутной сводке
         // не видно, совпал ли он с чтением кадра в память или с чем-то ещё в логе
         var (readEndedMs, readWaitedMs) = Capture.ScreenshotService.LastReadback;
         bool duringReadback = readWaitedMs > 0 && Environment.TickCount64 - readEndedMs < gapMs + 250;
-        Log.Info("Encoder", $"Стоп-кадр {gapMs:F0} мс ({(pipeline ? "конвейер" : "захват")}), в очереди {_inputQueue.Count}" +
+        Log.Info("Encoder", $"Интервал на входе {gapMs:F0} мс ({cause}), в очереди {QueueDepth}" +
                             (duringReadback ? $"; рядом шло чтение кадра в память, ждало {readWaitedMs:F0} мс" : ""));
     }
 
@@ -2471,7 +2370,8 @@ public sealed class VideoEncoder : IDisposable
     }
 
     /// <summary>Проверка в --dev: перенастроить NVENC на ходу, как это сделал бы контроллер нагрузки.</summary>
-    internal void RequestReconfigureForTest(int multipass, bool aq) => _pendingReconfigure = (multipass, aq);
+    internal void RequestReconfigureForTest(int multipass, bool aq) =>
+        Interlocked.CompareExchange(ref _pendingReconfigure, new(multipass, aq, null, "SelfCheck"), null);
 
     /// <summary>
     /// Цикл событий асинхронного MFT. Блокирующий GetEvent — нулевая задержка реакции.
@@ -2502,9 +2402,10 @@ public sealed class VideoEncoder : IDisposable
             }
             catch (Exception ex)
             {
-                if (!_running) break; // остановка: объекты освобождаются, выходим тихо
-                Log.Error("Encoder", ex);
-                AcceptMftOutputResult(new SharpGen.Runtime.Result(ex.HResult));
+                if (_running) FailWorkerOnce($"MFT Event/ProcessOutput (0x{ErrorCode(ex):X8}): {ex.Message}");
+                else if (_mftDraining) Log.Warn("Encoder", $"Ошибка выдачи остатка MFT: {ex.Message}");
+                break;
+
             }
             finally { ev?.Dispose(); }
         }
@@ -2523,31 +2424,10 @@ public sealed class VideoEncoder : IDisposable
             try
             {
                 if (!_needInput.Wait(200)) continue;      // ждём запрос NeedInput
-                bool gotFrame = false;
-                Volatile.Write(ref _inputRequestWaitingForFrame, 1);
-                try
-                {
-                    while (_running && !(gotFrame = _inputAvailable.Wait(200))) { } // ждём кадр, запрос держим
-                }
-                finally
-                {
-                    Volatile.Write(ref _inputRequestWaitingForFrame, 0);
-                }
-                if (!gotFrame) break;
-
+                // Пока MFT ждёт данные, держим один NeedInput и не запрашиваем следующий.
                 EncoderInputFrame item;
-                lock (_queueLock)
-                {
-                    if (_inputQueue.Count == 0)
-                    {
-                        // Кадр успел перехватить дроп-механизм очереди — возвращаем
-                        // «долг» NeedInput и ждём следующий кадр, запрос не теряем.
-                        _needInput.Release();
-                        continue;
-                    }
-                    item = _inputQueue.Dequeue();
-                    NoteDequeued(item);
-                }
+                while (!TryDequeueInput(200, out item))
+                    if (!_running) return;
 
                 int inFlight = Interlocked.Increment(ref _inFlight);
                 long peak;
@@ -2555,30 +2435,38 @@ public sealed class VideoEncoder : IDisposable
                     if (Interlocked.CompareExchange(ref MaxInFlight, inFlight, peak) == peak) break;
 
                 // Просим keyframe ДО подачи кадра: ключ действует на следующий вход.
-                MaybeForceKeyframe(item.Ticks);
-
                 try
                 {
+                    MaybeForceKeyframe(item.Ticks);
                     long piStart = Diagnostics.PipelineProbe.Now();
                     if (_mftTracked is { } tracked && TrySubmitTracked(tracked, item))
                     {
+                        _consecutiveMftBusy = 0;
                         Diagnostics.PipelineProbe.ProcessInput.Add(piStart, Diagnostics.PipelineProbe.Now());
                         continue;
                     }
-                    using var buffer = MediaFactory.MFCreateDXGISurfaceBuffer(
-                        typeof(ID3D11Texture2D).GUID, item.Texture, 0, false);
-                    using var sample = MediaFactory.MFCreateSample();
-                    sample.AddBuffer(buffer);
-                    sample.SampleTime = item.Ticks;
-                    sample.SampleDuration = _frameDurationTicks;
-                    lock (_submittedTextures) _submittedTextures.Enqueue(item.Texture);
-                    try { _transform!.ProcessInput(0, sample, 0); }
-                    catch
+                    bool queued = false, submitted = false;
+                    try
                     {
-                        lock (_submittedTextures) RemoveLast(_submittedTextures);
+                        using var buffer = MediaFactory.MFCreateDXGISurfaceBuffer(
+                            typeof(ID3D11Texture2D).GUID, item.Texture, 0, false);
+                        using var sample = MediaFactory.MFCreateSample();
+                        sample.AddBuffer(buffer);
+                        sample.SampleTime = item.Ticks;
+                        sample.SampleDuration = _frameDurationTicks;
+                        lock (_submittedTextures) _submittedTextures.Enqueue(item.Texture);
+                        queued = true;
+                        _transform!.ProcessInput(0, sample, 0);
+                        submitted = true;
+                    }
+                    catch when (!submitted)
+                    {
+                        if (queued) lock (_submittedTextures) RemoveLast(_submittedTextures);
                         _copyPool?.Release(item.Texture);
                         throw;
                     }
+                    _consecutiveMftBusy = 0;
+
                     Diagnostics.PipelineProbe.ProcessInput.Add(piStart, Diagnostics.PipelineProbe.Now());
                     // текстура из кольцевого пула — не Dispose, слот переиспользуется
                 }
@@ -2597,8 +2485,7 @@ public sealed class VideoEncoder : IDisposable
             catch (Exception ex)
             {
                 if (!_running) break;
-                Log.Error("Encoder", ex);
-                Thread.Sleep(5);
+                HandleMftInputFailure(ex);
             }
         }
     }
@@ -2623,10 +2510,8 @@ public sealed class VideoEncoder : IDisposable
                 // только обработчик. Переход на учёт по выходам посреди потока
                 // перепутал бы слоты — пересобираем конвейер.
                 _copyPool?.Release(item.Texture);
-                Log.Error("Encoder", $"Отслеживаемый образец MFT не подготовлен посреди работы ({ex.Message}) — пересобираю конвейер");
-                var handler = Failed;
-                if (handler is not null) _ = Task.Run(() => handler($"образец MFT: {ex.Message}"));
-                return true;
+                throw new InvalidOperationException("Не подготовлен отслеживаемый образец MFT: " + ex.Message, ex);
+
             }
             Log.Warn("Encoder", $"Отслеживаемый образец MFT не подготовлен ({ex.Message}) — дальше слот по выходу");
             _mftTracked = null;
@@ -2646,25 +2531,57 @@ public sealed class VideoEncoder : IDisposable
 
     private bool _outputTypeRefreshed;
     private bool _loggedBFrames;
-    private int _mftOutputFailed;
+    private int _workerFailed;
+    private int _consecutiveMftBusy;
+    private int _optionalMftWarnings;
+    public long MftInputRejections;
+
+    private static int ErrorCode(Exception ex) =>
+        ex is SharpGen.Runtime.SharpGenException sharp ? sharp.ResultCode.Code : ex.HResult;
+
+    private void ReportOptionalMftError(int flag, string field, Exception ex)
+    {
+        int hr = ErrorCode(ex);
+        if (hr == Vortice.MediaFoundation.ResultCode.Attributenotfound.Code) return;
+        if ((Interlocked.Or(ref _optionalMftWarnings, flag) & flag) != 0) return;
+        Log.Warn("Encoder", $"Не прочитан атрибут MFT {field} (0x{hr:X8}): {ex.Message}");
+    }
+
+    private void HandleMftInputFailure(Exception ex)
+    {
+        long count = Interlocked.Increment(ref MftInputRejections);
+        int hr = ErrorCode(ex);
+        string reason = $"MFT ProcessInput (0x{hr:X8}), отказов {count}: {ex.Message}";
+        if (hr == Vortice.MediaFoundation.ResultCode.Notaccepting.Code && ++_consecutiveMftBusy < 3)
+        {
+            // Отдельный отказ возможен при рассинхронизации NeedInput с выдачей.
+            // Ждём новый запрос, сохраняем число пропущенных входов в статистике.
+            if (count == 1 || count % 120 == 0) Log.Warn("Encoder", reason);
+            return;
+        }
+        FailWorkerOnce(reason);
+    }
+
+    private void FailWorkerOnce(string reason)
+    {
+        if (Interlocked.Exchange(ref _workerFailed, 1) != 0) return;
+        _running = false;
+        Log.Error("Encoder", reason);
+        var handlers = Failed;
+        if (handlers is not null && Volatile.Read(ref _disposeStarted) == 0)
+            _ = Task.Run(() => Observers.Notify("Encoder", handlers, handler => handler(reason), nameof(Failed)));
+    }
 
     private bool AcceptMftOutputResult(SharpGen.Runtime.Result result)
     {
         if (result.Success) return true;
         if (result == Vortice.MediaFoundation.ResultCode.TransformNeedMoreInput) return false;
-        if (Interlocked.Exchange(ref _mftOutputFailed, 1) == 0)
-        {
-            // У энкодера смена типа не должна попадать в уже начатый MP4: пересоздаём сеанс.
-            string reason = result == Vortice.MediaFoundation.ResultCode.TransformStreamChange
-                ? "MFT изменил выходной формат; требуется новый сеанс кодирования"
-                : $"MFT ProcessOutput: 0x{result.Code:X8}";
-            Log.Error("Encoder", reason);
-            _running = false;
-            var handler = Failed;
-            if (handler is not null) _ = Task.Run(() => handler(reason));
-        }
+        FailWorkerOnce(result == Vortice.MediaFoundation.ResultCode.TransformStreamChange
+            ? "MFT изменил выходной формат, требуется новый сеанс кодирования"
+            : $"MFT ProcessOutput: 0x{result.Code:X8}");
         return false;
     }
+
 
     /// <summary>
     /// После первого сжатого кадра забираем у MFT ФАКТИЧЕСКИЙ выходной тип.
@@ -2673,22 +2590,28 @@ public sealed class VideoEncoder : IDisposable
     /// MF_E_SINK_HEADERS_NOT_FOUND. Тип, который мы задавали при инициализации,
     /// этих данных не содержит.
     /// </summary>
-    private void RefreshOutputTypeOnce()
+    private int _outputTypeRefreshFailures;
+
+    private void RefreshOutputTypeOnce(bool keyframe)
     {
         if (_outputTypeRefreshed) return;
-        _outputTypeRefreshed = true;
+        // Отдельные MFT отвечают только после первого ключевого кадра.
+        // Если драйвер пока не готов, не опрашиваем его на каждом кадре.
+        if (!keyframe && FramesEncoded % Math.Max(1, Fps) != 0) return;
         try
         {
-            var current = _transform!.GetOutputCurrentType(0);
-            // Старый тип НЕ освобождаем: его мог уже captured сохраняющий поток.
-            // Это одна COM-обёртка за сеанс — дешевле, чем гонка при сохранении.
+            var current = _transform!.GetOutputCurrentType(0) ??
+                throw new InvalidOperationException("MFT вернул пустой выходной тип");
+            _initialOutputType = OutputMediaType;
             OutputMediaType = current; // присваивание ссылки атомарно
-            Log.Info("Encoder", "Выходной тип обновлён из энкодера (с заголовками кодека)");
+            _outputTypeRefreshed = true;
+            Log.Info("Encoder", "Выходной тип обновлён из MFT");
             LogColorInfo(current);
         }
         catch (Exception ex)
         {
-            Log.Warn("Encoder", $"Не удалось получить актуальный выходной тип: {ex.Message}");
+            if (++_outputTypeRefreshFailures is 1 or 60)
+                Log.Warn("Encoder", $"Не удалось получить актуальный выходной тип MFT, попытка {_outputTypeRefreshFailures}: {ex.Message}");
         }
     }
 
@@ -2758,8 +2681,6 @@ public sealed class VideoEncoder : IDisposable
         // С отслеживанием слот вернул сам MFT, отпустив образец
         if (_mftTracked is null) ReleaseSubmitted();
 
-        RefreshOutputTypeOnce();
-
         using IMFSample sample = outBuffer.Sample!;
         using IMFMediaBuffer contiguous = sample.ConvertToContiguousBuffer();
         contiguous.Lock(out IntPtr ptr, out _, out int currentLength);
@@ -2768,13 +2689,18 @@ public sealed class VideoEncoder : IDisposable
         // события обязаны скопировать данные себе (см. EncodedFrame) — оба так и делают.
         // Раньше здесь брался массив из ArrayPool и уходил во владение буферу: 60
         // массивов в секунду, каждый крупнее порога больших объектов, разных размеров.
-        if (_scratch.Length < currentLength)
-            _scratch = GC.AllocateUninitializedArray<byte>(Math.Max(currentLength, _scratch.Length * 2));
-        Marshal.Copy(ptr, _scratch, 0, currentLength);
-        contiguous.Unlock();
+        try
+        {
+            if (_scratch.Length < currentLength)
+                _scratch = GC.AllocateUninitializedArray<byte>(Math.Max(currentLength, _scratch.Length * 2));
+            Marshal.Copy(ptr, _scratch, 0, currentLength);
+        }
+        finally { contiguous.Unlock(); }
 
         bool keyframe = false;
-        try { keyframe = sample.GetUInt32(SampleAttributeKeys.CleanPoint) != 0; } catch { }
+        try { keyframe = sample.GetUInt32(SampleAttributeKeys.CleanPoint) != 0; }
+        catch (Exception ex) { ReportOptionalMftError(2, "CleanPoint", ex); }
+        RefreshOutputTypeOnce(keyframe);
         // Отсчёт «давно ли был ключевой» ведём по факту выдачи, а не по нашим просьбам
         if (keyframe) _lastKeyframeTicks = sample.SampleTime;
 
@@ -2783,7 +2709,8 @@ public sealed class VideoEncoder : IDisposable
         // качества снимает режим низкой задержки) кадры идут в порядке
         // декодирования, и время показа скачет — контейнеру нужны оба.
         long dts = long.MinValue;
-        try { dts = (long)sample.GetUInt64(SampleAttributeKeys.DecodeTimestamp); } catch { }
+        try { dts = (long)sample.GetUInt64(SampleAttributeKeys.DecodeTimestamp); }
+        catch (Exception ex) { ReportOptionalMftError(4, "DecodeTimestamp", ex); }
         if (dts != long.MinValue && dts != sample.SampleTime && !_loggedBFrames)
         {
             _loggedBFrames = true;
@@ -2799,6 +2726,9 @@ public sealed class VideoEncoder : IDisposable
 
     private static ulong PackLong(int hi, int lo) => ((ulong)(uint)hi << 32) | (uint)lo;
 
+    private static bool JoinWorker(Thread? thread, int timeoutMs) =>
+        thread is null || (thread.ThreadState & ThreadState.Unstarted) != 0 || thread.Join(timeoutMs);
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposeStarted, 1) != 0 || ResourcesAbandoned) return;
@@ -2806,72 +2736,61 @@ public sealed class VideoEncoder : IDisposable
         _mftDraining = true;
         _running = false;
 
-        _needInput.Release(4);      // будим питателя, если ждал запрос
-        _inputAvailable.Release(4); // и если ждал кадр
+        _needInput.Release();      // будим питателя, если ждал запрос
+        _inputAvailable.Release(); // и если ждал кадр
         // Питатель мог встать внутри ProcessInput: тогда он держит и MFT, и
         // текстуры пула. Таймаут не разрешение их освобождать (см. ниже).
-        bool feedExited = _feedThread?.Join(2000) ?? true;
+        bool feedExited = JoinWorker(_feedThread, 2000);
 
         // Пейсер держит КОНТЕКСТ захвата и текстуры пула: пока он жив, ни то ни
         // другое трогать нельзя. Секунды мало ровно в том сценарии, где он и
         // залипает (GPU завален работой игры и CopyResource стоит), поэтому ждём
         // дольше, а при неудаче оставляем пул сборщику — как это уже сделано с MFT.
-        bool pacerExited = _pacerThread?.Join(5000) ?? true;
+        bool pacerExited = JoinWorker(_pacerThread, 5000);
         // Stop ProcessInput before asking MFT to return its remaining output.
         try
         {
-            if (feedExited && pacerExited)
+            if (feedExited && pacerExited && _eventThread is { IsAlive: true })
             {
                 _transform?.ProcessMessage(TMessageType.MessageNotifyEndOfStream, UIntPtr.Zero);
                 _transform?.ProcessMessage(TMessageType.MessageCommandDrain, UIntPtr.Zero);
             }
         }
-        catch { }
-        bool exited = _eventThread?.Join(2000) ?? true;
+        catch (Exception ex) { Log.Warn("Encoder", $"MFT не подтвердил выдачу остатка при закрытии: {ex.Message}"); }
+        bool exited = JoinWorker(_eventThread, 2000);
         _mftDraining = false;
-        lock (_queueLock) _inputQueue.Clear();
 
-        // Брошенное держим до конца процесса, а не отдаём сборщику: финализатор
-        // COM-объекта на зависшем устройстве повесил бы поток финализаторов, а с
-        // ним сборку мусора во всём приложении.
-        if (pacerExited && feedExited && exited) { _copyPool?.Dispose(); _copyPool = null; }
-        else
+        // Пейсер обращается к ICodecAPI через QualityAdapter. Нельзя отпускать
+        // COM-ссылки или чистить очередь под любым из трёх оставшихся потоков.
+        if (!pacerExited || !feedExited || !exited)
         {
-            Log.Warn("Encoder", $"{(pacerExited ? "Питатель MFT" : "Пейсер")} не завершился — пул текстур брошен, не освобождён");
-            lock (s_abandonedNvenc) if (_copyPool is not null) s_abandonedNvenc.Add(_copyPool);
-            _copyPool = null;
+            ResourcesAbandoned = true;
+            lock (s_abandonedNvenc) s_abandonedNvenc.Add(this);
+            Log.Warn("Encoder", $"MFT не остановился (пейсер={pacerExited}, подача={feedExited}, события={exited}) — ресурсы сохранены");
+            return;
         }
-        bool mftAbandoned = !exited || !feedExited;
-        ResourcesAbandoned = mftAbandoned || !pacerExited;
-        if (mftAbandoned)
-        {
-            // Поток так и висит в GetEvent или ProcessInput — освобождать COM-объекты
-            // под ним нельзя (это и был краш при выключении). Утечка одного MFT безопаснее.
-            Log.Warn("Encoder", $"{(exited ? "Питатель" : "Event-поток")} MFT не завершился за 2 сек — MFT брошен, не освобождён");
-            lock (s_abandonedNvenc)
-                s_abandonedNvenc.AddRange(new object?[] { _eventGen, _transform, _deviceManager, _mftTracked, OutputMediaType }
-                    .Where(o => o is not null).Cast<object>());
-            _eventGen = null;
-            _transform = null;
-            _deviceManager = null;
-            _codecApi?.Abandon();   // отпускать нельзя: MFT ещё используется висящим потоком
-        }
-        else
-        {
-            try { _transform?.ProcessMessage(TMessageType.MessageCommandFlush, UIntPtr.Zero); } catch { }
-            _eventGen?.Dispose();
-            // Своя ссылка на ICodecAPI отпускается вместе с MFT и только вместе с ним:
-            // пока трансформ жив, из него могут прийти запросы ключевого кадра.
-            _codecApi?.Release();
-            _transform?.Dispose();
-        }
+
+        lock (_queueLock) _inputQueue.Clear();
+        try { _transform?.ProcessMessage(TMessageType.MessageCommandFlush, UIntPtr.Zero); }
+        catch (Exception ex) { Log.Warn("Encoder", $"MFT не подтвердил очистку при закрытии: {ex.Message}"); }
+        _eventGen?.Dispose();
+        _quality = null;
+        _codecApi?.Release();
         _codecApi = null;
+        _transform?.Dispose();
         if (_mftTracked is { } tracked)
             Log.Info("Encoder", $"MFT вернул входных образцов: {tracked.ReleasedCount} (образцов на слоты: {tracked.SampleCount})");
-        if (!mftAbandoned) _mftTracked?.Dispose();
+        _mftTracked?.Dispose();
         _mftTracked = null;
+        _copyPool?.Dispose();
+        _copyPool = null;
         _deviceManager?.Dispose();
-        if (!mftAbandoned) OutputMediaType?.Dispose();
+        OutputMediaType?.Dispose();
+        OutputMediaType = null;
+        _initialOutputType?.Dispose();
+        _initialOutputType = null;
+        _needInput.Dispose();
+        _inputAvailable.Dispose();
     }
 }
 
@@ -2884,16 +2803,9 @@ public sealed class VideoEncoder : IDisposable
 /// Время ЗАХВАТА содержимого (метка источника, часы QPC). Не путать со временем
 /// слота: слот идёт по своим часам, а это — когда картинка реально появилась.
 /// </param>
-/// <param name="ReadyQpc">
-/// Когда копия легла в очередь видеокарты. Между этими двумя моментами копия может
-/// быть ещё не выполнена на GPU, но D3D гарантирует порядок команд на одном
-/// контексте: к моменту чтения текстуры энкодером копия уже завершена.
-/// </param>
-/// <param name="Sequence">Порядковый номер: по нему видно, что кандидат заменён.</param>
-internal readonly record struct PullCandidate(
-    ID3D11Texture2D? Texture, long CaptureTicks, long ReadyQpc, long Sequence)
+internal readonly record struct PullCandidate(ID3D11Texture2D? Texture, long CaptureTicks)
 {
-    public static PullCandidate Empty => new(null, 0, 0, 0);
+    public static PullCandidate Empty => default;
 
     public bool HasTexture => Texture is not null;
 }

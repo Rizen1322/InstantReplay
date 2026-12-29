@@ -1,0 +1,47 @@
+<Window x:Class="OverlayCheck.CheckWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Aura · Keyframe" Width="500" SizeToContent="Height" ResizeMode="CanMinimize"
+        FontFamily="Segoe UI" FontSize="14" WindowStartupLocation="CenterScreen"
+        Background="#101115" Foreground="#F3F4F6" UseLayoutRounding="True">
+    <StackPanel Margin="26,20,26,24">
+        <TextBlock FontWeight="SemiBold" FontSize="23" Text="Проверка оверлея"/>
+        <TextBlock Foreground="#ADB3BE" Margin="0,5,0,17" Text="Без захвата экрана, звука и загрузки плагинов"/>
+        <Border Background="#1B1E25" CornerRadius="14" Padding="18">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="112"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Button x:Name="Target" Width="112" Height="112" Click="Clicked" Cursor="Hand"
+                        AutomationProperties.Name="Проверить нажатие сквозь оверлей">
+                    <Button.Template>
+                        <ControlTemplate TargetType="Button">
+                            <Grid Background="Transparent">
+                                <Ellipse x:Name="Center" Margin="14" Fill="#343C49"/>
+                                <TextBlock VerticalAlignment="Center" HorizontalAlignment="Center"
+                                           Foreground="White" Text="Нажать" FontWeight="SemiBold"/>
+                            </Grid>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Center" Property="Fill" Value="#445469"/>
+                                </Trigger>
+                                <Trigger Property="IsPressed" Value="True">
+                                    <Setter TargetName="Center" Property="Fill" Value="#127B45"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Button.Template>
+                </Button>
+                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="20,0,0,0">
+                    <TextBlock x:Name="State" FontWeight="SemiBold" FontSize="16" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="Hint" Margin="0,6,0,0" TextWrapping="Wrap" Foreground="#CBD1DB"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+        <TextBlock Foreground="#ADB3BE" Text="Результат можно выделить и скопировать" Margin="0,18,0,6"/>
+        <TextBox x:Name="Details" FontFamily="Consolas" FontSize="13" Background="#090B0E"
+                 Foreground="#E8EBF0" BorderThickness="0" Padding="11,10"
+                 TextWrapping="Wrap" IsReadOnly="True" MinLines="3" MaxLines="6" VerticalScrollBarVisibility="Auto"/>
+    </StackPanel>
+</Window>

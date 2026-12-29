@@ -52,14 +52,10 @@ internal static class AudioFormat
     /// и звуковые редакторы: иначе бас перегружает микс. Центральный, наоборот,
     /// обязателен: в играх в нём голоса и диалоги, и выбросить его — потерять речь.
     ///
-    /// Порядок каналов берётся стандартный для WAVE_FORMAT_EXTENSIBLE:
-    /// FL FR FC LFE BL BR SL SR. Именно в таком порядке отдаёт кадры WASAPI.
+    /// Если маска задана, порядок каналов соответствует возрастанию битов SPEAKER_*.
+    /// Без маски сохраняется прежняя эвристика по числу каналов.
     /// </summary>
-    /// <summary>
-    /// Вклад каждого канала устройства в левый и правый канал стерео. Этой же
-    /// матрицей пользуется захват WASAPI (<see cref="WasapiSource"/>).
-    /// </summary>
-    public static (float[] Left, float[] Right) StereoMatrix(int sourceChannels)
+    public static (float[] Left, float[] Right) StereoMatrix(int sourceChannels, uint mask = 0)
     {
         const float Attenuated = 0.707f;   // −3 дБ
         var left = new float[sourceChannels];
@@ -72,6 +68,23 @@ internal static class AudioFormat
         }
 
         // Фронт есть всегда — с него и начинаем
+        if (ValidMask(sourceChannels, mask))
+        {
+            for (int i = 0; i < sourceChannels; i++, mask &= mask - 1)
+            {
+                int speaker = System.Numerics.BitOperations.TrailingZeroCount(mask);
+                switch (speaker)
+                {
+                    case 0: left[i] = 1; break; // FL
+                    case 1: right[i] = 1; break; // FR
+                    case 3: break; // LFE
+                    case 4 or 6 or 9 or 12 or 15: left[i] = Attenuated; break;
+                    case 5 or 7 or 10 or 14 or 17: right[i] = Attenuated; break;
+                    default: left[i] = right[i] = Attenuated; break; // FC, BC и верхний центр
+                }
+            }
+            return (left, right);
+        }
         left[0] = 1f;
         right[1] = 1f;
 
@@ -102,6 +115,40 @@ internal static class AudioFormat
         return (left, right);
     }
 
+    internal static bool ValidMask(int channels, uint mask) =>
+        mask is > 0 and <= 0x3ffff && System.Numerics.BitOperations.PopCount(mask) == channels;
+
+    internal static uint ChannelMask(WaveFormat format)
+    {
+        if (format is not WaveFormatExtensible extended || extended.ExtraSize < 22) return 0;
+        // NAudio 2.x не открывает dwChannelMask как свойство. Serialize пишет
+        // 4 байта длины, WAVEFORMATEX (18), validBits (2), затем DWORD маски.
+        using var buffer = new MemoryStream(44);
+        using var writer = new BinaryWriter(buffer);
+        extended.Serialize(writer);
+        if (buffer.Length < 28) return 0;
+        uint mask = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buffer.GetBuffer().AsSpan(24));
+        return ValidMask(format.Channels, mask) ? mask : 0;
+    }
+
+    internal static float[] MonoMatrix(int channels, uint mask, int channel)
+    {
+        if (channel < 0 || channel > channels)
+            throw new ArgumentOutOfRangeException(nameof(channel), $"Выбран вход {channel}, у устройства каналов: {channels}");
+        var mono = new float[channels];
+        if (channel != 0)
+        {
+            mono[channel - 1] = 1;
+            return mono;
+        }
+        int used = ValidMask(channels, mask) ? channels : Math.Min(2, channels);
+        int lfe = ValidMask(channels, mask) && (mask & 8) != 0 && channels > 1
+            ? System.Numerics.BitOperations.PopCount(mask & 7) : -1;
+        float weight = 1f / (used - (lfe >= 0 ? 1 : 0));
+        for (int i = 0; i < used; i++) if (i != lfe) mono[i] = weight;
+        return mono;
+    }
+
     private sealed class DownmixToStereoSampleProvider : ISampleProvider
     {
 
@@ -127,7 +174,7 @@ internal static class AudioFormat
 
         private void BuildMatrix()
         {
-            var (left, right) = StereoMatrix(_sourceChannels);
+            var (left, right) = StereoMatrix(_sourceChannels, ChannelMask(_source.WaveFormat));
             left.CopyTo(_left, 0);
             right.CopyTo(_right, 0);
         }

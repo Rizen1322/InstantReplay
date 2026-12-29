@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 namespace Aura.Core.Hardware;
 
 /// <summary>
-/// Включено ли в Windows аппаратное планирование GPU (HAGS) хоть на одной видеокарте.
+/// Включено ли аппаратное планирование GPU (HAGS) на выбранной карте или в системе.
 ///
 /// От этого зависит, можно ли Aura встать в очередь видеокарты впереди игры. OBS
 /// ставит себе класс приоритета REALTIME, и под тяжёлой игрой это и держит запись
@@ -15,56 +15,90 @@ namespace Aura.Core.Hardware;
 /// </summary>
 internal static class GpuScheduling
 {
-    public static bool? HagsEnabled()
+    public static bool? HagsEnabled(long? adapterLuid = null) =>
+        HagsEnabled(adapterLuid, Enumerate, ReadHags, Close);
+
+    internal delegate int EnumerateAdapters(Span<AdapterInfo> adapters);
+
+    // Для хоста нужен ответ строго по его LUID. Для всего приложения можно
+    // считать HAGS выключенным только при подтверждении от каждой карты.
+    internal static bool? HagsEnabled(long? adapterLuid, EnumerateAdapters enumerate,
+                                     Func<uint, bool?> read, Action<uint> close)
     {
-        IntPtr adapters = IntPtr.Zero;
+        AdapterInfo[] adapters = [];
         try
         {
-            var e = new Enum2();
-            if (D3DKMTEnumAdapters2(ref e) != 0 || e.NumAdapters == 0) return null;
-            int size = Marshal.SizeOf<AdapterInfo>();
-            adapters = Marshal.AllocHGlobal(size * (int)e.NumAdapters);
-            e.Adapters = adapters;
-            if (D3DKMTEnumAdapters2(ref e) != 0) return null;
+            int capacity = enumerate(Span<AdapterInfo>.Empty);
+            if (capacity <= 0) return null;
+            adapters = new AdapterInfo[capacity];
+            int count = enumerate(adapters);
+            if (count <= 0 || count > capacity) return null;
 
-            bool any = false;
-            IntPtr caps = Marshal.AllocHGlobal(4);
-            try
+            bool matched = false, unknown = false;
+            foreach (ref readonly var adapter in adapters.AsSpan(0, count))
             {
-                for (int i = 0; i < e.NumAdapters; i++)
-                {
-                    var adapter = Marshal.PtrToStructure<AdapterInfo>(adapters + i * size);
-                    try
-                    {
-                        Marshal.WriteInt32(caps, 0);
-                        var query = new Query { Adapter = adapter.Handle, Type = Wddm27Caps, Data = caps, Size = 4 };
-                        if (D3DKMTQueryAdapterInfo(ref query) != 0) continue;
-                        if ((Marshal.ReadInt32(caps) & 0b10) != 0) any = true;   // HwSchEnabled
-                    }
-                    finally
-                    {
-                        if (adapter.Handle != 0)
-                        {
-                            var close = new CloseAdapter { Handle = adapter.Handle };
-                            _ = D3DKMTCloseAdapter(ref close);
-                        }
-                    }
-                }
+                if (adapterLuid.HasValue && adapter.Luid != adapterLuid.Value) continue;
+                matched = true;
+                bool? enabled = adapter.Handle == 0 ? null : read(adapter.Handle);
+                if (enabled == true) return true;
+                if (enabled is null) unknown = true;
             }
-            finally { Marshal.FreeHGlobal(caps); }
-            return any;
+            return matched && !unknown ? false : null;
         }
-        catch { return null; }
-        finally { if (adapters != IntPtr.Zero) Marshal.FreeHGlobal(adapters); }
+        catch (Exception ex)
+        {
+            Logging.Log.Warn("GPU", $"Не удалось определить HAGS: {ex.Message}");
+            return null;
+        }
+        finally
+        {
+            // Перечисление открывает сразу все дескрипторы, в том числе у
+            // пропущенных карт. Ошибка освобождения одной не затрагивает другие.
+            foreach (ref readonly var adapter in adapters.AsSpan())
+            {
+                if (adapter.Handle == 0) continue;
+                try { close(adapter.Handle); }
+                catch (Exception ex) { Logging.Log.Warn("GPU", $"Закрытие видеокарты: {ex.Message}"); }
+            }
+        }
+    }
+
+    private static unsafe int Enumerate(Span<AdapterInfo> adapters)
+    {
+        fixed (AdapterInfo* ptr = adapters)
+        {
+            var e = new Enum2 { NumAdapters = (uint)adapters.Length, Adapters = (IntPtr)ptr };
+            return D3DKMTEnumAdapters2(ref e) == 0 ? checked((int)e.NumAdapters) : -1;
+        }
+    }
+
+    private static unsafe bool? ReadHags(uint handle)
+    {
+        int caps = 0;
+        var query = new Query { Adapter = handle, Type = Wddm27Caps, Data = (IntPtr)(&caps), Size = sizeof(int) };
+        return D3DKMTQueryAdapterInfo(ref query) == 0 ? (caps & 0b10) != 0 : null; // HwSchEnabled
+    }
+
+    private static void Close(uint handle)
+    {
+        var close = new CloseAdapter { Handle = handle };
+        int status = D3DKMTCloseAdapter(ref close);
+        if (status != 0) Logging.Log.Warn("GPU", $"D3DKMTCloseAdapter вернул 0x{status:X8}");
     }
 
     private const int Wddm27Caps = 70;   // KMTQAITYPE_WDDM_2_7_CAPS
 
+    // LUID в D3DKMT_ADAPTERINFO выровнен по 4 байтам, даже в процессе x64.
     [StructLayout(LayoutKind.Sequential)]
-    private struct Luid { public uint Low; public int High; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct AdapterInfo { public uint Handle; public Luid Luid; public uint NumOfSources; public int PrecisePresentRegions; }
+    internal struct AdapterInfo
+    {
+        public uint Handle;
+        public uint Low;
+        public int High;
+        public uint NumOfSources;
+        public int PrecisePresentRegions;
+        public readonly long Luid => ((long)High << 32) | Low;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Enum2 { public uint NumAdapters; public IntPtr Adapters; }

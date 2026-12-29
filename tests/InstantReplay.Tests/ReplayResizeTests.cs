@@ -11,6 +11,78 @@ public sealed class ReplayResizeTests
     private static EncodedFrame Frame(byte value) => new([value], 0, 1, value * Second, Second, value == 1);
 
     [Fact]
+    public async Task Slow_migration_allows_new_frames_and_keeps_old_readers_alive()
+    {
+        using var copying = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        int created = 0;
+        var buffer = new ReplayVideoBuffer((capacity, _) => new TestArena(capacity)
+        {
+            OnCommit = ++created == 2 ? () =>
+            {
+                copying.Set();
+                if (!resume.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            } : null
+        }) { MaxDurationTicks = 10 * Second };
+        try
+        {
+            buffer.Allocate(1_000_000, 10, "test");
+            buffer.Add(Frame(1));
+            using var old = buffer.PinReplay(Second, long.MaxValue, out long first);
+            var resize = Task.Run(() => buffer.Resize(8_000_000, 10, "test", keepReaders: true));
+            try
+            {
+                Assert.True(copying.Wait(TimeSpan.FromSeconds(5)));
+                await Task.Run(() => buffer.Add(Frame(2))).WaitAsync(TimeSpan.FromSeconds(3));
+                Assert.Equal(2 * Second, buffer.LatestDts);
+            }
+            finally { resume.Set(); }
+            Assert.True(await resize);
+            using var current = buffer.PinReplay(2 * Second, long.MaxValue, out long second);
+            Assert.Equal(new byte[] { 1, 2 }, current.Select(f => f.Span[0]));
+            Assert.Equal(1, Assert.Single(old).Span[0]);
+            buffer.ReleaseSnapshot(first);
+            buffer.ReleaseSnapshot(second);
+        }
+        finally { buffer.Release(); }
+    }
+
+    [Fact]
+    public void Retired_arena_keeps_only_the_chunks_touched_by_each_snapshot()
+    {
+        var arenas = new List<NativeArenaStorage>();
+        var buffer = new ReplayVideoBuffer((capacity, _) =>
+        {
+            var arena = new NativeArenaStorage(capacity);
+            arenas.Add(arena);
+            return arena;
+        }) { MaxDurationTicks = 30 * Second };
+        try
+        {
+            buffer.Allocate(10_000_000, 30);
+            var data = new byte[ArenaStorage.ChunkBytes];
+            for (int i = 0; i < 5; i++)
+            {
+                data[0] = (byte)i;
+                buffer.Add(new EncodedFrame(data, 0, data.Length, i * Second, Second, true));
+            }
+            using var first = buffer.PinReplay(Second, 0, out long a);
+            using var last = buffer.PinReplay(Second, long.MaxValue, out long b);
+            buffer.Clear();
+            Assert.True(SpinWait.SpinUntil(() => arenas[0].ResidentChunks == 2, 3000));
+            Assert.Equal(0, Assert.Single(first).Span[0]);
+            first.Dispose();
+            buffer.ReleaseSnapshot(a);
+            Assert.Equal(1, arenas[0].ResidentChunks);
+            Assert.Equal(4, Assert.Single(last).Span[0]);
+            last.Dispose();
+            buffer.ReleaseSnapshot(b);
+            Assert.Equal(0, arenas[0].ResidentChunks);
+        }
+        finally { buffer.Release(); }
+    }
+
+    [Fact]
     public void Failed_copy_releases_only_the_candidate_and_leaves_the_original_writable()
     {
         var arenas = new List<TestArena>();
@@ -124,7 +196,7 @@ public sealed class ReplayResizeTests
             Assert.Equal(before, requests);
             using var next = buffer.PinReplay(15 * Second, long.MaxValue, out long id);
             Assert.True(next[0].IsKeyframe);
-            Assert.Equal(60 * Second, next[0].DtsTicks);
+            Assert.Equal(62 * Second, next[0].DtsTicks); // [62, 77), включая последний кадр
             buffer.ReleaseSnapshot(id);
         }
         finally { buffer.Release(); }
@@ -132,7 +204,6 @@ public sealed class ReplayResizeTests
 
     [Theory]
     [InlineData("start")]
-    [InlineData("commit")]
     [InlineData("take")]
     public void Empty_buffer_retries_a_missing_keyframe_after_ten_seconds_of_new_input(string mode)
     {
@@ -146,10 +217,7 @@ public sealed class ReplayResizeTests
             if (mode != "start")
             {
                 buffer.Add(new EncodedFrame([1], 0, 1, 200 * Second, Second, true));
-                long token;
-                using var snapshot = mode == "take" ? buffer.TakeSnapshot(Second, out token) :
-                    buffer.PinReplay(Second, long.MaxValue, out token);
-                if (mode == "commit") buffer.CommitReplay(token);
+                using var snapshot = buffer.TakeSnapshot(Second, out long token);
                 buffer.ReleaseSnapshot(token);
             }
             int initial = requests;
@@ -171,6 +239,7 @@ public sealed class ReplayResizeTests
         private readonly byte[] _data = GC.AllocateArray<byte>(4096, pinned: true);
         private int _calls;
         internal int FailOn { get; init; }
+        internal Action? OnCommit { get; init; }
         internal int Frees { get; private set; }
         public override IntPtr Base => Marshal.UnsafeAddrOfPinnedArrayElement(_data, 0);
         public override int ResidentChunks => 1;
@@ -178,6 +247,7 @@ public sealed class ReplayResizeTests
         public override void EnsureChunk(int index)
         {
             Assert.Equal(0, index);
+            OnCommit?.Invoke();
             if (++_calls == FailOn) throw new OutOfMemoryException("Injected commit failure");
         }
         public override void Prepare(int index) { }

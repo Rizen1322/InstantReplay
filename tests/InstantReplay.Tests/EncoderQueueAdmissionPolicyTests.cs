@@ -14,11 +14,10 @@ public sealed class EncoderQueueAdmissionPolicyTests
                 incomingDuplicate: true,
                 queueDepth: 3,
                 maximumDepth: 33,
-                encoderBehind: false,
                 firstDuplicateIndex: -1));
         Assert.Equal(
             EncoderQueueAdmission.Append,
-            EncoderQueueAdmissionPolicy.Decide(true, 8, 33, false, -1));
+            EncoderQueueAdmissionPolicy.Decide(true, 8, 33, -1));
     }
 
     [Fact]
@@ -26,15 +25,15 @@ public sealed class EncoderQueueAdmissionPolicyTests
     {
         Assert.Equal(
             EncoderQueueAdmission.RejectDuplicate,
-            EncoderQueueAdmissionPolicy.Decide(true, 33, 33, false, 5));
+            EncoderQueueAdmissionPolicy.Decide(true, 33, 33, 5));
     }
 
     [Fact]
-    public void Encoder_behind_does_not_break_constant_frame_rate_when_queue_has_capacity()
+    public void Duplicate_can_fill_the_last_free_slot()
     {
         Assert.Equal(
             EncoderQueueAdmission.Append,
-            EncoderQueueAdmissionPolicy.Decide(true, 0, 33, true, -1));
+            EncoderQueueAdmissionPolicy.Decide(true, 32, 33, -1));
     }
 
     [Fact]
@@ -42,7 +41,7 @@ public sealed class EncoderQueueAdmissionPolicyTests
     {
         Assert.Equal(
             EncoderQueueAdmission.EvictDuplicate,
-            EncoderQueueAdmissionPolicy.Decide(false, 33, 33, false, 6));
+            EncoderQueueAdmissionPolicy.Decide(false, 33, 33, 6));
     }
 
     [Fact]
@@ -50,7 +49,7 @@ public sealed class EncoderQueueAdmissionPolicyTests
     {
         Assert.Equal(
             EncoderQueueAdmission.EvictOldestReal,
-            EncoderQueueAdmissionPolicy.Decide(false, 33, 33, false, -1));
+            EncoderQueueAdmissionPolicy.Decide(false, 33, 33, -1));
     }
 
     [Fact]
@@ -58,28 +57,30 @@ public sealed class EncoderQueueAdmissionPolicyTests
     {
         Assert.Equal(
             EncoderQueueAdmission.Append,
-            EncoderQueueAdmissionPolicy.Decide(false, 32, 33, false, 4));
+            EncoderQueueAdmissionPolicy.Decide(false, 32, 33, 4));
     }
 
     [Theory]
-    [InlineData(1, 150, true)]
-    [InlineData(8, 1100, true)]
-    [InlineData(20, 0, false)]
-    [InlineData(20, 1100, false)]
-    [InlineData(1, 99, true)]
-    [InlineData(0, 0, true)]
-    public void Queue_age_does_not_leave_holes_in_CFR_when_capacity_is_available(
-        int depth, double ageMs, bool append)
+    [InlineData(0, 1, true)]
+    [InlineData(1, 1, false)]
+    [InlineData(1, 20, true)]
+    [InlineData(8, 20, true)]
+    [InlineData(19, 20, true)]
+    [InlineData(20, 20, false)]
+    public void Repeat_admission_depends_only_on_free_slots(int depth, int capacity, bool append)
     {
         Assert.Equal(append ? EncoderQueueAdmission.Append : EncoderQueueAdmission.RejectDuplicate,
-            EncoderQueueAdmissionPolicy.Decide(true, depth, 20,
-            false, -1, oldestAgeMs: ageMs));
+            EncoderQueueAdmissionPolicy.Decide(true, depth, capacity, -1));
     }
 
-    [Fact]
-    public void Real_frames_are_still_admitted_when_duplicate_generation_is_suspended()
+    [Theory]
+    [InlineData(-1, 1)]
+    [InlineData(0, 0)]
+    [InlineData(0, -1)]
+    [InlineData(2, 1)]
+    public void Invalid_queue_shape_is_detected_before_any_eviction(int depth, int capacity)
     {
-        Assert.Equal(EncoderQueueAdmission.Append,
-            EncoderQueueAdmissionPolicy.Decide(false, 8, 20, true, -1, oldestAgeMs: 1100));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            EncoderQueueAdmissionPolicy.Decide(false, depth, capacity, -1));
     }
 }

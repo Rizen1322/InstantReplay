@@ -33,7 +33,7 @@
 
 // ---------------------------------------------------------------- раскладка блока
 
-#define HOST_MAGIC        0x31484E56   // "VNH1"
+#define HOST_MAGIC        0x32484E56   // "VNH2": ENCODE подтверждает возврат ключа 0
 #define OFF_MAGIC         0
 #define OFF_TYPE          4
 #define OFF_RESULT        8
@@ -56,6 +56,9 @@ enum {
 #define ENCODE_SLOT_TIMEOUT   -2000   // общий слот не отдан за 200 мс
 #define ENCODE_SLOT_ABANDONED -2001   // ключ общей текстуры брошен (WAIT_ABANDONED)
 #define ENCODE_BAD_SLOT       -2002
+#define ENCODE_NO_INPUT       -2003   // прежний вход ещё не возвращён NVENC
+#define ENCODE_ACQUIRE_FAILED -2004   // не тайм-аут: ресурс непригоден
+#define ENCODE_RELEASE_FAILED -2005   // копия не даёт права повторно занять слот
 
 static uint8_t* g_view;
 static size_t g_viewSize;
@@ -221,18 +224,33 @@ static int handle_attach(void) {
 }
 
 static int handle_encode(void) {
+    // У ENCODE собственный ответ: HRESULT синхронизации и подтверждение
+    // возврата ключа 0. Не переиспользуем данные предыдущего GET/ENCODE.
+    i64(OFF_OUT)[0] = 0;
+    i64(OFF_OUT)[1] = 0;
     int slot = (int)arg(0);
     if (!g_session || g_inputCount <= 0 || slot < 0 || slot >= g_slotCount) return ENCODE_BAD_SLOT;
+    // Проверяем до CopyResource: после него проверка в Encode уже опоздала бы.
+    if (aura_nvenc_free_slots(g_session) <= 0) return ENCODE_NO_INPUT;
     ID3D11Texture2D* input = g_inputs[g_accepted % g_inputCount];
     // Повтор после ENCODER_BUSY: кадр уже скопирован в этот вход, слот отдан
     if (!arg(3)) {
         // Захват записал кадр и отпустил ключ 1; берём его, копируем и возвращаем 0.
         // Копия в свой вход — граница владения: слот свободен сразу после неё.
         HRESULT hr = IDXGIKeyedMutex_AcquireSync(g_sharedLock[slot], 1, 200);
-        if (hr == (HRESULT)WAIT_ABANDONED) return ENCODE_SLOT_ABANDONED;
-        if (hr != S_OK) return ENCODE_SLOT_TIMEOUT;
+        if (hr != S_OK) {
+            i64(OFF_OUT)[0] = hr;
+            if (hr == (HRESULT)WAIT_TIMEOUT) return ENCODE_SLOT_TIMEOUT;
+            if (hr == (HRESULT)WAIT_ABANDONED) return ENCODE_SLOT_ABANDONED;
+            return ENCODE_ACQUIRE_FAILED;
+        }
         ID3D11DeviceContext_CopyResource(g_context, (ID3D11Resource*)input, (ID3D11Resource*)g_shared[slot]);
-        IDXGIKeyedMutex_ReleaseSync(g_sharedLock[slot], 0);
+        hr = IDXGIKeyedMutex_ReleaseSync(g_sharedLock[slot], 0);
+        if (hr != S_OK) {
+            i64(OFF_OUT)[0] = hr;
+            return ENCODE_RELEASE_FAILED;
+        }
+        i64(OFF_OUT)[1] = 1;
     }
 
     int result = aura_nvenc_encode(g_session, input, arg(1), (int)arg(2));

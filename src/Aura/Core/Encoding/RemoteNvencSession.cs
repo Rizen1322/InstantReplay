@@ -40,7 +40,7 @@ internal interface INvencSession : IDisposable
 internal sealed unsafe class RemoteNvencSession : INvencSession
 {
     // ---- раскладка управляющего блока (encoder_host.c) ----
-    private const int HostMagic = 0x31484E56;
+    private const int HostMagic = 0x32484E56; // VNH2: ENCODE подтверждает возврат ключа 0
     private const int OffMagic = 0, OffType = 4, OffResult = 8, OffDataLength = 12;
     private const int OffArgs = 16, OffOut = 144, OffConfig = 272, OffApplied = 448, OffHandles = 512, OffError = 1024;
     private const int OffData = 65536;
@@ -54,6 +54,12 @@ internal sealed unsafe class RemoteNvencSession : INvencSession
     public const int EncodeSlotTimeout = -2000;
     /// <summary>Ответ ENCODE: ключ общей текстуры брошен (WAIT_ABANDONED).</summary>
     public const int EncodeSlotAbandoned = -2001;
+    public const int EncodeBadSlot = -2002;
+    /// <summary>Хост не получил свободный вход NVENC. Общий слот не тронут.</summary>
+    public const int EncodeNoInput = -2003;
+    public const int EncodeAcquireFailed = -2004;
+    public const int EncodeReleaseFailed = -2005;
+    private const int EncodeInvalidReply = -2006;
     /// <summary>Хост не ответил или умер: сессия мертва.</summary>
     public const int HostDead = -3000;
 
@@ -159,10 +165,12 @@ internal sealed unsafe class RemoteNvencSession : INvencSession
             job = IntPtr.Zero;
 
             session = new RemoteNvencSession(mapping, view, request, response, process, job);
-            if (!response.WaitOne(5000) || session.ReadInt(OffMagic) != HostMagic)
+            if (!response.WaitOne(5000))
                 throw new InvalidOperationException(process.HasExited
                     ? $"хост завершился с кодом {process.ExitCode}"
                     : "хост не ответил за 5 секунд");
+            if (session.ReadInt(OffMagic) != HostMagic)
+                throw new InvalidOperationException("несовместимая версия протокола Aura.EncoderHost.exe");
 
             // Открыть сессию: устройство на той же видеокарте, приоритет очереди как у Aura
             session.WriteLong(OffArgs, adapterLuid);
@@ -182,7 +190,9 @@ internal sealed unsafe class RemoteNvencSession : INvencSession
             if (session is not null) session.Kill(error);
             else
             {
-                try { process?.Kill(); } catch { }
+                try { process?.Kill(); }
+                catch (Exception stopError) { Log.Warn("Encoder", $"Не удалось остановить неготовый хост NVENC: {stopError.Message}"); }
+                finally { process?.Dispose(); }
                 JobObject.Close(job);
                 view?.Dispose();
                 mapping?.Dispose();
@@ -212,25 +222,59 @@ internal sealed unsafe class RemoteNvencSession : INvencSession
         return false;
     }
 
+    internal enum SlotAction { Quarantine, RecoverKeyOne, ReturnedKeyZero, Retry }
+
+    internal readonly record struct EncodeReply(int Result, SlotAction Slot, int MutexStatus)
+    {
+        internal string FailureReason => Result switch
+        {
+            EncodeSlotAbandoned => "ключ общей текстуры хоста брошен (WAIT_ABANDONED)",
+            EncodeBadSlot => "хост не распознал слот общей текстуры",
+            EncodeAcquireFailed => $"хост не получил ключ 1 общей текстуры (0x{MutexStatus:X8})",
+            EncodeReleaseFailed => $"хост не вернул ключ 0 общей текстуры (0x{MutexStatus:X8})",
+            EncodeNoInput => "вход NVENC ещё занят предыдущим кадром",
+            _ => "хост не подтвердил возврат общей текстуры",
+        };
+    }
+
+    internal static EncodeReply DecodeEncode(int result, int mutexStatus, bool returned, bool retry)
+    {
+        // При потере связи хост может ещё копировать кадр. Не пытаемся
+        // забрать ключ 1 и не выдаём слот снова до пересоздания пула.
+        if (result is HostDead or EncodeSlotAbandoned or EncodeBadSlot or EncodeAcquireFailed or EncodeReleaseFailed)
+            return new(result, SlotAction.Quarantine, mutexStatus);
+        // После ENCODER_BUSY копия уже принадлежит хосту. Исходный слот
+        // может содержать следующий кадр, повторно освобождать его нельзя.
+        if (retry && !returned && mutexStatus == 0) return new(result, SlotAction.Retry, 0);
+        if (!retry && !returned && (result == EncodeNoInput && mutexStatus == 0 ||
+                                   result == EncodeSlotTimeout && mutexStatus == 0x102))
+            return new(result, SlotAction.RecoverKeyOne, mutexStatus);
+        if (!retry && returned && mutexStatus == 0 && result is not (EncodeSlotTimeout or EncodeNoInput))
+            return new(result, SlotAction.ReturnedKeyZero, 0);
+        return new(EncodeInvalidReply, SlotAction.Quarantine, mutexStatus);
+    }
+
     /// <summary>
     /// Отправить кадр из общего слота <paramref name="slot"/>. <paramref name="retry"/> —
     /// повтор после ENCODER_BUSY: копия уже во входе хоста, слот не трогается.
     /// Коды как у <see cref="NvencSession.Encode"/>, плюс EncodeSlot* и <see cref="HostDead"/>.
     /// </summary>
-    public int EncodeSlot(int slot, long pts, bool forceIdr, bool retry)
+    public EncodeReply EncodeSlot(int slot, long pts, bool forceIdr, bool retry)
     {
         lock (_call) return EncodeSlotLocked(slot, pts, forceIdr, retry);
     }
 
-    private int EncodeSlotLocked(int slot, long pts, bool forceIdr, bool retry)
+    private EncodeReply EncodeSlotLocked(int slot, long pts, bool forceIdr, bool retry)
     {
         WriteLong(OffArgs, slot);
         WriteLong(OffArgs + 8, pts);
         WriteLong(OffArgs + 16, forceIdr ? 1 : 0);
         WriteLong(OffArgs + 24, retry ? 1 : 0);
-        int result = Call(Request.Encode, CallTimeoutMs);
-        if (result > 0) Interlocked.Increment(ref _sent);
-        return result;
+        int result = CallLocked(Request.Encode, CallTimeoutMs);
+        if (result == HostDead) return new(HostDead, SlotAction.Quarantine, 0);
+        var reply = DecodeEncode(result, (int)ReadLong(OffOut), ReadLong(OffOut + 8) == 1, retry);
+        if (reply.Result > 0) Interlocked.Increment(ref _sent);
+        return reply;
     }
 
     public int PendingCount => (int)(Interlocked.Read(ref _sent) - Interlocked.Read(ref _got));
@@ -251,7 +295,8 @@ internal sealed unsafe class RemoteNvencSession : INvencSession
             return null;
         }
         if (result == 0 || result == -2) return null;
-        Interlocked.Increment(ref _got);
+        // Только успешное освобождение входа разрешает следующий оборот кольца.
+        if (result == 1) Interlocked.Increment(ref _got);
         long pts = ReadLong(OffOut);
         int type = (int)ReadLong(OffOut + 8);
         if (result == 2)
@@ -464,7 +509,7 @@ internal sealed unsafe class RemoteNvencSession : INvencSession
             {
                 if (!_dead && !_process.WaitForExit(2000)) Kill("хост NVENC не вышел после закрытия");
             }
-            catch { }
+            catch (Exception ex) { Log.Warn("Encoder", $"Не удалось проверить завершение хоста NVENC: {ex.Message}"); }
         }
         // Хост ещё закрывается: процесс, общая память и события нужны ему до конца
         if (_retire is { } retire)
@@ -478,7 +523,11 @@ internal sealed unsafe class RemoteNvencSession : INvencSession
     private void Release()
     {
         if (Interlocked.Exchange(ref _released, 1) != 0) return;
-        try { _process.WaitForExit(2000); } catch { }
+        try
+        {
+            if (!_process.WaitForExit(2000)) Log.Warn("Encoder", $"Хост NVENC PID {ProcessId} не вышел перед освобождением ресурсов");
+        }
+        catch (Exception ex) { Log.Warn("Encoder", $"Не подтверждено завершение хоста NVENC: {ex.Message}"); }
         _process.Dispose();
         JobObject.Close(_job);
         _view.SafeMemoryMappedViewHandle.ReleasePointer();

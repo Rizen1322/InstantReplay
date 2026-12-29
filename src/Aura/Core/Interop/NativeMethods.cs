@@ -225,10 +225,18 @@ internal static partial class NativeMethods
     internal static partial int GetWindowLongW(IntPtr hWnd, int nIndex);
     [LibraryImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool SetWindowDisplayAffinity(IntPtr hWnd, uint affinity);
+    [LibraryImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetWindowDisplayAffinity(IntPtr hWnd, out uint affinity);
     internal const uint WDA_EXCLUDEFROMCAPTURE = 0x11;
+    [LibraryImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool SetLayeredWindowAttributes(IntPtr hWnd, uint key, byte alpha, uint flags);
+    internal const uint LWA_ALPHA = 2;
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct STYLESTRUCT { public int Old, New; }
+    internal const int WM_STYLECHANGING = 0x007c;
     [LibraryImport("user32.dll", SetLastError = true)]
     internal static partial int SetWindowLongW(IntPtr hWnd, int nIndex, int dwNewLong);
-    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+    [LibraryImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
 
     // Вывод окна на передний план, когда его просит показать вторая копия приложения:
@@ -383,6 +391,10 @@ internal static partial class NativeMethods
     internal static partial int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref uint value, int size);
     [LibraryImport("dwmapi.dll")]
     internal static partial int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MARGINS { public int Left, Right, Top, Bottom; }
+    [LibraryImport("dwmapi.dll")]
+    internal static partial int DwmExtendFrameIntoClientArea(IntPtr hwnd, in MARGINS margins);
 
     // ---------------- combase (WinRT activation) ----------------
     [LibraryImport("combase.dll", StringMarshalling = StringMarshalling.Utf16)]

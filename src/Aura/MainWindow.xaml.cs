@@ -53,76 +53,87 @@ public partial class MainWindow : Window
             UpdateApplyBarMargin();
         };
         SourceInitialized += (_, _) => RoundCorners();
-        StateChanged += (_, _) => UpdateMaximizedPadding();
+        StateChanged += (_, _) =>
+        {
+            UpdateMaximizedPadding();
+            SyncActivity();
+        };
 
         ApplyUiScale(Services.Settings.Current.UiScale);
 
-        Action<EngineState> onStateChanged = _ => Services.Ui.Enqueue(SyncMaster);
-        Action<bool> onRecordingChanged = recording => Services.Ui.Enqueue(() =>
-        {
-            _recordingSince = recording ? DateTime.UtcNow : null;
-            SyncMaster();
-        });
-        Action<Core.Storage.StorageStats> onStatsChanged = stats => Dispatcher.BeginInvoke(() => ShowDisk(stats));
-        Action<string> onSettingsChanged = group => Services.Ui.Enqueue(() =>
-        {
-            if (group is "" or "ui") ApplyUiScale(Services.Settings.Current.UiScale);
-        });
-
-        Services.Engine.StateChanged += onStateChanged;
-        Services.Engine.RecordingChanged += onRecordingChanged;
-        Services.Storage.StatsChanged += onStatsChanged;
         _statusTick.Tick += (_, _) => SyncMaster();
-        Services.Settings.Changed += onSettingsChanged;
-
-        IsVisibleChanged += (_, _) =>
-        {
-            if (!IsLoaded) return;
-            if (IsVisible)
-            {
-                SyncMaster();
-                _statusTick.Start();
-            }
-            else
-            {
-                _statusTick.Stop();
-            }
-        };
-
-        Closed += (_, _) =>
-        {
-            _statusTick.Stop();
-            _current?.OnHidden();
-            Services.Engine.StateChanged -= onStateChanged;
-            Services.Engine.RecordingChanged -= onRecordingChanged;
-            Services.Storage.StatsChanged -= onStatsChanged;
-            Services.Settings.Changed -= onSettingsChanged;
-        };
-
+        IsVisibleChanged += (_, _) => SyncActivity();
+        Closed += (_, _) => SetActivity(false);
         Loaded += (_, _) =>
         {
             if (!IsCompact) Side.Width = WantedSideWidth;
-            Navigate(StartPage);
-            SyncMaster();
-            ShowDisk(Services.Storage.GetStats());
-            if (IsVisible) _statusTick.Start();
-            _ = CheckUpdateAsync();
+            if (_current is null) Navigate(StartPage);
+            SyncActivity();
         };
     }
+
+    private bool ContentActive => IsLoaded && IsVisible && WindowState != WindowState.Minimized;
+
+    private void SyncActivity() => SetActivity(ContentActive);
+
+    private void SetActivity(bool active)
+    {
+        if (active && !_statusTick.IsEnabled)
+        {
+            Services.Engine.StateChanged += OnStateChanged;
+            Services.Engine.RecordingChanged += OnRecordingChanged;
+            Services.Storage.StatsChanged += OnStatsChanged;
+            Services.Settings.Changed += OnSettingsChanged;
+            Services.Settings.PersistenceChanged += OnPersistenceChanged;
+            _statusTick.Start();
+            ApplyUiScale(Services.Settings.Current.UiScale);
+            SyncMaster();
+            ShowDisk(Services.Storage.GetStats());
+            UpdateApplyBar();
+            RefreshUpdateCard();
+        }
+        else if (!active && _statusTick.IsEnabled)
+        {
+            _statusTick.Stop();
+            Services.Engine.StateChanged -= OnStateChanged;
+            Services.Engine.RecordingChanged -= OnRecordingChanged;
+            Services.Storage.StatsChanged -= OnStatsChanged;
+            Services.Settings.Changed -= OnSettingsChanged;
+            Services.Settings.PersistenceChanged -= OnPersistenceChanged;
+        }
+        _current?.SetActive(active);
+    }
+
+    // При скрытии часть вызовов уже может находиться в очереди Dispatcher.
+    // При следующем показе читаем актуальные значения целиком.
+    private void OnStateChanged(EngineState _) => Services.Ui.Enqueue(SyncVisibleStatus);
+    private void OnRecordingChanged(bool _) => Services.Ui.Enqueue(SyncVisibleStatus);
+    private void SyncVisibleStatus() { if (ContentActive) SyncMaster(); }
+    private void OnStatsChanged(Core.Storage.StorageStats stats) =>
+        Dispatcher.BeginInvoke(() => { if (ContentActive) ShowDisk(stats); });
+    private void OnSettingsChanged(string group)
+    {
+        if (group is "" or "scale")
+            Services.Ui.Enqueue(() => { if (ContentActive) ApplyUiScale(Services.Settings.Current.UiScale); });
+    }
+    private void OnPersistenceChanged() =>
+        Services.Ui.Enqueue(() => { if (ContentActive) UpdateApplyBar(); });
 
     // ---------------- Окно ----------------
 
     /// <summary>Скруглённые углы Windows 11 (на Windows 10 вызов просто игнорируется).</summary>
     private void RoundCorners()
     {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return;
         try
         {
             var hwnd = new WindowInteropHelper(this).Handle;
             int round = 2; // DWMWCP_ROUND
-            Core.Interop.NativeMethods.DwmSetWindowAttribute(
+            int result = Core.Interop.NativeMethods.DwmSetWindowAttribute(
                 hwnd, Core.Interop.NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int));
+            if (result < 0) System.Diagnostics.Debug.WriteLine($"DWM отказал в скруглении окна: 0x{result:X8}");
         }
-        catch { }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Скругление окна: {ex.Message}"); }
     }
 
     /// <summary>В развёрнутом окне рамка уезжает за экран — компенсируем полями.</summary>
@@ -195,6 +206,7 @@ public partial class MainWindow : Window
     public void ApplyUiScale(double scale)
     {
         double value = scale > 0 ? scale : AutoScale();
+        if (UiScale.ScaleX == value && UiScale.ScaleY == value) return;
         UiScale.ScaleX = UiScale.ScaleY = value;
         UpdateCompact();
         UpdateApplyBarMargin();
@@ -229,7 +241,7 @@ public partial class MainWindow : Window
     /// <summary>Сохраняем в конце перетаскивания, а не на каждый пиксель движения.</summary>
     private void SideGrip_Done(object sender, DragCompletedEventArgs e)
     {
-        Services.Settings.Update(s => s.SidebarWidth = Side.Width, "ui");
+        Services.Settings.Update(s => s.SidebarWidth = Side.Width, "layout");
     }
 
     // ---------------- Навигация ----------------
@@ -275,7 +287,7 @@ public partial class MainWindow : Window
             _pages[key] = page;
         }
 
-        _current?.OnHidden();
+        _current?.SetActive(false);
         _current = page;
         _currentKey = key;
 
@@ -285,7 +297,7 @@ public partial class MainWindow : Window
         ToolActions.Children.Clear();
         foreach (var action in page.ToolbarActions) ToolActions.Children.Add(action);
         Scroll.ScrollToTop();
-        page.OnShown();
+        page.SetActive(ContentActive);
         UpdateApplyBar();
 
         // Страница въезжает снизу с лёгким проявлением
@@ -302,10 +314,19 @@ public partial class MainWindow : Window
     internal void RefreshLanguage()
     {
         foreach (var page in _pages.Values) page.OnLanguageChanged();
-        if (_current != null) ToolTitle.Text = _current.Title;
-        SyncMaster();
-        ShowDisk(Services.Storage.GetStats());
-        UpdateApplyBar();
+        if (_current != null)
+        {
+            ToolTitle.Text = _current.Title;
+            ToolActions.Children.Clear();
+            foreach (var action in _current.ToolbarActions) ToolActions.Children.Add(action);
+        }
+        if (ContentActive)
+        {
+            SyncMaster();
+            ShowDisk(Services.Storage.GetStats());
+            RefreshUpdateCard();
+            UpdateApplyBar();
+        }
     }
 
     private void SyncNavChecks(string key)
@@ -355,6 +376,7 @@ public partial class MainWindow : Window
 
     /// <summary>Страницы с неприменёнными правками, в порядке правки.</summary>
     private readonly List<PageBase> _pendingPages = [];
+    private bool _applying;
 
     /// <summary>
     /// Страница сообщает о своих неприменённых правках. Плашка одна на окно и живёт
@@ -380,6 +402,22 @@ public partial class MainWindow : Window
     private void UpdateApplyBar()
     {
         UpdateApplyBarMargin();
+        if (_applying) return;
+        var settings = Services.Settings;
+        bool failedSave = settings.LastWriteError is not null;
+        bool failedApply = settings.LastApplyError is not null;
+        ApplyRevert.Visibility = _pendingPages.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        ApplyOk.Content = failedSave || failedApply ? Loc.Text("Повторить", "Retry") : Loc.Text("Применить", "Apply");
+        ApplyText.ToolTip = settings.LastWriteError ?? settings.LastApplyError;
+        if (failedSave || failedApply)
+        {
+            ApplyText.Text = settings.ReadFailed
+                ? Loc.Text("Профиль не прочитан", "Could not read settings")
+                : failedSave ? Loc.Text("Настройки не сохранены", "Settings not saved")
+                : Loc.Text("Настройки не применены", "Settings not applied");
+            ShowApplyBar();
+            return;
+        }
         if (_pendingPages.Count == 0) { HideApplyBar(); return; }
 
         var names = _pendingPages.Select(p => $"«{p.Title}»").ToList();
@@ -412,9 +450,81 @@ public partial class MainWindow : Window
             new DoubleAnimation(90, TimeSpan.FromSeconds(0.3)));
     }
 
-    private void ApplyOk_Click(object sender, RoutedEventArgs e)
+    private async void ApplyOk_Click(object sender, RoutedEventArgs e)
     {
-        foreach (var page in _pendingPages.ToList()) page.ApplyPending();
+        if (_applying) return;
+        var settings = Services.Settings;
+        if (settings.ReadFailed && !Dialogs.Ask(
+            Loc.Text("Перечитать профиль?", "Reload settings?"),
+            Loc.Text("Несохранённые изменения в памяти заменятся значениями с диска.",
+                     "Unsaved changes in memory will be replaced with the values on disk."))) return;
+        using var saving = App.Installation.TryBeginWrite();
+        if (saving is null) return;
+        var pages = _pendingPages.ToArray();
+        _applying = true;
+        ApplyOk.IsEnabled = ApplyRevert.IsEnabled = false;
+        ApplyText.Text = Loc.Text("Применяю настройки…", "Applying settings…");
+        try
+        {
+            if (settings.ReadFailed)
+            {
+                await Task.Run(() =>
+                {
+                    settings.Load();
+                    if (!settings.ReadFailed) settings.NotifyChanged("");
+                });
+                if (!settings.ReadFailed) RevertAllPending();
+                return;
+            }
+            if (pages.Length == 0)
+            {
+                var retry = await settings.RetryFailedAsync();
+                if (_current is AppSettingsPage page) page.UpdateStartupStatus();
+                if (!retry.Succeeded) ReportFailure();
+                return;
+            }
+
+            var video = pages.OfType<CapturePage>().SingleOrDefault();
+            var audio = pages.OfType<AudioPage>().SingleOrDefault();
+            var videoChange = video?.CollectPending();
+            var audioChange = audio?.CollectPending();
+            if (audio is not null && audioChange is null) return;
+            foreach (var page in pages) page.IsEnabled = false;
+            var result = await settings.ApplyAsync(s =>
+            {
+                videoChange?.Invoke(s);
+                audioChange?.Invoke(s);
+            }, video is not null ? "video" : "audio");
+            if (result.Succeeded)
+            {
+                video?.AcceptPending();
+                audio?.AcceptPending();
+            }
+            else ReportFailure();
+        }
+        catch (Exception ex)
+        {
+            Core.Logging.Log.Error("Settings", ex);
+            if (!App.Installation.Closing)
+                Dialogs.Say(Loc.Text("Не удалось применить настройки", "Could not apply settings"), ex.Message);
+        }
+        finally
+        {
+            foreach (var page in pages) page.IsEnabled = true;
+            _applying = false;
+            ApplyOk.IsEnabled = ApplyRevert.IsEnabled = true;
+            UpdateApplyBar();
+        }
+
+        void ReportFailure()
+        {
+            if (App.Installation.Closing) return;
+            Dialogs.Say(settings.LastWriteError is not null
+                    ? Loc.Text("Настройки не сохранены", "Could not save settings")
+                    : Loc.Text("Настройки не применены", "Could not apply settings"),
+                settings.LastWriteError ?? settings.LastApplyError ??
+                Loc.Text("Повторите попытку. Подробности есть в журнале.", "Please retry. See the log for details."));
+        }
     }
 
     private void ApplyRevert_Click(object sender, RoutedEventArgs e) => RevertAllPending();
@@ -428,7 +538,7 @@ public partial class MainWindow : Window
     {
         foreach (var page in _pendingPages.ToList()) page.RevertPending();
         _pendingPages.Clear();
-        HideApplyBar();
+        UpdateApplyBar();
     }
 
     // ---------------- Шапка ----------------
@@ -449,9 +559,6 @@ public partial class MainWindow : Window
 
     private readonly System.Windows.Threading.DispatcherTimer _statusTick =
         new() { Interval = TimeSpan.FromMilliseconds(500) };
-
-    /// <summary>Когда началась запись в файл (для плашки в шапке); null — не пишется.</summary>
-    private DateTime? _recordingSince;
 
     private void Master_Click(object sender, RoutedEventArgs e)
     {
@@ -475,15 +582,22 @@ public partial class MainWindow : Window
         StatusHalo.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         StatusText.Foreground = (Brush)FindResource(on ? "TxBrush" : "Tx2Brush");
 
+        // Запись могла начаться в трее до создания окна.
         bool recording = engine.IsRecordingToFile;
-        if (recording && _recordingSince is null) _recordingSince = DateTime.UtcNow;
-        if (!recording) _recordingSince = null;
         RecChip.Visibility = recording ? Visibility.Visible : Visibility.Collapsed;
-        if (_recordingSince is DateTime since) RecTime.Text = FormatSpan(DateTime.UtcNow - since);
+        if (recording) RecTime.Text = RecordingTime(engine.RecordingStartedUtc, engine.RecordingElapsed, DateTime.UtcNow);
+    }
+
+    internal static string RecordingTime(DateTime? startedUtc, TimeSpan? part, DateTime nowUtc)
+    {
+        var elapsed = nowUtc - (startedUtc ?? nowUtc);
+        // При делении файла секундомер очередной части начинается заново.
+        // Если системные часы переведены назад, доступен хотя бы секундомер.
+        return FormatSpan(elapsed > part.GetValueOrDefault() ? elapsed : part.GetValueOrDefault());
     }
 
     private static string FormatSpan(TimeSpan span) =>
-        span.TotalHours >= 1 ? span.ToString(@"h\:mm\:ss") : $"{(int)span.TotalMinutes}:{span.Seconds:00}";
+        span.TotalHours >= 1 ? $"{(int)span.TotalHours}:{span.Minutes:00}:{span.Seconds:00}" : $"{(int)span.TotalMinutes}:{span.Seconds:00}";
 
     /// <summary>Место на диске внизу боковой колонки.</summary>
     private void ShowDisk(Core.Storage.StorageStats stats)
@@ -504,17 +618,16 @@ public partial class MainWindow : Window
 
     // ---------------- Обновление ----------------
 
-    private async Task CheckUpdateAsync()
+    // Сеть вызывается из App. При открытии из трея берём уже известный результат.
+    internal void RefreshUpdateCard()
     {
-        if (!Services.Settings.Current.CheckForUpdates) return;
-        try
+        if (Services.Updates.Available is { } info)
         {
-            var info = await Services.Updates.CheckAsync();
-            if (info is null) return;
             UpdateTitle.Text = (Loc.English ? $"Version {info.Version}" : $"Версия {info.Version}");
             UpdateCard.Visibility = Visibility.Visible;
+            if (_current is AppSettingsPage page) page.ShowAvailableUpdate(info);
         }
-        catch { }
+        else UpdateCard.Visibility = Visibility.Collapsed;
     }
 
     /// <summary>

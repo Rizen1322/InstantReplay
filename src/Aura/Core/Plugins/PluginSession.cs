@@ -11,7 +11,12 @@ using Aura.PluginSdk;
 
 namespace Aura.Core.Plugins;
 
-internal sealed record OverlayImage(int Width, int Height, byte[] Pixels, Corner Corner, int Margin, OverlayPlacement? Placement = null);
+internal sealed record OverlayImage(int Width, int Height, OverlayPixels Buffer, long Version, Corner Corner,
+    int Margin, OverlayPlacement? Placement = null)
+{
+    internal OverlayImage(int width, int height, byte[] pixels, Corner corner, int margin, OverlayPlacement? placement = null)
+        : this(width, height, new OverlayPixels(pixels), 1, corner, margin, placement) { }
+}
 
 internal sealed class PluginSession(string id, Action refreshLayers) : IAuraContext, IDisposable, INotifyPropertyChanged
 {
@@ -34,7 +39,7 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
     private string PlacementFile => Path.Combine(DataDirectory, "aura-placement.json");
     private string ScreenFile => Path.Combine(DataDirectory, "aura-screen.enabled");
     private Views.PluginScreenWindow? _screen;
-    private bool _onScreen, _editing, _previewVisible;
+    private bool _onScreen, _editing, _previewVisible, _useDwmFrame;
     public int ScreenMode => _onScreen ? 1 : 0;
     internal void SetScreenMode(bool show)
     {
@@ -42,7 +47,7 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
         try
         {
             _onScreen = show;
-            SyncScreen();
+            if (!SyncScreen()) return;
             if (_onScreen)
             {
                 if (!File.Exists(ScreenFile)) File.Open(ScreenFile, FileMode.CreateNew, FileAccess.Write).Dispose();
@@ -51,7 +56,7 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
         }
         catch (Exception ex)
         {
-            Log(ex.Message);
+            Logging.Log.Warn("Plugins", $"[{id}] {Path.GetFileName(ScreenFile)}. {ex.Message}");
             Notify(Name, Loc.Text("Не удалось сохранить режим отображения.", "Could not save the display mode."));
         }
         finally { PropertyChanged?.Invoke(this, new(nameof(ScreenMode))); }
@@ -65,26 +70,34 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
 
     private void CloseScreen()
     {
-        _screen?.Close();
+        var screen = _screen;
         _screen = null;
+        screen?.Close();
     }
 
-    private void SyncScreen()
+    private bool SyncScreen()
     {
         if (_stop.IsCancellationRequested || !_onScreen || _editing || Layer == null || Preview == null)
         {
             CloseScreen();
-            return;
+            return true;
         }
-        try { (_screen ??= new()).Present(Layer, Preview); }
+        try
+        {
+            _screen ??= Views.PluginScreenWindow.Create(id, _useDwmFrame);
+            _screen.Present(Layer, Preview);
+            _useDwmFrame = _screen.UsesDwmFrame;
+            return true;
+        }
         catch (Exception ex)
         {
             CloseScreen();
             _onScreen = false;
             PropertyChanged?.Invoke(this, new(nameof(ScreenMode)));
-            Log(ex.Message);
-            Notify(id, Loc.Text("Windows не удалось вывести оверлей поверх игры. В видео он останется.",
-                "Windows could not show the game overlay. It will still appear in videos."));
+            Logging.Log.Warn("Plugins", $"[{id}] Screen overlay, Windows {Environment.OSVersion.Version}. {ex.Message}");
+            Notify(id, Loc.Text("Windows не удалось показать оверлей на экране. В видео он останется.",
+                "Windows could not show the overlay on screen. It will still appear in videos."));
+            return false;
         }
     }
 
@@ -212,7 +225,7 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
         handled = true;
         Services.Ui.Enqueue(() =>
         {
-            if (_stop.IsCancellationRequested || Services.Hotkeys.Suspended) return;
+            if (_stop.IsCancellationRequested || App.Installation.Closing || Services.Hotkeys.Suspended) return;
             try { action(); }
             catch (Exception ex) { Logging.Log.Error("Plugins", ex); }
         });
@@ -225,24 +238,37 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
     public void Log(string message) => Logging.Log.Info("Plugins", $"[{id}] {message}");
     public void Notify(string title, string? detail = null) =>
         Services.Notifications.Show(Notifications.NotificationKind.Info, title, detail);
-    public void SaveReplay(int? seconds = null) => Services.Engine.SaveReplay(seconds);
+    public void SaveReplay(int? seconds = null) => App.SaveReplay(seconds);
     public void ToggleReplay() => App.ToggleEngine();
     public void StartRecording() => App.SafeStartRecording();
     public void StopRecording() => App.SafeStopRecording();
     public Task ScreenshotAsync(bool region = false) => region ? App.TakeRegionScreenshotAsync() : App.TakeScreenshotAsync();
-    public void Compress(string path) => Views.ClipCommands.CompressPath(path);
+    public void Compress(string path)
+    {
+        if (!App.Installation.Closing) Views.ClipCommands.CompressPath(path);
+    }
     public void SetMicrophone(bool enabled)
     {
+        if (App.Installation.Closing) return;
         if (Services.Settings.Current.CaptureMicrophone != enabled)
-            Services.Settings.Update(s => s.CaptureMicrophone = enabled, "audio");
+            Services.Settings.Update(s =>
+            {
+                var selection = s.Audio with { Mic = enabled };
+                if (selection.Conflict && enabled)
+                    throw new InvalidOperationException("Select a microphone track in Audio first.");
+                s.CaptureMicrophone = enabled;
+                s.TrackMode = selection.CompatibleMode;
+            }, "audio");
     }
     public void SetVideo(int fps, int bitrateMbps)
     {
+        if (App.Installation.Closing) return;
         if (fps is < AppSettings.MinFps or > AppSettings.MaxFps) throw new ArgumentOutOfRangeException(nameof(fps));
-        if (bitrateMbps is < 4 or > 150) throw new ArgumentOutOfRangeException(nameof(bitrateMbps));
+        if (bitrateMbps is < AppSettings.MinBitrateMbps or > AppSettings.MaxBitrateMbps)
+            throw new ArgumentOutOfRangeException(nameof(bitrateMbps));
         var current = Services.Settings.Current;
         if (current.Fps == fps && current.BitrateMbps == bitrateMbps) return;
-        Services.Settings.Update(s => { s.Fps = fps; s.BitrateMbps = bitrateMbps; }, "video");
+        Services.Settings.Update(s => { s.Fps = fps; s.BitrateMbps = bitrateMbps; s.ManualBitrate = true; }, "video");
     }
 
     public void SetOverlay(BitmapSource? image, Corner corner = Corner.BottomLeft, int margin = 24)
@@ -256,9 +282,10 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
                 throw new ArgumentOutOfRangeException(nameof(image));
             if (image.Format != PixelFormats.Pbgra32)
                 image = new FormatConvertedBitmap(image, PixelFormats.Pbgra32, null, 0);
-            byte[] pixels = new byte[w * h * 4];
-            image.CopyPixels(pixels, w * 4, 0);
-            Layer = new(w, h, pixels, corner, Math.Clamp(margin, 0, 4096), _placement);
+            var buffer = Layer is { } old && old.Width == w && old.Height == h
+                ? old.Buffer : new OverlayPixels(w * h * 4);
+            long version = buffer.Publish(pixels => image.CopyPixels(pixels, w * 4, 0));
+            Layer = new(w, h, buffer, version, corner, Math.Clamp(margin, 0, 4096), _placement);
         }
         bool previouslyVisible = CanPlace;
         Preview = image;

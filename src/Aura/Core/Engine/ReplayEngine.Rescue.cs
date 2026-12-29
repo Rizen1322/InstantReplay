@@ -6,159 +6,215 @@ using Aura.Core.Settings;
 
 namespace Aura.Core.Engine;
 
-/// <summary>
-/// Часть <see cref="ReplayEngine"/>: повтор, накопленный до смены энкодера, не теряется.
-///
-/// ЗАЧЕМ. Если NVENC по-настоящему умер и конвейер пересобран на MFT, новый поток
-/// описан другим заголовком кодека, и склеить его со старыми кадрами в один файл
-/// нельзя. Раньше старая часть буфера просто стиралась: минуты повтора пропадали
-/// ровно тогда, когда в игре что-то случилось.
-///
-/// Теперь старая часть остаётся в ПАМЯТИ отдельным снимком со своим заголовком
-/// кодека. На диск до нажатия «Сохранить» не пишется ничего: в 2.0.35 она сразу
-/// писалась во временный файл, а повтор не должен оставлять видео на диске без
-/// команды человека. Нажал «Сохранить», пока часть ещё в окне повтора, — она
-/// ложится в библиотеку отдельным клипом «(до сбоя)». Вышла за окно или повтор
-/// выключен — снимок отпускается вместе со старой ареной.
-///
-/// Цена: пока снимок жив, старая арена занимает память рядом с новой. Это одна
-/// арена и не дольше длины повтора.
-/// </summary>
+/// <summary>Старые форматы остаются отдельными клипами в том же скользящем окне.</summary>
 public sealed partial class ReplayEngine
 {
-    private sealed record RescuedPart(
-        VideoSnapshot Video,
-        SnapshotLease Lease,
-        Mp4VideoFormat Format,
-        List<(AudioTrackKind, Mp4AudioFormat)> AudioTracks,
-        long StartTicks,
-        long EndTicks,
-        int Seconds,
-        string Game,
-        DateTime CapturedAt);
+    internal sealed class RescuedPart(
+        VideoSnapshot video, Mp4VideoFormat format, AudioSnapshot audio,
+        List<(AudioTrackKind Kind, Mp4AudioFormat Format)> tracks, IReadOnlyList<AudioTrackKind> missing,
+        long start, long end, string game, DateTime capturedAt, ClipGameHistory history, SharedAudioBytes budget) : IDisposable
+    {
+        private readonly IDisposable _audioLease = budget.Retain(audio);
+        internal VideoSnapshot Video { get; } = video;
+        internal Mp4VideoFormat Format { get; } = format;
+        internal AudioSnapshot Audio { get; } = audio;
+        internal List<(AudioTrackKind Kind, Mp4AudioFormat Format)> AudioTracks { get; } = tracks;
+        internal IReadOnlyList<AudioTrackKind> MissingAudio { get; } = missing;
+        internal long StartTicks { get; } = start;
+        internal long EndTicks { get; } = end;
+        internal string Game { get; } = game;
+        internal DateTime CapturedAt { get; } = capturedAt;
+        public int Seconds => Math.Max(1, (int)Math.Round(TimeSpan.FromTicks(EndTicks - StartTicks).TotalSeconds));
+
+        internal RescuedPart? Intersect(long from, long throughDts)
+        {
+            if (from >= EndTicks || Video.Count == 0 || Video[0].DtsTicks > throughDts) return null;
+            var video = Video.Slice(from + 1, throughDts);
+            try
+            {
+                long first = video[0].PtsTicks;
+                long end = ReplaySaver.EndTicks(video);
+                var audio = Audio.Slice(first, end);
+                return new RescuedPart(video, Format, audio,
+                    AudioTracks.Where(t => audio[t.Kind] != null).ToList(), MissingAudio, first, end,
+                    history.ForClip(first, end) ?? Game, CapturedAt, history, budget);
+            }
+            catch { video.Dispose(); throw; }
+        }
+
+        public void Dispose()
+        {
+            _audioLease.Dispose();
+            Video.Dispose();
+        }
+    }
 
     private readonly object _rescueSync = new();
-    private RescuedPart? _rescued;
+    private readonly List<RescuedPart> _rescued = [];
+    private readonly SharedAudioBytes _historyAudio = new();
+    private bool _savePreviousFormatOnStop;
+    // Audio can restart and _appliedConfig can change before the new encoder
+    // delivers its first keyframe. The old video still owns its track selection.
+    private AudioTrackMode? _trackModeAtRestart;
+    private volatile bool _hasRescuedParts;
+    private System.Threading.Timer? _historyExpiry;
+
+    // При полном отказе запуска периодической статистики уже нет. Старый повтор
+    // по-прежнему можно сохранить до истечения окна и без работающего захвата.
+    private void ScheduleHistoryExpiry()
+    {
+        lock (_rescueSync)
+        {
+            if (!_hasRescuedParts || _historyExpiry is not null) return;
+            _historyExpiry = new System.Threading.Timer(_ =>
+            {
+                try
+                {
+                    ExpireRescued(false);
+                    if (!_hasRescuedParts && _state == EngineState.Stopped) ReportState(_state);
+                }
+                catch (Exception ex) { Log.Warn("Saver", $"Освобождение прежнего формата: {ex.Message}"); }
+            }, null, 2_000, 2_000);
+        }
+    }
 
     private static long NowTicks() =>
         (long)(System.Diagnostics.Stopwatch.GetTimestamp() * (10_000_000.0 / System.Diagnostics.Stopwatch.Frequency));
 
-    /// <summary>
-    /// Отделить всё, что накоплено старым энкодером. Буфер после этого пустой и
-    /// копит уже кадры нового энкодера; старые кадры живут в снимке.
-    /// </summary>
-    private void RescueBufferBeforeFormatChange(byte[]? sequenceHeader, VideoCodec codec, int width, int height, int fps)
-    {
-        VideoSnapshot video = _videoBuffer.PinReplay(long.MaxValue, long.MaxValue, out long token);
-        var lease = new SnapshotLease(_videoBuffer, token, video);
-        // Новая арена под новый поток; старая живёт, пока её держит снимок
-        try { _videoBuffer.Clear(); }
-        catch { lease.Dispose(); throw; }
-        if (video.Count == 0) { lease.Dispose(); return; }
-
-        Mp4VideoFormat format;
-        try
-        {
-            format = Mp4VideoFormat.FromBitstream(ContainerCodec(codec), width, height, sequenceHeader ?? [], video[0].Span)
-                     with { FrameRate = fps };
-        }
-        catch (Exception ex)
-        {
-            lease.Dispose();
-            Log.Warn("Engine", $"Старую часть повтора не разобрать ({ex.Message}) — она потеряна");
-            return;
-        }
-
-        long start = video[0].PtsTicks;
-        long lastPts = video[video.Count - 1].PtsTicks;
-        for (int i = Math.Max(0, video.Count - 8); i < video.Count; i++) lastPts = Math.Max(lastPts, video[i].PtsTicks);
-        long end = lastPts + Math.Max(0, video[video.Count - 1].DurationTicks);
-        int seconds = Math.Max(1, (int)Math.Round(TimeSpan.FromTicks(lastPts - start).TotalSeconds));
-
-        var s = _settings.Current;
-        var audioTracks = new List<(AudioTrackKind, Mp4AudioFormat)>();
-        foreach (var kind in ReplaySaver.TracksFor(s.TrackMode, s.CaptureGameAudio, s.CaptureMicrophone))
-            if (AudioFormatFor(kind) is { } audioFormat) audioTracks.Add((kind, audioFormat));
-
-        var part = new RescuedPart(video, lease, format, audioTracks, start, end, seconds, GameForClip(), DateTime.Now);
-        lock (_rescueSync)
-        {
-            _rescued?.Lease.Dispose();
-            _rescued = part;
-        }
-        Log.Warn("Engine", $"Энкодер сменился — {seconds} с повтора до сбоя держу в памяти отдельно до сохранения " +
-                           $"({video.TotalBytes / (1024 * 1024)} МБ)");
-    }
-
-    // Забираем часть при нажатии, не после ожидания диска: иначе она может
-    // истечь или замениться фрагментом от совершенно другого сбоя.
-    private RescuedPart? ClaimRescued(long windowTicks)
+    private void RescuePreviousFormat()
     {
         lock (_rescueSync)
         {
-            if (_rescued is not { } part || NowTicks() - part.EndTicks > windowTicks) return null;
-            _rescued = null;
-            return part;
+            if (_videoBuffer.TotalBytes > 0)
+                RescueBufferBeforeFormatChange(_bufferSequenceHeader, _bufferCodec, _bufferWidth, _bufferHeight,
+                    _bufferFps, _trackModeAtRestart ?? _appliedConfig?.TrackMode ?? _settings.Current.TrackMode);
+            _bufferSequenceHeader = null;
+            _trackModeAtRestart = null;
         }
     }
 
-    private (string Path, int Seconds)? PublishRescued(RescuedPart part, AudioSnapshot audio)
+    // Вызывается под _rescueSync при смене заголовка или размеров.
+    // Аудио замораживаем вместе с видео до перезапуска микшера.
+    private void RescueBufferBeforeFormatChange(byte[]? sequenceHeader, VideoCodec codec, int width, int height,
+        int fps, AudioTrackMode trackMode)
     {
-        string? reserved = null;
+        var video = _videoBuffer.PinReplay(long.MaxValue, long.MaxValue, out long token);
+        bool retained = false, clearing = false;
         try
         {
-            reserved = ReserveFilePath(part.Game, "replay", part.CapturedAt);
-            string named = Storage.FileNaming.NextAvailablePath(
-                Path.Combine(Path.GetDirectoryName(reserved)!,
-                             Path.GetFileNameWithoutExtension(reserved) + " (до сбоя)" + Path.GetExtension(reserved)),
-                candidate => File.Exists(candidate) || File.Exists(candidate + ".part"));
-            string published = SaveWithRescue(named, part.Video, part.Format, audio, part.AudioTracks);
-            _storage.RegisterSaved(published);
-            VerifyPublished(published, part.Seconds, part.AudioTracks.Count);
-            Log.Info("Engine", $"Повтор до сбоя сохранён: {published}");
-            return (published, part.Seconds);
+            if (video.Count == 0) return;
+            var format = Mp4VideoFormat.FromBitstream(ContainerCodec(codec), width, height,
+                sequenceHeader ?? [], video[0].Span) with { FrameRate = fps };
+            long start = video[0].PtsTicks;
+            long end = ReplaySaver.EndTicks(video);
+            var missing = new List<AudioTrackKind>();
+            var tracks = ReplayTracks(start, end, trackMode, missing);
+            var audio = WaitAndSnapshotAudio(start, end, tracks);
+            string game = ClipGameOrDesktop(start, end);
+            var history = _gameHistory.Snapshot(start, end);
+            ResetBuffer();
+            var part = new RescuedPart(video, format, audio, tracks, missing, start, end, game, DateTime.Now,
+                history, _historyAudio);
+            _rescued.Add(part);
+            _hasRescuedParts = true;
+            retained = true;
+            Log.Info("Engine", $"Предыдущий формат: {width}x{height}, {part.Seconds} с, " +
+                $"{video.TotalBytes >> 20} МБ, дорожек {tracks.Count}");
+            ReportWarning(Loc.Text(
+                "Формат изменился. При сохранении повтора предыдущая часть будет отдельным клипом.",
+                "The format changed. The previous replay segment will be saved as a separate clip."));
+            ExpireRescued(force: false);
         }
         catch (Exception ex)
         {
-            Log.Warn("Engine", $"Повтор до сбоя не сохранён: {ex.Message}");
-            return null;
+            Log.Error("Saver", ex);
+            ReportWarning(Loc.Text(
+                $"Ошибка сохранения истории предыдущего формата: {ex.Message}",
+                $"Could not preserve the previous replay format: {ex.Message}"));
+            if (clearing && _videoBuffer.TotalBytes > 0) throw;
         }
         finally
         {
-            if (reserved is not null) ReleaseFilePath(reserved);
+            _videoBuffer.ReleaseSnapshot(token);
+            if (!retained) video.Dispose();
+            if (!clearing) ResetBuffer();
+        }
+
+        void ResetBuffer()
+        {
+            clearing = true;
+            if (_savePreviousFormatOnStop) _videoBuffer.Release();
+            else ClearReplayForFormatChange(video.TotalBytes);
         }
     }
 
-    /// <summary>Часть до сбоя вышла за окно повтора или повтор выключен: отпустить память.</summary>
-    private void ExpireRescued(bool force)
+    // На каждое сохранение выдаём независимые ссылки. Ни успешная публикация,
+    // ни отказ всех папок не меняют доступность истории для следующего запроса.
+    private RescuedPart[] ClaimRescued(long windowTicks, long endTicks, long throughDts)
     {
-        RescuedPart? expired = null;
+        var selected = new List<RescuedPart>();
         lock (_rescueSync)
         {
-            if (_rescued is null) return;
-            long window = TimeSpan.FromSeconds(_settings.Current.ReplayLengthSeconds).Ticks;
-            if (force || NowTicks() - _rescued.EndTicks > window)
+            try
             {
-                expired = _rescued;
-                _rescued = null;
+                foreach (var original in _rescued)
+                    if (original.Intersect(endTicks - windowTicks, throughDts) is { } part)
+                        selected.Add(part);
+                return selected.ToArray();
+            }
+            catch
+            {
+                foreach (var part in selected) part.Dispose();
+                throw;
             }
         }
-        if (expired is null) return;
-        expired.Lease.Dispose();
-        Log.Info("Engine", "Повтор до сбоя вышел за окно повтора — память отпущена");
     }
 
-    /// <summary>
-    /// Остатки 2.0.35: тогда часть до сбоя писалась во временную папку на диске.
-    /// Теперь там ничего не появляется, а старые файлы убираются.
-    /// </summary>
-    internal static void PurgeRescueLeftovers()
+    private string PublishRescued(RescuedPart part)
     {
+        string reserved = ReserveFilePath(part.Game, "replay", part.CapturedAt);
         try
         {
-            string dir = Path.Combine(ReplayVideoBuffer.DiskDirectory, "rescue");
-            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+            string named = Storage.FileNaming.NextAvailablePath(reserved, suffix: " (до смены формата)");
+            string published = SaveWithRescue(named, part.Video, part.Format, part.Audio, part.AudioTracks);
+            _storage.RegisterSaved(published);
+            Log.Info("Engine", $"Предыдущая часть повтора сохранена: {published}");
+            return published;
         }
-        catch { }
+        finally { ReleaseFilePath(reserved); }
+    }
+
+    private void ExpireRescued(bool force)
+    {
+        lock (_rescueSync)
+        {
+            if (_rescued.Count == 0) return;
+            long from = NowTicks() - TimeSpan.FromSeconds(ActiveReplaySeconds).Ticks;
+            for (int i = _rescued.Count - 1; i >= 0; i--)
+            {
+                var old = _rescued[i];
+                if (!force && from < old.StartTicks + 2 * TimeSpan.TicksPerSecond && from < old.EndTicks) continue;
+                var keep = force ? null : old.Intersect(from, long.MaxValue);
+                if (keep == null) _rescued.RemoveAt(i);
+                else _rescued[i] = keep;
+                old.Dispose();
+            }
+            while (_rescued.Count > 0 && UnderMediaPressure())
+            {
+                var oldest = _rescued[0];
+                _rescued.RemoveAt(0);
+                oldest.Dispose();
+                Log.Warn("Saver", $"Освобождено {oldest.Seconds} с старой истории из-за нехватки памяти");
+                ReportWarning(Loc.Text(
+                    "Недостаточно памяти. Самая ранняя часть повтора больше недоступна.",
+                    "Low memory. The oldest replay segment is no longer available."));
+            }
+            _hasRescuedParts = _rescued.Count != 0;
+            if (!_hasRescuedParts || _state == EngineState.Running)
+            {
+                _historyExpiry?.Dispose();
+                _historyExpiry = null;
+            }
+        }
     }
 }

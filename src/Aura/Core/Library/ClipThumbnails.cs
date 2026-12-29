@@ -29,6 +29,25 @@ namespace Aura.Core.Library;
 public static class ClipThumbnails
 {
     private static readonly string CacheDir = Path.Combine(SettingsManager.Dir, "thumbs");
+    private static SettingsManager? _settings;
+    private static long _nextCacheWarning;
+
+    // Недоступный диск вызывает одну и ту же ошибку у всей ленты. Превью
+    // остаётся пригодным для показа и при отказе дискового кэша.
+    private static void WarnCache(string operation, Exception error)
+    {
+        long now = Environment.TickCount64, next = Volatile.Read(ref _nextCacheWarning);
+        if (now < next || Interlocked.CompareExchange(ref _nextCacheWarning, now + 60_000, next) != next) return;
+        Log.Warn("Library", $"Кэш миниатюр, {operation}: {error.Message}");
+    }
+
+    internal static void Configure(SettingsManager settings) => _settings = settings;
+
+    private static bool CacheEnabled => _settings is { } settings &&
+        ThumbnailCacheFiles.IsSeparate(CacheDir, settings.Current);
+
+    private static IEnumerable<FileInfo> CacheEntries() => _settings is { } settings
+        ? ThumbnailCacheFiles.Enumerate(CacheDir, settings.Current) : [];
 
     /// <summary>Ширина миниатюры в кэше: с запасом под карточку 288 px и HiDPI.</summary>
     private const uint ThumbWidth = 420;
@@ -127,6 +146,36 @@ public static class ClipThumbnails
     /// </summary>
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<Payload>> InFlight = new();
 
+    private static async Task<(TimeSpan? Duration, string? Resolution)> ReadPropertiesAsync(
+        StorageFile file, bool image, CancellationToken ct)
+    {
+        if (image)
+        {
+            var props = await file.Properties.GetImagePropertiesAsync().AsTask(ct).ConfigureAwait(false);
+            return (null, props.Width > 0 ? $"{props.Width}×{props.Height}" : null);
+        }
+        var video = await file.Properties.GetVideoPropertiesAsync().AsTask(ct).ConfigureAwait(false);
+        return (video.Duration > TimeSpan.Zero ? video.Duration : null, video.Width > 0 ? $"{video.Width}×{video.Height}" : null);
+    }
+
+    // Вне экрана фильтрам нужны только свойства файла. Не создаём миниатюру
+    // и не занимаем очередь видимых карточек декодированием JPEG.
+    internal static async Task<(TimeSpan? Duration, string? Resolution)> ReadMetadataAsync(ClipItem item, CancellationToken ct)
+    {
+        await Gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var file = await StorageFile.GetFileFromPathAsync(item.FullPath).AsTask(ct).ConfigureAwait(false);
+            return await ReadPropertiesAsync(file, item.IsScreenshot || item.IsGif, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log.Info("Library", $"Метаданные «{item.FileName}»: {ex.Message}");
+            return default;
+        }
+        finally { Gate.Release(); }
+    }
+
     private static async Task<Payload> FetchSharedAsync(ClipItem item)
     {
         string key = CacheKey(item);
@@ -144,7 +193,7 @@ public static class ClipThumbnails
         TimeSpan? duration = null;
         string? resolution = null;
 
-        if (File.Exists(thumbFile) && await ReadSharedAsync(thumbFile).ConfigureAwait(false) is { } cached)
+        if (CacheEnabled && File.Exists(thumbFile) && await ReadSharedAsync(thumbFile).ConfigureAwait(false) is { } cached)
         {
             if (File.Exists(metaFile) && await ReadSharedAsync(metaFile).ConfigureAwait(false) is { } meta)
                 ParseMeta(System.Text.Encoding.UTF8.GetString(meta), ref duration, ref resolution);
@@ -157,25 +206,8 @@ public static class ClipThumbnails
             var file = await StorageFile.GetFileFromPathAsync(item.FullPath).AsTask().ConfigureAwait(false);
 
             bool isVisualImage = item.IsScreenshot || item.IsGif;
-            if (isVisualImage)
-            {
-                try
-                {
-                    var props = await file.Properties.GetImagePropertiesAsync().AsTask().ConfigureAwait(false);
-                    if (props.Width > 0) resolution = $"{props.Width}×{props.Height}";
-                }
-                catch { }
-            }
-            else
-            {
-                try
-                {
-                    var props = await file.Properties.GetVideoPropertiesAsync().AsTask().ConfigureAwait(false);
-                    if (props.Duration > TimeSpan.Zero) duration = props.Duration;
-                    if (props.Width > 0) resolution = $"{props.Width}×{props.Height}";
-                }
-                catch { }
-            }
+            try { (duration, resolution) = await ReadPropertiesAsync(file, isVisualImage, default).ConfigureAwait(false); }
+            catch (Exception ex) { Log.Info("Library", $"Метаданные «{item.FileName}»: {ex.Message}"); }
 
             byte[]? bytes = null;
             bool noDecoder = false;
@@ -193,10 +225,12 @@ public static class ClipThumbnails
                     noDecoder = true;
             }
 
-            Directory.CreateDirectory(CacheDir);
-            if (bytes is not null) await WriteAtomicAsync(thumbFile, bytes).ConfigureAwait(false);
-            await WriteAtomicAsync(metaFile, System.Text.Encoding.UTF8.GetBytes(BuildMeta(duration, resolution)))
-                .ConfigureAwait(false);
+            if (CacheEnabled)
+            {
+                if (bytes is not null) await WriteAtomicAsync(thumbFile, bytes).ConfigureAwait(false);
+                await WriteAtomicAsync(metaFile, System.Text.Encoding.UTF8.GetBytes(BuildMeta(duration, resolution)))
+                    .ConfigureAwait(false);
+            }
 
             return new Payload(bytes, duration, resolution, noDecoder);
         }
@@ -226,7 +260,12 @@ public static class ClipThumbnails
                 return read == buffer.Length ? buffer : null;
             }
             catch (FileNotFoundException) { return null; }
-            catch (IOException) { await Task.Delay(40).ConfigureAwait(false); }
+            catch (IOException) when (attempt < 2) { await Task.Delay(40).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                WarnCache("чтение", ex);
+                return null;
+            }
         }
         return null;
     }
@@ -240,17 +279,21 @@ public static class ClipThumbnails
         string temp = $"{path}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
         try
         {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             await File.WriteAllBytesAsync(temp, data).ConfigureAwait(false);
             File.Move(temp, path, overwrite: true);
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Файл держит другой процесс (вторая копия Aura): кадр у нас уже есть в
-            // памяти, кэш обновим в следующий раз
+            WarnCache("сохранение", ex);
         }
         finally
         {
-            try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+            try { File.Delete(temp); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                WarnCache("удаление временного файла", ex);
+            }
         }
     }
 
@@ -276,51 +319,37 @@ public static class ClipThumbnails
         return buffer.ToArray();
     }
 
-    /// <summary>
-    /// Выбросить из кэша миниатюры, к которым давно не обращались. Файлы удалённых
-    /// клипов иначе лежали бы там вечно. Запускать в фоне, ошибки игнорируются.
-    /// </summary>
-    public static void PruneCache(TimeSpan olderThan)
+    /// <summary>На диске удаляются только собственные ключи превью. Устаревшие
+    /// файлы неизвестных форматов и все записи остаются нетронутыми.</summary>
+    private static void RemoveWhere(Func<FileInfo, bool> predicate)
     {
         try
         {
-            if (!Directory.Exists(CacheDir)) return;
-            var cutoff = DateTime.UtcNow - olderThan;
-            foreach (var f in Directory.EnumerateFiles(CacheDir))
-                try { if (File.GetLastWriteTimeUtc(f) < cutoff) File.Delete(f); } catch { }
-        }
-        catch { }
-    }
-
-    /// <summary>
-    /// Выбросить кэш записей, которых больше нет.
-    ///
-    /// Forget вызывается там, где удаляем мы сами, но клипы исчезают и мимо нас:
-    /// автоочистка по лимиту папки, удаление из проводника, перенос на другой диск.
-    /// Ключ кэша построен на пути, времени и размере файла, поэтому «живые» ключи
-    /// считаются прямо из свежего списка библиотеки, а всё остальное в папке —
-    /// мусор от записей, которых уже нет. Звать из фонового потока после сканирования.
-    /// </summary>
-    public static void PruneOrphans(IEnumerable<ClipItem> live)
-    {
-        try
-        {
-            if (!Directory.Exists(CacheDir)) return;
-
-            var alive = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var item in live) alive.Add(CacheKey(item));
-
             int removed = 0;
-            foreach (string file in Directory.EnumerateFiles(CacheDir))
+            foreach (var file in CacheEntries())
             {
-                string key = Path.GetFileNameWithoutExtension(file);
-                if (alive.Contains(key)) continue;
-                try { File.Delete(file); removed++; } catch { }
+                if (!predicate(file)) continue;
+                try { file.Delete(); removed++; }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    WarnCache("удаление миниатюры", ex);
+                }
             }
-
-            if (removed > 0) Log.Info("Library", $"Кэш миниатюр: убрано {removed} файлов от удалённых записей");
+            if (removed > 0) Log.Info("Library", $"Кэш миниатюр: убрано {removed} файлов");
         }
         catch (Exception ex) { Log.Warn("Library", $"Чистка кэша миниатюр: {ex.Message}"); }
+    }
+
+    public static void PruneCache(TimeSpan olderThan)
+    {
+        var cutoff = DateTime.UtcNow - olderThan;
+        RemoveWhere(file => file.LastWriteTimeUtc < cutoff);
+    }
+
+    public static void PruneOrphans(IEnumerable<ClipItem> live)
+    {
+        var alive = live.Select(CacheKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        RemoveWhere(file => !alive.Contains(Path.GetFileNameWithoutExtension(file.Name)));
     }
 
     /// <summary>Сколько весит кэш миниатюр. Для строки «Очистить кэш превью».</summary>
@@ -328,43 +357,32 @@ public static class ClipThumbnails
     {
         try
         {
-            if (!Directory.Exists(CacheDir)) return 0;
-            long total = 0;
-            foreach (string file in Directory.EnumerateFiles(CacheDir))
-                try { total += new FileInfo(file).Length; } catch { }
-            return total;
+            return CacheEntries().Sum(file => file.Length);
         }
-        catch { return 0; }
+        catch (Exception ex) { WarnCache("подсчёт размера", ex); return 0; }
     }
 
     /// <summary>
     /// Выбросить кэш целиком. Кадры соберутся заново при следующем открытии
     /// панорамы — платой будет одна медленная прокрутка, а не потерянные данные.
     /// </summary>
-    public static void ClearCache()
-    {
-        try
-        {
-            if (!Directory.Exists(CacheDir)) return;
-            foreach (string file in Directory.EnumerateFiles(CacheDir))
-                try { File.Delete(file); } catch { }
-        }
-        catch (Exception ex) { Log.Warn("Library", $"Очистка кэша миниатюр: {ex.Message}"); }
-    }
+    public static void ClearCache() => RemoveWhere(_ => true);
 
     /// <summary>Забыть кэш конкретного файла (переименование, удаление).</summary>
     public static void Forget(ClipItem item)
     {
         try
         {
+            if (!CacheEnabled) return;
             string key = CacheKey(item);
             foreach (var ext in new[] { ".thumb", ".meta" })
             {
                 string path = Path.Combine(CacheDir, key + ext);
-                if (File.Exists(path)) File.Delete(path);
+                if (File.Exists(path) && !File.GetAttributes(path).HasFlag(System.IO.FileAttributes.ReparsePoint))
+                    File.Delete(path);
             }
         }
-        catch { }
+        catch (Exception ex) { WarnCache("удаление метаданных", ex); }
     }
 
     /// <summary>
@@ -373,7 +391,7 @@ public static class ClipThumbnails
     /// </summary>
     public static void PreloadCachedMeta(IEnumerable<ClipItem> items)
     {
-        if (!Directory.Exists(CacheDir)) return;
+        if (!CacheEnabled || !Directory.Exists(CacheDir)) return;
         foreach (var item in items)
         {
             if (item.Duration is not null && item.Resolution is not null) continue;
@@ -390,7 +408,8 @@ public static class ClipThumbnails
                 if (item.Duration is null && duration is not null) item.Duration = duration;
                 if (item.Resolution is null && resolution is not null) item.Resolution = resolution;
             }
-            catch { }
+            catch (FileNotFoundException) { continue; } // Параллельная очистка.
+            catch (Exception ex) { WarnCache("чтение метаданных", ex); }
         }
     }
 

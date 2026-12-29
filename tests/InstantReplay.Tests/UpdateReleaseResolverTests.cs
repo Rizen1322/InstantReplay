@@ -10,6 +10,80 @@ public class UpdateReleaseResolverTests
 {
     private const string Repo = "Rizen1322/InstantReplay";
 
+    private sealed class DelayedRelease : HttpMessageHandler
+    {
+        internal int Calls;
+        internal TaskCompletionSource Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Interlocked.Increment(ref Calls);
+            await Ready.Task.WaitAsync(token);
+            return RedirectResponse(new Uri($"https://github.com/{Repo}/releases/tag/v0.0.1"));
+        }
+    }
+
+    [Fact]
+    public async Task Background_consumers_share_one_request_and_can_refresh_after_it_completes()
+    {
+        using var handler = new DelayedRelease();
+        using var http = new HttpClient(handler);
+        var updates = new UpdateService(new UpdateReleaseResolver(http, http));
+        var checks = Enumerable.Range(0, 25).Select(_ => updates.CheckForNoticeAsync()).ToArray();
+        Assert.Equal(1, handler.Calls);
+        Assert.All(checks, task => Assert.Same(checks[0], task));
+        handler.Ready.SetResult();
+        await Task.WhenAll(checks);
+        await updates.CheckForNoticeAsync();
+        Assert.Equal(2, handler.Calls);
+    }
+
+    [Fact]
+    public async Task Background_failure_retains_the_last_update_and_manual_failure_is_not_reported_as_up_to_date()
+    {
+        bool online = true;
+        using var web = new HttpClient(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)));
+        using var api = new HttpClient(new StubHttpHandler(_ =>
+            online ? JsonRelease("v99.0.0") : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)));
+        var updates = new UpdateService(new UpdateReleaseResolver(web, api));
+        var release = await updates.CheckForNoticeAsync();
+        Assert.Equal("99.0.0", release?.Version);
+        online = false;
+        Assert.Null(await updates.CheckForNoticeAsync());
+        Assert.Same(release, updates.Available);
+        await Assert.ThrowsAsync<HttpRequestException>(() => updates.CheckAsync(manual: true));
+        Assert.Same(release, updates.Available);
+    }
+
+    [Fact]
+    public void Update_cleanup_failure_reports_the_path_and_preserves_the_original_error()
+    {
+        var directory = Directory.CreateTempSubdirectory("aura-update-cleanup-");
+        try
+        {
+            string path = Path.Combine(directory.FullName, "incomplete.tmp");
+            UpdateService.DeleteInstaller(path);
+            File.WriteAllText(path, "incomplete");
+            var failure = new OperationCanceledException("download canceled");
+            if (OperatingSystem.IsWindows())
+            {
+                using var held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
+                var previous = Assert.Throws<IOException>(() => UpdateService.DeleteInstaller(path));
+                Assert.Contains(path, previous.Message);
+                var combined = Assert.Throws<IOException>(() => UpdateService.DeleteInstaller(path, failure));
+                Assert.Contains(path, combined.Message);
+                Assert.Contains(failure.Message, combined.Message);
+                var errors = Assert.IsType<AggregateException>(combined.InnerException);
+                Assert.Same(failure, errors.InnerExceptions[0]);
+                Assert.IsAssignableFrom<IOException>(errors.InnerExceptions[1]);
+            }
+            Assert.Equal("incomplete", File.ReadAllText(path));
+            UpdateService.DeleteInstaller(path);
+            Assert.Empty(directory.GetFiles());
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
     private sealed class StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler
     {
         public List<(HttpMethod Method, Uri Uri, string? IfNoneMatch)> Calls { get; } = [];

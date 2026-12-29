@@ -124,6 +124,7 @@ public sealed partial class ReplayEngine : IDisposable
     /// стоит в самом конце сноса — то есть проверки «State == Stopped» им мало.
     /// </summary>
     private volatile bool _stopRequested;
+    private int _disposed;
 
     /// <summary>Идущее сохранение — Stop() обязан его дождаться, а не сносить буферы под ним.</summary>
     private Task? _saveTask;
@@ -164,8 +165,19 @@ public sealed partial class ReplayEngine : IDisposable
     public long BufferedBytes => _videoBuffer.TotalBytes;
 
     /// <summary>Сколько видеопамяти занимает запись (МБ) и бюджет Windows. null — повтор выключен.</summary>
-    public (long UsedMb, long BudgetMb)? VideoMemory =>
-        _pipeline.Capture is { } capture ? Core.Capture.GpuInfo.Usage(capture.D3DDevice) : null;
+    public (long UsedMb, long BudgetMb)? VideoMemory
+    {
+        get
+        {
+            if (!_pipelineOpen || !_frameGate.TryEnterReadLock(0)) return null;
+            try
+            {
+                return _pipelineOpen && _pipeline.Capture is { } capture
+                    ? GpuInfo.Usage(capture.D3DDevice) : null;
+            }
+            finally { _frameGate.ExitReadLock(); }
+        }
+    }
 
     /// <summary>Метка активного энкодера для шапки UI, напр. "h264_nvenc".</summary>
     public string EncoderLabel => _pipeline.Encoder?.EncoderLabel ?? "";
@@ -174,6 +186,7 @@ public sealed partial class ReplayEngine : IDisposable
     public CaptureBackend ActiveCaptureBackend => _captureBackend;
     /// <summary>Живые пиковые уровни аудио (0..1) — для индикаторов.</summary>
     public (float Game, float Mic) AudioLevels => (_audio.GamePeak, _audio.MicPeak);
+    internal string AudioProcessTargets => _audio.ProcessTargets;
 
     /// <summary>Счётчики конвейера для панели «Обзор»: сколько кадров прошло каждую стадию.</summary>
     public (long Received, long Accepted, long Encoded, long Dropped, long Duplicated) FrameCounters =>
@@ -243,7 +256,25 @@ public sealed partial class ReplayEngine : IDisposable
     // Во время recovery writer закрывается, но intent остаётся true; явная
     // команда «остановить» меняет его даже в промежутке между сегментами.
     private bool _continuousRecordingRequested;
-    public bool IsRecordingToFile => _recorder is not null;
+    public bool IsRecordingToFile => _recorder is not null || _continuousRecordingRequested;
+
+    /// <summary>Включает передачу записи фоновому писателю и закрытие предыдущей части.
+    /// При занятом конвейере выход для обновления откладывается без блокировки UI.</summary>
+    public bool HasPendingWrites
+    {
+        get
+        {
+            if (!Monitor.TryEnter(_lifecycle)) return true;
+            try
+            {
+                if (_recorder is not null || _continuousRecordingRequested ||
+                    Volatile.Read(ref _deferredSaves) != 0 || Volatile.Read(ref _saveCount) != 0 ||
+                    _saveTask is { IsCompleted: false }) return true;
+                lock (_writerTasksSync) return _writerTasks.Any(t => !t.IsCompleted);
+            }
+            finally { Monitor.Exit(_lifecycle); }
+        }
+    }
 
     /// <summary>Когда началась текущая запись в файл (UTC); null — не пишем.</summary>
     public DateTime? RecordingStartedUtc { get; private set; }
@@ -268,7 +299,7 @@ public sealed partial class ReplayEngine : IDisposable
     /// после терминальной блокировки: пользователь обязан успеть сохранить клип
     /// до перезапуска приложения.
     /// </summary>
-    public bool ReplayBufferAvailable => _state != EngineState.Stopped && !_recordingOnly;
+    public bool ReplayBufferAvailable => !_recordingOnly && (_state != EngineState.Stopped || _hasRescuedParts);
 
     /// <summary>Захват не восстановился в этом процессе; повтор сохранён и ждёт решения человека.</summary>
     public bool CaptureBlocked => _state == EngineState.CaptureBlocked;
@@ -290,9 +321,14 @@ public sealed partial class ReplayEngine : IDisposable
     /// него одна и идёт дальше. Нужна только библиотеке.
     /// </summary>
     public event Action<string>? RecordingPartSaved;
+    public event Action<string>? RecordingPartiallySaved;
 
     public ReplayEngine(SettingsManager settings, StorageManager storage)
+        : this(settings, storage, RescueDirectories) { }
+
+    internal ReplayEngine(SettingsManager settings, StorageManager storage, Func<IEnumerable<string>> backupDirectories)
     {
+        _backupDirectories = backupDirectories;
         _settings = settings;
         _storage = storage;
         var selection = ScreenCaptureFactory.Selection;
@@ -306,16 +342,16 @@ public sealed partial class ReplayEngine : IDisposable
             _captureHealth);
         // Проблемы со звуком должны доходить до человека сразу: немой клип
         // обнаруживается уже после того, как момент упущен
-        _audio.Warning += msg => Warning?.Invoke(msg);
+        _audio.Warning += ReportWarning;
+        _audio.Faulted += ScheduleAudioRecovery;
         // Кадры AAC идут в кольцо звука всё время работы; выключенная дорожка там
         // просто не заведена.
-        _audio.FrameEncoded += _audioBuffer.Add;
+        _audio.FrameEncoded += BufferReplayAudio;
         // Буфер потерял кадр (или начался заново после сохранения) и ждёт ключевой —
         // просим его у энкодера сразу, а не через две секунды штатной группы.
         _videoBuffer.KeyframeNeeded += () => _pipeline.Encoder?.RequestKeyframe();
         // Реакция на изменение настроек записи (см. ReplayEngine.Settings.cs)
         _settings.Changed += OnSettingsChanged;
-        PurgeRescueLeftovers();
     }
 
     /// <summary>Счётчики NVENC при включении повтора: при выключении печатаем разницу.</summary>
@@ -336,15 +372,13 @@ public sealed partial class ReplayEngine : IDisposable
             if (_state == EngineState.Stopped) _replayNvencStats = NvencStats.Take();
             // Повтор включили во время записи «без повтора»: конвейер уже работает,
             // и после записи он теперь должен остаться включённым.
-            if (_recordingOnly)
+            if (_recordingOnly && _state != EngineState.Stopped)
             {
-                _recordingOnly = false;
-                // Буфер записи лежал на диске; повтору он нужен там, где выбрано
-                // в настройках (по умолчанию в памяти)
-                try { ApplyBufferSize(PipelineConfig.From(_settings.Current)); }
-                catch (Exception ex) { Log.Warn("Engine", $"Буфер повтора не перенесён: {ex.Message}"); }
-                StateChanged?.Invoke(_state);
+                EnableReplayDuringRecording();
+                ReportState(_state);
+                return;
             }
+            _recordingOnly = false;
             StartWithFallbackLocked(preserveBuffers: false);
         }
     }
@@ -409,7 +443,7 @@ public sealed partial class ReplayEngine : IDisposable
         if (_state != EngineState.Stopped) return;
         // Нет места на диске — повтор не включаем вовсе: копить в памяти клип,
         // который потом не поместится в файл, значит обмануть человека.
-        if (!preserveBuffers) RequireDiskSpaceForReplay(_settings.Current);
+        if (!preserveBuffers && !_recordingOnly) RequireDiskSpaceForReplay(_settings.Current);
         if (!preserveBuffers)
         {
             _gameCaptureRecovery.Resume();
@@ -492,7 +526,7 @@ public sealed partial class ReplayEngine : IDisposable
 
         _hdrWarnedMonitor = monitorIndex;
         Log.Warn("Capture", "Монитор работает в HDR — запись будет бледнее картинки на экране");
-        Warning?.Invoke(Loc.Text("На мониторе включён HDR. Запись выйдет бледной и тёмной: " +
+        ReportWarning(Loc.Text("На мониторе включён HDR. Запись выйдет бледной и тёмной: " +
                         "захват идёт в восьми битах. Отключите HDR в Windows на время записи.", "HDR is on. The 8-bit recording will look dim and washed out. Turn off HDR in Windows while recording."));
     }
 
@@ -558,311 +592,349 @@ public sealed partial class ReplayEngine : IDisposable
         if (preserveBuffers && _stopRequested)
             throw new OperationCanceledException("Автовосстановление отменено человеком");
         if (!preserveBuffers) _stopRequested = false;
-        var s = _settings.Current;
+        var s = preserveBuffers ? ActivePipelineSettings : _settings.Current;
         try
         {
-            int monitorIndex = MonitorLayout.Resolve(s.MonitorIndex, s.MonitorDeviceId);
-            if (string.IsNullOrEmpty(s.MonitorDeviceId))
-            {
-                string identity = MonitorLayout.IdentityFor(monitorIndex);
-                _settings.Update(x => x.MonitorDeviceId = identity, "monitor-identity");
-            }
-
-            // Выход, который удерживает незавершившаяся сессия DDA, нельзя открывать
-            // заново ни при обычном старте, ни при автовосстановлении, ни при
-            // мониторной части Minecraft. Проверка стоит до создания любых
-            // GPU-объектов, чтобы не тратить нативный вызов и не плодить
-            // E_INVALIDARG — цикл восстановления распознаёт это исключение и
-            // переходит в терминальное состояние с сохранённым повтором.
-            if (BackendUsesHeldDdaOutput(backend, monitorIndex, out HeldCaptureOutput heldOutput))
-                throw new CaptureOutputHeldException(heldOutput);
-            GameCaptureTarget? sourceTarget = null;
-            if (backend == CaptureBackend.MinecraftOpenGl)
-            {
-                GameCaptureTarget target = requestedTarget ?? _gameCaptureRecovery.Target ??
-                    throw new InvalidOperationException("Для игрового capture нет проверенного окна");
-                GameCaptureTarget? verified = ForegroundGameWindowProbe.TrySelect(
-                    monitorIndex,
-                    target);
-                if (verified is not GameCaptureTarget current ||
-                    !current.HasSameIdentity(target) ||
-                    current.Revision != target.Revision)
-                {
-                    throw new InvalidOperationException("Игровое окно изменилось перед запуском capture");
-                }
-                if (backend == CaptureBackend.MinecraftOpenGl &&
-                    !CaptureBackendPolicy.IsMinecraftOpenGlTarget(current))
-                    throw new InvalidOperationException("OpenGL capture разрешён только для Minecraft javaw");
-                sourceTarget = current;
-                _gameCaptureRecovery.ObserveTarget(current);
-            }
-
+            var (monitorIndex, sourceTarget) = ResolveCaptureSource(s, backend, requestedTarget);
+            var applied = PipelineConfig.From(s);
             _captureBackend = backend;
-            _audioFormatsAfterStop = null;
-            int effectiveReplaySeconds = EffectiveReplaySeconds(s, warn: !preserveBuffers);
+            InitializeReplayBuffers(s, preserveBuffers);
+            if (!preserveBuffers) _profileBeforeRejectedChange = null;
 
-            _videoBuffer.MaxDurationTicks = TimeSpan.FromSeconds(effectiveReplaySeconds).Ticks;
-            _audioBuffer.MaxDurationTicks = _videoBuffer.MaxDurationTicks;
-            // Арена под кадры: размер считается из длительности и битрейта, дальше
-            // память не растёт — сколько выделено, столько буфер и занимает.
-            // Своя арена под звук, по той же причине: раньше микшер выделял пару
-            // массивов каждые 10 мс, и буфер держал их все живыми.
-            bool captureAudio = s.CaptureGameAudio || s.CaptureMicrophone;
-            bool validateSequenceHeader = false;
-            byte[]? previousSequenceHeader = null;
-            if (!preserveBuffers)
-            {
-                _videoBuffer.Allocate(s.BitrateBps, effectiveReplaySeconds, BufferDirectory(s));
-                _bufferSequenceHeader = null;
-                if (captureAudio)
-                    _audioBuffer.Allocate(effectiveReplaySeconds, s.CaptureGameAudio, s.CaptureMicrophone);
-                else
-                    _audioBuffer.Release();
-                _appliedConfig = PipelineConfig.From(s);
-            }
+            // Единственный владелец назначается до первого нативного вызова.
+            // StopLocked видит даже частично собранный сеанс и освобождает его по порядку.
+            var session = BeginCaptureSession();
+            var capture = PrepareCaptureSource(session, s, monitorIndex, sourceTarget);
+            var geometry = ResolveCaptureGeometry(s, capture, monitorIndex);
+            var processor = ConfigureVideoProcessor(session, s, capture, geometry, sourceTarget);
+            var (validateHeader, previousHeader) = PrepareReplayRestart(s, processor, preserveBuffers);
+            var encoder = ConfigureVideoEncoder(session, s, capture, processor, geometry);
+            ConnectEncodedFrames(session, s, (processor.OutWidth, processor.OutHeight), encoder,
+                validateHeader, previousHeader);
+            StartCaptureSource(session, capture);
+            StartLiveAudio(s, preserveBuffers);
 
-            long generation = Interlocked.Increment(ref _captureGeneration);
-            // Новый конвейер — новая сессия: всё, что держит ссылку на прошлую,
-            // видит, что она уже не текущая. Прошлая к этому моменту разобрана
-            // или брошена целиком (StopLocked).
-            var session = new PipelineSession(generation);
-            if (!_pipeline.IsEmpty)
-                Log.Warn("Engine", $"Новый конвейер поверх неразобранного: {_pipeline}");
-            _pipeline = session;
-            _pipeline.Capture = ScreenCaptureFactory.Create(CaptureSourceRequest.Create(
-                _captureBackend,
-                monitorIndex,
-                sourceTarget) with { MonitorIdentity = s.MonitorDeviceId });
-            _pipeline.Capture.Prepare(monitorIndex, s.Fps, s.RecordCursor, generation);
-
-            lock (_captureTargetSync) _activeCaptureTarget = sourceTarget;
-
-            WarnIfMonitorIsHdr(monitorIndex);
-
-            var monitorCanvas = MonitorLayout.For(monitorIndex);
-            _pipelineMonitorIndex = monitorIndex;
-            _pipelineMonitorIdentity = s.MonitorDeviceId;
-            _pipelineCanvas = monitorCanvas is { } mc ? (mc.Width, mc.Height) : null;
-            // Кадры Desktop Duplication ровно того размера, что дупликация прочитала у
-            // выхода. Границы монитора читаются отдельным вызовом и посреди смены режима
-            // экрана могут уже (или ещё) показывать другой размер — тогда брокер и
-            // видеопроцессор собирались под чужие кадры, и запись выходила чёрной.
-            bool canvasFromCapture = _captureBackend == CaptureBackend.DesktopDuplication;
-            int canvasWidth = canvasFromCapture ? _pipeline.Capture.Width : monitorCanvas?.Width ?? _pipeline.Capture.Width;
-            int canvasHeight = canvasFromCapture ? _pipeline.Capture.Height : monitorCanvas?.Height ?? _pipeline.Capture.Height;
-            if (canvasFromCapture && monitorCanvas is { } bounds &&
-                (bounds.Width != canvasWidth || bounds.Height != canvasHeight))
-                Log.Info("Capture", $"Границы монитора {bounds.Width}x{bounds.Height}, дупликация " +
-                                    $"{canvasWidth}x{canvasHeight} — конвейер собираю под дупликацию");
-
-            // Размер записи закреплён на весь сеанс (см. RecordingOutputLock): берётся
-            // из разрешения рабочего стола при первом старте и не перечитывается на
-            // пересборках, когда система посреди смены режима может показывать чужой
-            // размер. Кадр другого размера или пропорции растягивается на весь выход.
-            var desktopMode = MonitorLayout.DesktopModeFor(monitorIndex);
-            (int Width, int Height)? outputBase = _outputLock.Resolve(
-                s.MonitorDeviceId!, s.VerticalResolution, desktopMode, (canvasWidth, canvasHeight), out bool outputReused);
-            Log.Info("Capture", $"Размеры: {_captureBackend}, монитор #{monitorIndex}; источник {canvasWidth}x{canvasHeight}, " +
-                                $"границы {(monitorCanvas is { } b ? $"{b.Width}x{b.Height}" : "?")}, " +
-                                $"рабочий стол {(desktopMode is { } d ? $"{d.Width}x{d.Height}" : "?")}; база записи " +
-                                $"{outputBase.Value.Width}x{outputBase.Value.Height} " +
-                                (outputReused ? "(закреплена в сеансе)" : "(закреплена сейчас)") +
-                                $", вертикаль в настройках {s.VerticalResolution}");
-
-            // Десять бит просим только у HEVC: см. AppSettings.BitDepth.
-            bool wantTenBit = VideoEncoder.SupportsTenBit(s.Codec) &&
-                              s.BitDepth is VideoBitDepth.Auto or VideoBitDepth.Ten;
-
-            _pipeline.GpuTimer?.Dispose();
-            _pipeline.GpuTimer = new Diagnostics.GpuStageTimer(_pipeline.Capture.D3DDevice);
-
-            _pipeline.Processor = new VideoProcessorNv12(_pipeline.Capture.D3DDevice, _pipeline.Capture.D3DContext);
-            try
-            {
-                _pipeline.Processor.Configure(canvasWidth, canvasHeight, s.VerticalResolution, s.Fps, wantTenBit,
-                                     outputBase);
-            }
-            catch (Exception ex) when (wantTenBit)
-            {
-                // Последняя страховка десяти бит. Всё, что можно было спросить у
-                // драйвера, мы спросили, но отказать он вправе и на любом другом
-                // шаге. Запись важнее глубины цвета, поэтому молча берём восемь бит
-                // вместо того, чтобы не включиться вовсе.
-                Log.Warn("Capture", $"Десять бит не настроились ({ex.Message}) — беру восемь");
-                _pipeline.Processor.Configure(canvasWidth, canvasHeight, s.VerticalResolution, s.Fps,
-                                     preferTenBit: false, outputBase);
-            }
-
-            // Уменьшение — своим фильтром Ланцоша, а видеопроцессору остаётся только
-            // перевод цвета в том же размере (см. LanczosScaler).
-            _pipeline.Scaler?.Dispose();
-            _pipeline.Scaler = LanczosScaler.TryCreate(_pipeline.Capture.D3DDevice, _pipeline.Capture.D3DContext,
-                                              canvasWidth, canvasHeight, _pipeline.Processor.OutWidth, _pipeline.Processor.OutHeight);
-            if (_pipeline.Scaler is not null)
-            {
-                bool tenBit = _pipeline.Processor.TenBit;
-                try
-                {
-                    _pipeline.Processor.Configure(_pipeline.Scaler.OutWidth, _pipeline.Scaler.OutHeight, _pipeline.Scaler.OutHeight, s.Fps, tenBit,
-                                         (_pipeline.Scaler.OutWidth, _pipeline.Scaler.OutHeight));
-                }
-                catch (Exception ex)
-                {
-                    Log.Warn("Capture", $"Видеопроцессор не принял уменьшенный кадр ({ex.Message}) — масштабирует он сам");
-                    _pipeline.Scaler.Dispose();
-                    _pipeline.Scaler = null;
-                    _pipeline.Processor.Configure(canvasWidth, canvasHeight, s.VerticalResolution, s.Fps, tenBit, outputBase);
-                }
-            }
-
-            _pipeline.FrameBroker = new GpuCaptureFrameBroker(
-                _pipeline.Capture.D3DDevice,
-                _pipeline.Capture.D3DContext,
-                canvasWidth,
-                canvasHeight,
-                separateCursor: _captureBackend is
-                    CaptureBackend.DesktopDuplication or
-                    CaptureBackend.MinecraftOpenGl,
-                generation,
-                targetRevision: sourceTarget?.Revision ?? 0,
-                hybridEpisode: _captureBackend == CaptureBackend.MinecraftOpenGl);
-
-            if (preserveBuffers)
-            {
-                bool compatible = _bufferCodec == s.Codec &&
-                                  _bufferWidth == _pipeline.Processor.OutWidth &&
-                                  _bufferHeight == _pipeline.Processor.OutHeight &&
-                                  _bufferFps == s.Fps;
-                if (!_videoBuffer.PrepareForCaptureRestart(compatible, s.BitrateBps, effectiveReplaySeconds))
-                {
-                    _bufferSequenceHeader = null;
-                    Log.Warn("Engine", $"Формат видео изменился ({_bufferCodec} {_bufferWidth}x{_bufferHeight}@{_bufferFps} → " +
-                                       $"{s.Codec} {_pipeline.Processor.OutWidth}x{_pipeline.Processor.OutHeight}@{s.Fps}) — " +
-                                       "несовместимая часть RAM-буфера очищена");
-                }
-                else if (_videoBuffer.TotalBytes > 0)
-                {
-                    validateSequenceHeader = true;
-                    previousSequenceHeader = _bufferSequenceHeader;
-                }
-            }
-
-            var encoder = _pipeline.Encoder = new VideoEncoder();
-            // Неисправимая ошибка энкодера: захват ни при чём, поэтому вид сбоя
-            // DeviceLost — пересборка на том же захвате, энкодер будет уже MFT.
-            encoder.Failed += reason => OnCaptureFailed(new CaptureFailure(
-                CaptureFailureKind.DeviceLost,
-                new InvalidOperationException(reason),
-                $"энкодер: {reason}",
-                generation,
-                ActiveCaptureTarget()?.Revision ?? 0), generation);
-            encoder.BitrateMode = s.BitrateMode;
-            encoder.Initialize(_pipeline.Capture.D3DDevice, _pipeline.Processor.OutWidth, _pipeline.Processor.OutHeight,
-                               s.Fps, s.BitrateBps, s.Codec, _pipeline.Processor.TenBit);
-
-            // Видеопроцессор согласился писать десять бит, а энкодер их не принял.
-            // Форматы обязаны совпадать, поэтому переводим процессор обратно на NV12.
-            // Случай редкий, но молча отдавать P010 в восьмибитный вход нельзя.
-            if (_pipeline.Processor.TenBit && !encoder.TenBit)
-            {
-                Log.Info("Capture", "Возвращаю видеопроцессор на восемь бит вслед за энкодером");
-                if (_pipeline.Scaler is not null)
-                    _pipeline.Processor.Configure(_pipeline.Scaler.OutWidth, _pipeline.Scaler.OutHeight, _pipeline.Scaler.OutHeight, s.Fps,
-                                         preferTenBit: false, (_pipeline.Scaler.OutWidth, _pipeline.Scaler.OutHeight));
-                else
-                    _pipeline.Processor.Configure(canvasWidth, canvasHeight, s.VerticalResolution, s.Fps,
-                                         preferTenBit: false, outputBase);
-            }
-            bool awaitingRestartKeyframe = validateSequenceHeader;
-            // Параметры старой части буфера: ниже поля переписываются под новый энкодер
-            var (previousCodec, previousWidth, previousHeight, previousFps) =
-                (_bufferCodec, _bufferWidth, _bufferHeight, _bufferFps);
-            _encodedStreamReady = !awaitingRestartKeyframe;
-            encoder.FrameEncoded += frame =>
-            {
-                // Пакет брошенного энкодера: после пересборки зависшая цепочка
-                // остаётся жить (см. AbandonWedgedPipeline) и может выдать кадр уже
-                // в новый повтор, подменив заголовок кодека. В буфер пишет только
-                // текущий энкодер.
-                if (!ReferenceEquals(Volatile.Read(ref _pipeline.Encoder), encoder)) return;
-                // До первого keyframe нового MFT кадры не добавляем: их
-                // нельзя декодировать от старого GOP. На keyframe уже доступен
-                // sequence header и можно безопасно решить, сохранять ли хвост.
-                if (awaitingRestartKeyframe)
-                {
-                    if (!frame.IsKeyframe) return;
-                    byte[]? currentSequenceHeader = encoder.TryGetSequenceHeader();
-                    lock (_rescueSync)
-                    {
-                        if (!EncodedStreamCompatibility.SameSequenceHeader(
-                                previousSequenceHeader, currentSequenceHeader))
-                        {
-                            // Склеить со старыми кадрами нельзя, но и стирать их незачем:
-                            // см. ReplayEngine.Rescue.cs
-                            Log.Warn("Engine", "Параметры новой сессии энкодера отличаются — " +
-                                               "старая часть повтора уходит в отдельный файл");
-                            RescueBufferBeforeFormatChange(previousSequenceHeader, previousCodec,
-                                                           previousWidth, previousHeight, previousFps);
-                        }
-                        _bufferSequenceHeader = currentSequenceHeader;
-                        if (_recorder is not null && !_recorderDetached)
-                            _recorderSequenceHeader ??= currentSequenceHeader;
-                        awaitingRestartKeyframe = false;
-                        _encodedStreamReady = true;
-                        _videoBuffer.Add(frame);
-                    }
-                    return;
-                }
-                if (frame.IsKeyframe)
-                {
-                    byte[]? currentSequenceHeader = encoder.TryGetSequenceHeader();
-                    lock (_rescueSync)
-                    {
-                        _bufferSequenceHeader = currentSequenceHeader;
-                        if (_recorder is not null && !_recorderDetached)
-                            _recorderSequenceHeader ??= currentSequenceHeader;
-                    }
-                }
-                _videoBuffer.Add(frame);
-            };
-            _bufferCodec = s.Codec;
-            _bufferWidth = _pipeline.Processor.OutWidth;
-            _bufferHeight = _pipeline.Processor.OutHeight;
-            _bufferFps = s.Fps;
-
-            // Сначала подписываем полностью готовый конвейер и только потом запускаем
-            // источник: так не теряется единственный первый кадр статичного DDA-экрана.
-            _captureFrameHandler = frame => OnCapturedSurface(frame, generation);
-            _captureFailureHandler = failure => OnCaptureFailed(failure, generation);
-            _pipeline.Capture.FrameArrived += _captureFrameHandler;
-            _pipeline.Capture.Failed += _captureFailureHandler;
-            _pipelineOpen = true;
-            StartFrameWorker(generation);
-            _pipeline.Capture.Start();
-            // Источник сам не оживёт после потери устройства — пересобираем конвейер.
-            // Для WGC это единственный путь: там кадры приходят в колбэк WinRT, из
-            // которого исключение не выпустить, не уронив процесс.
-            _pipelineStartedAt = DateTimeOffset.UtcNow;
-
-            ApplyLiveAudioSettings(s);
-            if (captureAudio && !preserveBuffers)
-                _audio.Start(s.CaptureGameAudio, s.CaptureMicrophone, s.RenderDeviceId, s.CaptureDeviceId, s.GameAudioProcess);
-
-            // Меньше блокирующих GC-пауз, пока идёт запись
             System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency;
-
             SetState(EngineState.Running);
             StartStatsTimer();
             StartCaptureWatchdog();
             StartCaptureProbe();
             StartGameTracker(preserveHistory: preserveBuffers);
+            _appliedConfig = applied;
+            _requiresRestart = false;
             Log.Info("Engine", "Instant Replay включен");
         }
         catch (Exception ex)
         {
-            Log.Error("Engine", ex);
-            StopLocked(preserveBuffers ? PipelineStopIntent.CaptureRestart : PipelineStopIntent.UserStop);
+            RollbackFailedStart(ex, preserveBuffers);
             throw;
+        }
+    }
+
+    private void RollbackFailedStart(Exception startupFailure, bool preserveBuffers)
+    {
+        Log.Error("Engine", startupFailure);
+        try { StopLocked(preserveBuffers ? PipelineStopIntent.CaptureRestart : PipelineStopIntent.UserStop); }
+        catch (Exception rollbackFailure)
+        {
+            // Сохраняем исходный тип ошибки для политики восстановления.
+            Log.Error("Engine", $"Не удалось завершить откат запуска конвейера #{_pipeline.Id}: {rollbackFailure}");
+        }
+    }
+
+    private (int MonitorIndex, GameCaptureTarget? SourceTarget) ResolveCaptureSource(
+        AppSettings s, CaptureBackend backend, GameCaptureTarget? requestedTarget)
+    {
+        int monitorIndex = MonitorLayout.Resolve(s.MonitorIndex, s.MonitorDeviceId);
+        if (string.IsNullOrEmpty(s.MonitorDeviceId))
+        {
+            string identity = MonitorLayout.IdentityFor(monitorIndex);
+            _settings.Update(x => x.MonitorDeviceId = identity, "monitor-identity");
+        }
+
+        // Выход, который удерживает незавершившаяся сессия DDA, нельзя открывать
+        // заново ни при обычном старте, ни при автовосстановлении, ни при
+        // мониторной части Minecraft. Проверка стоит до создания любых
+        // GPU-объектов, чтобы не тратить нативный вызов и не плодить
+        // E_INVALIDARG — цикл восстановления распознаёт это исключение и
+        // переходит в терминальное состояние с сохранённым повтором.
+        if (BackendUsesHeldDdaOutput(backend, monitorIndex, out HeldCaptureOutput heldOutput))
+            throw new CaptureOutputHeldException(heldOutput);
+        GameCaptureTarget? sourceTarget = null;
+        if (backend == CaptureBackend.MinecraftOpenGl)
+        {
+            GameCaptureTarget target = requestedTarget ?? _gameCaptureRecovery.Target ??
+                throw new InvalidOperationException("Для игрового capture нет проверенного окна");
+            GameCaptureTarget? verified = ForegroundGameWindowProbe.TrySelect(
+                monitorIndex,
+                target);
+            if (verified is not GameCaptureTarget current ||
+                !current.HasSameIdentity(target) ||
+                current.Revision != target.Revision)
+            {
+                throw new InvalidOperationException("Игровое окно изменилось перед запуском capture");
+            }
+            if (!CaptureBackendPolicy.IsMinecraftOpenGlTarget(current))
+                throw new InvalidOperationException("OpenGL capture разрешён только для Minecraft javaw");
+            sourceTarget = current;
+            _gameCaptureRecovery.ObserveTarget(current);
+        }
+        return (monitorIndex, sourceTarget);
+    }
+
+    private PipelineSession BeginCaptureSession()
+    {
+        if (!_pipeline.IsEmpty && _pipeline.Encoder?.ResourcesAbandoned != true)
+            throw new InvalidOperationException($"Не завершена разборка перед запуском: {_pipeline}");
+        var session = new PipelineSession(Interlocked.Increment(ref _captureGeneration));
+        _pipeline = session;
+        return session;
+    }
+
+    private IScreenCapture PrepareCaptureSource(PipelineSession session, AppSettings s, int monitorIndex,
+                                                GameCaptureTarget? sourceTarget)
+    {
+        var capture = session.Capture = ScreenCaptureFactory.Create(CaptureSourceRequest.Create(
+            _captureBackend, monitorIndex, sourceTarget) with { MonitorIdentity = s.MonitorDeviceId });
+        capture.Prepare(monitorIndex, s.Fps, s.RecordCursor, session.Id);
+        session.CaptureAdapter = GpuInfo.Of(capture.D3DDevice);
+        lock (_captureTargetSync) _activeCaptureTarget = sourceTarget;
+        WarnIfMonitorIsHdr(monitorIndex);
+        return capture;
+    }
+
+    private readonly record struct CaptureGeometry(int CanvasWidth, int CanvasHeight, (int Width, int Height) Output);
+
+    private CaptureGeometry ResolveCaptureGeometry(AppSettings s, IScreenCapture capture, int monitorIndex)
+    {
+        var monitorCanvas = MonitorLayout.For(monitorIndex);
+        _pipelineMonitorIndex = monitorIndex;
+        _pipelineMonitorIdentity = s.MonitorDeviceId;
+        _pipelineCanvas = monitorCanvas is { } mc ? (mc.Width, mc.Height) : null;
+        // Кадры Desktop Duplication ровно того размера, что дупликация прочитала у
+        // выхода. Границы монитора читаются отдельным вызовом и посреди смены режима
+        // экрана могут уже (или ещё) показывать другой размер — тогда брокер и
+        // видеопроцессор собирались под чужие кадры, и запись выходила чёрной.
+        bool canvasFromCapture = _captureBackend == CaptureBackend.DesktopDuplication;
+        int canvasWidth = canvasFromCapture ? capture.Width : monitorCanvas?.Width ?? capture.Width;
+        int canvasHeight = canvasFromCapture ? capture.Height : monitorCanvas?.Height ?? capture.Height;
+        if (canvasFromCapture && monitorCanvas is { } bounds &&
+            (bounds.Width != canvasWidth || bounds.Height != canvasHeight))
+            Log.Info("Capture", $"Границы монитора {bounds.Width}x{bounds.Height}, дупликация " +
+                                $"{canvasWidth}x{canvasHeight} — конвейер собираю под дупликацию");
+
+        // Размер записи закреплён на весь сеанс (см. RecordingOutputLock): берётся
+        // из разрешения рабочего стола при первом старте и не перечитывается на
+        // пересборках, когда система посреди смены режима может показывать чужой
+        // размер. Кадр другого размера или пропорции растягивается на весь выход.
+        var desktopMode = MonitorLayout.DesktopModeFor(monitorIndex);
+        var outputBase = _outputLock.Resolve(
+            s.MonitorDeviceId!, s.VerticalResolution, desktopMode, (canvasWidth, canvasHeight), out bool outputReused);
+        Log.Info("Capture", $"Размеры: {_captureBackend}, монитор #{monitorIndex}; источник {canvasWidth}x{canvasHeight}, " +
+                            $"границы {(monitorCanvas is { } b ? $"{b.Width}x{b.Height}" : "?")}, " +
+                            $"рабочий стол {(desktopMode is { } d ? $"{d.Width}x{d.Height}" : "?")}; база записи " +
+                            $"{outputBase.Width}x{outputBase.Height} " +
+                            (outputReused ? "(закреплена в сеансе)" : "(закреплена сейчас)") +
+                            $", вертикаль в настройках {s.VerticalResolution}");
+        return new CaptureGeometry(canvasWidth, canvasHeight, outputBase);
+    }
+
+    private VideoProcessorNv12 ConfigureVideoProcessor(PipelineSession session, AppSettings s, IScreenCapture capture,
+                                                     CaptureGeometry geometry, GameCaptureTarget? sourceTarget)
+    {
+        var (canvasWidth, canvasHeight, outputBase) = geometry;
+        bool wantTenBit = VideoEncoder.SupportsTenBit(s.Codec) &&
+                          s.BitDepth is VideoBitDepth.Auto or VideoBitDepth.Ten;
+
+        session.GpuTimer = new Diagnostics.GpuStageTimer(capture.D3DDevice);
+
+        var processor = session.Processor = new VideoProcessorNv12(capture.D3DDevice, capture.D3DContext);
+        try
+        {
+            processor.Configure(canvasWidth, canvasHeight, s.VerticalResolution, s.Fps, wantTenBit,
+                                 outputBase);
+        }
+        catch (Exception ex) when (wantTenBit)
+        {
+            // Последняя страховка десяти бит. Всё, что можно было спросить у
+            // драйвера, мы спросили, но отказать он вправе и на любом другом
+            // шаге. Запись важнее глубины цвета, поэтому молча берём восемь бит
+            // вместо того, чтобы не включиться вовсе.
+            Log.Warn("Capture", $"Десять бит не настроились ({ex.Message}) — беру восемь");
+            processor.Configure(canvasWidth, canvasHeight, s.VerticalResolution, s.Fps,
+                                 preferTenBit: false, outputBase);
+        }
+
+        // Уменьшение — своим фильтром Ланцоша, а видеопроцессору остаётся только
+        // перевод цвета в том же размере (см. LanczosScaler).
+        session.Scaler = LanczosScaler.TryCreate(capture.D3DDevice, capture.D3DContext,
+                                          canvasWidth, canvasHeight, processor.OutWidth, processor.OutHeight);
+        if (session.Scaler is not null)
+        {
+            bool tenBit = processor.TenBit;
+            try
+            {
+                processor.Configure(session.Scaler.OutWidth, session.Scaler.OutHeight, session.Scaler.OutHeight, s.Fps, tenBit,
+                                     (session.Scaler.OutWidth, session.Scaler.OutHeight));
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("Capture", $"Видеопроцессор не принял уменьшенный кадр ({ex.Message}) — масштабирует он сам");
+                session.Scaler.Dispose();
+                session.Scaler = null;
+                processor.Configure(canvasWidth, canvasHeight, s.VerticalResolution, s.Fps, tenBit, outputBase);
+            }
+        }
+
+        session.FrameBroker = new GpuCaptureFrameBroker(
+            capture.D3DDevice,
+            capture.D3DContext,
+            canvasWidth,
+            canvasHeight,
+            separateCursor: _captureBackend is
+                CaptureBackend.DesktopDuplication or
+                CaptureBackend.MinecraftOpenGl,
+            session.Id,
+            targetRevision: sourceTarget?.Revision ?? 0,
+            hybridEpisode: _captureBackend == CaptureBackend.MinecraftOpenGl);
+        return processor;
+    }
+
+    private (bool ValidateHeader, byte[]? PreviousHeader) PrepareReplayRestart(
+        AppSettings s, VideoProcessorNv12 processor, bool preserveBuffers)
+    {
+        if (!preserveBuffers || _recordingOnly) return default;
+        bool compatible = _bufferCodec == s.Codec && _bufferWidth == processor.OutWidth &&
+                          _bufferHeight == processor.OutHeight && _bufferFps == s.Fps;
+        if (!compatible)
+        {
+            RescuePreviousFormat();
+            return default;
+        }
+        return _videoBuffer.TotalBytes > 0 ? (true, _bufferSequenceHeader) : default;
+    }
+
+    private VideoEncoder ConfigureVideoEncoder(PipelineSession session, AppSettings s, IScreenCapture capture,
+                                               VideoProcessorNv12 processor, CaptureGeometry geometry)
+    {
+        var (canvasWidth, canvasHeight, outputBase) = geometry;
+        long generation = session.Id;
+        var encoder = session.Encoder = new VideoEncoder();
+        // Неисправимая ошибка энкодера: захват ни при чём, поэтому вид сбоя
+        // DeviceLost — пересборка на том же захвате, энкодер будет уже MFT.
+        encoder.Failed += reason => OnCaptureFailed(new CaptureFailure(
+            CaptureFailureKind.DeviceLost,
+            new InvalidOperationException(reason),
+            $"энкодер: {reason}",
+            generation,
+            ActiveCaptureTarget()?.Revision ?? 0), generation);
+        encoder.BitrateMode = s.BitrateMode;
+        encoder.Initialize(capture.D3DDevice, processor.OutWidth, processor.OutHeight,
+                           s.Fps, s.BitrateBps, s.Codec, processor.TenBit);
+        session.EncoderAdapter = GpuInfo.ForEncoder(session.CaptureAdapter, encoder.DirectNvenc, encoder.MftAdapterLuid);
+
+        // Видеопроцессор согласился писать десять бит, а энкодер их не принял.
+        // Форматы обязаны совпадать, поэтому переводим процессор обратно на NV12.
+        // Случай редкий, но молча отдавать P010 в восьмибитный вход нельзя.
+        if (processor.TenBit && !encoder.TenBit)
+        {
+            Log.Info("Capture", "Возвращаю видеопроцессор на восемь бит вслед за энкодером");
+            if (session.Scaler is not null)
+                processor.Configure(session.Scaler.OutWidth, session.Scaler.OutHeight, session.Scaler.OutHeight, s.Fps,
+                                     preferTenBit: false, (session.Scaler.OutWidth, session.Scaler.OutHeight));
+            else
+                processor.Configure(canvasWidth, canvasHeight, s.VerticalResolution, s.Fps,
+                                     preferTenBit: false, outputBase);
+        }
+        return encoder;
+    }
+
+    private void ConnectEncodedFrames(PipelineSession session, AppSettings s, (int Width, int Height) dimensions,
+                                      VideoEncoder encoder, bool validateSequenceHeader, byte[]? previousSequenceHeader)
+    {
+        bool awaitingRestartKeyframe = validateSequenceHeader;
+        // Параметры старой части буфера: ниже поля переписываются под новый энкодер
+        var (previousCodec, previousWidth, previousHeight, previousFps) =
+            (_bufferCodec, _bufferWidth, _bufferHeight, _bufferFps);
+        var previousTracks = _trackModeAtRestart ?? _appliedConfig?.TrackMode ?? s.TrackMode;
+        if (!awaitingRestartKeyframe) _trackModeAtRestart = null;
+        _encodedStreamReady = !awaitingRestartKeyframe;
+        encoder.FrameEncoded += frame =>
+        {
+            // Пакет брошенного энкодера: после пересборки зависшая цепочка
+            // остаётся жить (см. AbandonWedgedPipeline) и может выдать кадр уже
+            // в новый повтор, подменив заголовок кодека. В буфер пишет только
+            // текущий энкодер.
+            if (!ReferenceEquals(_pipeline, session) || !ReferenceEquals(Volatile.Read(ref session.Encoder), encoder)) return;
+            // До первого keyframe нового MFT кадры не добавляем: их
+            // нельзя декодировать от старого GOP. На keyframe уже доступен
+            // sequence header и можно безопасно решить, сохранять ли хвост.
+            if (awaitingRestartKeyframe)
+            {
+                if (!frame.IsKeyframe) return;
+                byte[]? currentSequenceHeader = encoder.TryGetSequenceHeader();
+                lock (_rescueSync)
+                {
+                    if (!ReferenceEquals(_pipeline, session) || !ReferenceEquals(Volatile.Read(ref session.Encoder), encoder)) return;
+                    if (!EncodedStreamCompatibility.SameSequenceHeader(
+                            previousSequenceHeader, currentSequenceHeader))
+                    {
+                        // Склеить со старыми кадрами нельзя, но и стирать их незачем:
+                        // см. ReplayEngine.Rescue.cs
+                        Log.Warn("Engine", "Параметры новой сессии энкодера отличаются — " +
+                                           "старая часть повтора уходит в отдельный файл");
+                        RescueBufferBeforeFormatChange(previousSequenceHeader, previousCodec,
+                                                       previousWidth, previousHeight, previousFps, previousTracks);
+                    }
+                    _trackModeAtRestart = null;
+                    _bufferSequenceHeader = currentSequenceHeader;
+                    awaitingRestartKeyframe = false;
+                    _encodedStreamReady = true;
+                    if (!_recordingOnly) _videoBuffer.Add(frame);
+                }
+                return;
+            }
+            if (frame.IsKeyframe)
+            {
+                byte[]? currentSequenceHeader = encoder.TryGetSequenceHeader();
+                lock (_rescueSync)
+                {
+                    _bufferSequenceHeader = currentSequenceHeader;
+                }
+            }
+            if (!_recordingOnly) _videoBuffer.Add(frame);
+        };
+        _bufferCodec = s.Codec;
+        _bufferWidth = dimensions.Width;
+        _bufferHeight = dimensions.Height;
+        _bufferFps = s.Fps;
+    }
+
+    private void StartCaptureSource(PipelineSession session, IScreenCapture capture)
+    {
+        long generation = session.Id;
+        // Сначала подписываем полностью готовый конвейер и только потом запускаем
+        // источник: так не теряется единственный первый кадр статичного DDA-экрана.
+        _captureFrameHandler = frame => OnCapturedSurface(frame, generation);
+        _captureFailureHandler = failure => OnCaptureFailed(failure, generation);
+        capture.FrameArrived += _captureFrameHandler;
+        capture.Failed += _captureFailureHandler;
+        _pipelineOpen = true;
+        StartFrameWorker(generation);
+        capture.Start();
+        // Источник сам не оживёт после потери устройства — пересобираем конвейер.
+        // Для WGC это единственный путь: там кадры приходят в колбэк WinRT, из
+        // которого исключение не выпустить, не уронив процесс.
+        _pipelineStartedAt = DateTimeOffset.UtcNow;
+    }
+
+    private void StartLiveAudio(AppSettings s, bool preserveBuffers)
+    {
+        ApplyLiveAudioSettings(s);
+        if (!preserveBuffers && (s.CaptureGameAudio || s.CaptureMicrophone))
+        {
+            _audio.Start(s.CaptureGameAudio, s.CaptureMicrophone, s.RenderDeviceId, s.CaptureDeviceId, s.GameAudioProcess, s.TrackMode == AudioTrackMode.Mixed);
+            if (!_recordingOnly) _audioBuffer.NoteSourceChange(_audio.StartedAtTicks);
         }
     }
 
@@ -977,12 +1049,9 @@ public sealed partial class ReplayEngine : IDisposable
             {
                 long timestamp = overlays.TimestampFor(current.Timestamp);
                 if (timestamp <= token.LastConvertedTicks) return;
-                // Очередь энкодера забита — кадр всё равно вытеснит другой такой же.
-                // Тратить на него видеокарту, которая и так не справляется, незачем:
-                // см. VideoEncoder.InputQueueSaturated.
-                if (pipeline.Encoder is { } saturatedCheck && saturatedCheck.InputQueueSaturated)
+                if (pipeline.Encoder is { } saturatedCheck && saturatedCheck.ShouldDeferConversion)
                 {
-                    Interlocked.Increment(ref saturatedCheck.FramesSkippedBeforeConvert);
+                    saturatedCheck.NoteSaturatedInput(current.Timestamp);
                     return;
                 }
 
@@ -1128,7 +1197,11 @@ public sealed partial class ReplayEngine : IDisposable
     internal void ReconfigureNvencForTest(int multipass, bool aq) => _pipeline.Encoder?.RequestReconfigureForTest(multipass, aq);
 
     /// <summary>Push-to-talk зажата или отпущена в момент <paramref name="ticks"/> (QPC, 100 нс).</summary>
-    public void SetPushToTalk(bool held, long ticks) => _audio.PushToTalk.Set(held, ticks);
+    public void SetPushToTalk(bool held, long ticks)
+    {
+        if (held && _settings.Current.InvalidPushToTalk) return;
+        _audio.PushToTalk.Set(held, ticks);
+    }
 
     public void StopReplay()
     {
@@ -1137,12 +1210,9 @@ public sealed partial class ReplayEngine : IDisposable
             if (!_recordingOnly && _state != EngineState.Stopped &&
                 (_recorder is not null || _continuousRecordingRequested))
             {
-                _recordingOnly = true;
-                // Запись без повтора держит буфер на диске, а не в памяти
-                try { ApplyBufferSize(PipelineConfig.From(_settings.Current)); }
-                catch (Exception ex) { Log.Warn("Engine", $"Буфер не перенесён на диск: {ex.Message}"); }
+                DisableReplayDuringRecording();
                 Log.Info("Engine", "Повтор выключен, запись в файл продолжается");
-                StateChanged?.Invoke(_state);
+                ReportState(_state);
                 return;
             }
         }
@@ -1152,18 +1222,21 @@ public sealed partial class ReplayEngine : IDisposable
     public void Stop()
     {
         _stopRequested = true;
+        Volatile.Read(ref _recorder)?.LimitVideoThrough(_pipeline.Encoder?.LastQueuedPts ?? long.MinValue, NowTicks());
         CancelCaptureRecovery();
+        Task[] pending;
         lock (_lifecycle)
         {
+            _requiresRestart = false;
             _continuousRecordingRequested = false;
             _recordingOnly = false;
             // Выключил человек — системной паузе тут больше нечего держать.
             ForgetSystemSuspend();
             StopLocked();
-            _outputLock.Reset();
+            ExpireRescued(force: true);
+            pending = PendingWritesLocked();
         }
-        // Повтор выключен: часть до сбоя уже не сохранить из него
-        ExpireRescued(force: true);
+        WaitForPendingWrites(pending);
     }
 
     /// <summary>
@@ -1224,7 +1297,7 @@ public sealed partial class ReplayEngine : IDisposable
         // конвейера, и этого достаточно.
         _settings.Update(x => x.BitDepth = VideoBitDepth.Eight, "stats");
         Log.Warn("Engine", "MP4 не принял десятибитный поток — запись переведена на восемь бит");
-        Warning?.Invoke(Loc.Text("Windows не собрала MP4 из десятибитной записи. " +
+        ReportWarning(Loc.Text("Windows не собрала MP4 из десятибитной записи. " +
                         "Глубина цвета переключена на восемь бит, следующие клипы сохранятся.", "Windows could not create an MP4 from the 10-bit recording. Aura switched to 8-bit for future clips."));
     }
 
@@ -1428,7 +1501,7 @@ public sealed partial class ReplayEngine : IDisposable
             catch (Exception ex)
             {
                 Log.Error("Engine", ex);
-                Warning?.Invoke((Loc.English ? $"Could not resume recording: {ex.Message}" : $"Не удалось возобновить запись после события «{reason}»: {ex.Message}"));
+                ReportWarning((Loc.English ? $"Could not resume recording: {ex.Message}" : $"Не удалось возобновить запись после события «{reason}»: {ex.Message}"));
             }
         }
     }
@@ -1497,7 +1570,7 @@ public sealed partial class ReplayEngine : IDisposable
                         catch (Exception ex)
                         {
                             Log.Error("Engine", ex);
-                            Warning?.Invoke((Loc.English ? $"Could not resume recording: {ex.Message}" : $"Не удалось возобновить запись после события «{reason}»: {ex.Message}"));
+                            ReportWarning((Loc.English ? $"Could not resume recording: {ex.Message}" : $"Не удалось возобновить запись после события «{reason}»: {ex.Message}"));
                         }
                         return;
                     }
@@ -1585,6 +1658,26 @@ public sealed partial class ReplayEngine : IDisposable
 
     private void StopLocked(PipelineStopIntent intent = PipelineStopIntent.UserStop)
     {
+        ApplyStopIntent(intent);
+        if (intent == PipelineStopIntent.UserStop && _recorder is { } recording) DrainRecording(recording);
+        var actions = PipelineRestartPolicy.For(intent, continuousRecordingActive: _recorder is not null,
+            formatCompatible: true);
+        long generation = Interlocked.Increment(ref _captureGeneration);
+        StopPipelineTimers();
+        PipelineDrain drain = StopCaptureAndEncoder();
+        try
+        {
+            StopRecordingAndAudio(intent, drain);
+        }
+        finally
+        {
+            ReleaseStoppedPipeline(intent, drain);
+            CompletePipelineStop(intent, actions, generation);
+        }
+    }
+
+    private void ApplyStopIntent(PipelineStopIntent intent)
+    {
         if (intent is PipelineStopIntent.UserStop or PipelineStopIntent.CaptureBlocked)
         {
             _continuousRecordingRequested = false;
@@ -1595,120 +1688,117 @@ public sealed partial class ReplayEngine : IDisposable
         }
         if (intent == PipelineStopIntent.UserStop)
         {
+            // Сюда входят также Toggle и завершение записи без повтора.
+            // При смене источника внутри одной записи сохраняем прежний холст.
+            _outputLock.Reset();
             Interlocked.Exchange(ref _captureBlockRequested, 0);
             Interlocked.Exchange(ref _captureBlockedNotified, 0);
             _captureBlockedReason = null;
         }
-        bool wedged = false;
-        var restartActions = PipelineRestartPolicy.For(
-            intent, continuousRecordingActive: _recorder is not null, formatCompatible: true);
-        Interlocked.Increment(ref _captureGeneration); // все колбэки старого источника больше не действуют
-        // Дожидаемся уже начатых колбэков ДО финальной сводки: обычный Dispose
-        // возвращается сразу, и вотчдог или таймер статистики могли работать параллельно сносу.
+    }
+
+    private void StopPipelineTimers()
+    {
         StopTimer(ref _gameTimer);
         StopTimer(ref _watchdog);
         StopTimer(ref _probeTimer);
-        FinishPerformanceProbe();
         StopTimer(ref _statsTimer);
+        try { FinishPerformanceProbe(); }
+        catch (Exception ex) { Log.Warn("Performance", $"Завершение замеров: {ex.Message}"); }
         DumpStats("на выключении");
-        // Итог работы энкодера: главное — сколько картинка стояла
         if (_pipeline.Encoder is { } finishing)
-            try { Log.Info("Engine", finishing.HealthReport()); } catch { }
+        {
+            try { Log.Info("Engine", finishing.HealthReport()); }
+            catch (Exception ex) { Log.Warn("Engine", $"Последнее состояние энкодера недоступно: {ex.Message}"); }
+        }
+    }
 
-        // Сохранение работает с буферами и клипом в арене — снести всё это под ним
-        // означает потерять клип, который пользователю уже показали как сохранённый.
-        WaitForPendingWrites();
+    private readonly record struct PipelineDrain(bool SafeToRelease, Task? PendingCaptureStop = null);
 
-        // Гасим ворота и отписываемся: с этого момента новые кадры в конвейер не идут
+    // Контекст захвата нужен пейсеру, а видеопроцессор нужен обработчику кадра.
+    // Сначала запрещаем новые кадры, затем ждём все три потока, только затем уничтожаем устройство.
+    private PipelineDrain StopCaptureAndEncoder()
+    {
         _pipelineOpen = false;
         _encodedStreamReady = false;
-        if (_pipeline.Capture is not null)
+        Task? pending = null;
+        bool captureStopped = true;
+        if (_pipeline.Capture is { } capture)
         {
-            if (_captureFrameHandler is not null)
-                _pipeline.Capture.FrameArrived -= _captureFrameHandler;
-            if (_captureFailureHandler is not null)
-                _pipeline.Capture.Failed -= _captureFailureHandler;
-            // Останавливаем поток захвата, но УСТРОЙСТВО НЕ ТРОГАЕМ: им ещё
-            // пользуется пейсер энкодера, см. порядок разрушения ниже
-            wedged = !StopCaptureBounded(_pipeline.Capture, CaptureDiagnosticContext());
+            if (_captureFrameHandler is not null) capture.FrameArrived -= _captureFrameHandler;
+            if (_captureFailureHandler is not null) capture.Failed -= _captureFailureHandler;
+            captureStopped = StopCaptureBounded(capture, CaptureDiagnosticContext(), out pending);
         }
         _captureFrameHandler = null;
         _captureFailureHandler = null;
-        // Обработчик кадров, не вышедший за таймаут, всё ещё может сидеть внутри
-        // Convert или SubmitFrame. Таймаут не разрешение освобождать то, чем он
-        // пользуется: такой конвейер бросаем целиком, как и при зависшем захвате.
         bool workerStopped = StopFrameWorker();
         bool framesDrained = DrainFramesInFlight();
-        if (!workerStopped || !framesDrained) wedged = true;
-
-        // Keep the recorder subscribed until delayed encoder output has arrived.
-        if (!wedged && _pipeline.Encoder is { } encoder)
+        if (!captureStopped || !workerStopped || !framesDrained)
         {
-            encoder.Dispose();
-            wedged = encoder.ResourcesAbandoned;
-            if (!wedged) _pipeline.Encoder = null;
+            _pipeline.Encoder?.StopAbandonedWork();
+            return new(false, workerStopped && framesDrained ? pending : null);
         }
 
-        // Файл записи закрываем ДО сноса конвейера и дожидаемся конца: иначе выход
-        // из приложения обрывает финализацию и MP4 остаётся без moov — «сохранено,
-        // а записи нет».
-        // Пересборка конвейера запись не прерывает: она отцепляется от старого
-        // энкодера и продолжит тот же файл с новым (ReattachRecorderLocked).
-        if (_recorder is not null)
+        // Подписка рекордера живёт до последнего отложенного пакета кодировщика.
+        if (_pipeline.Encoder is { } encoder)
         {
-            if (intent == PipelineStopIntent.CaptureRestart && _continuousRecordingRequested)
-                DetachRecorderLocked();
-            else
-                StopRecordingLocked(wait: true);
+            try { encoder.Dispose(); }
+            catch (Exception ex)
+            {
+                Log.Error("Engine", $"Остановка энкодера не подтверждена: {ex}");
+                encoder.StopAbandonedWork();
+                return new(false);
+            }
+            if (encoder.ResourcesAbandoned) return new(false);
+            _pipeline.Encoder = null;
         }
+        return new(true);
+    }
+
+    private void StopRecordingAndAudio(PipelineStopIntent intent, PipelineDrain drain)
+    {
+        // При зависшем энкодере ни ждать его выход, ни принимать поздние пакеты уже нельзя.
+        bool continuing = intent == PipelineStopIntent.CaptureRestart && _continuousRecordingRequested;
+        if (intent != PipelineStopIntent.UserStop && !_recordingOnly && _videoBuffer.TotalBytes > 0)
+        {
+            lock (_rescueSync) _trackModeAtRestart ??= _appliedConfig?.TrackMode ?? _settings.Current.TrackMode;
+        }
+        if (_recorder is not null && (continuing || !drain.SafeToRelease)) DetachRecorderLocked();
+        if (_recorder is not null && !continuing) StopRecordingLocked(wait: false);
+        if (_savePreviousFormatOnStop) RescuePreviousFormat();
         if (intent == PipelineStopIntent.CaptureBlocked) SnapshotAudioFormatsBeforeStop();
         else if (intent == PipelineStopIntent.UserStop) _audioFormatsAfterStop = null;
-        if (intent is PipelineStopIntent.UserStop or PipelineStopIntent.CaptureBlocked) _audio.Stop();
+        // The writer owns its packets. Flush delayed AAC before detaching the mixer,
+        // but never make a new video format wait for the previous file's disk I/O.
+        if (intent is PipelineStopIntent.UserStop or PipelineStopIntent.CaptureBlocked) _audio.FinishInput();
+    }
 
-        // ПОРЯДОК ВАЖЕН, и требований тут ДВА, встречных.
-        //
-        // 1. Поток захвата не должен работать, когда освобождают видеопроцессор и
-        //    текстуры пула: он ими пользуется прямо в кадре. Поэтому выше стоит
-        //    _pipeline.Capture.Stop() — он дожидается своего потока (DDA джойнит его, WGC
-        //    ждёт завершения колбэков).
-        //
-        // 2. Поток пейсера внутри энкодера держит КОНТЕКСТ, взятый у захвата
-        //    (VideoEncoder._context), и дублирует им кадры для постоянного fps.
-        //    Значит устройство захвата нельзя освобождать, пока энкодер жив:
-        //    Dispose энкодера джойнит пейсер, и только после этого контекст
-        //    становится никому не нужен.
-        //
-        // Отсюда порядок: остановить захват → энкодер → видеопроцессор → и лишь
-        // теперь уничтожить устройство захвата. Освобождение устройства первым
-        // роняло процесс в CopyResource с NullReferenceException: обёртка Vortice
-        // оставалась живой, а нативный указатель внутри неё уже обнулён.
-        if (wedged)
-        {
-            // Видеокарта не отвечает на этом устройстве: любое освобождение его
-            // объектов повисло бы так же. Бросаем конвейер целиком, новый поднимется
-            // на новом устройстве. В терминальной блокировке новый уже не поднимется
-            // в этом процессе — брошенную сессию всё равно сохраняем целиком, чтобы
-            // не освобождать объекты под живым потоком (см. AbandonedPipelines).
-            AbandonWedgedPipeline(stopWhenLimitReached: intent != PipelineStopIntent.CaptureBlocked);
-        }
-        else
-        {
-            _pipeline.DisposeOrdered();
-            // Снимок мог разово снять кадр на устройстве захвата: staging-текстура
-            // ScreenshotService держит устройство живым сама по себе, и без сброса
-            // старое устройство вместе с видеопамятью оставалось бы занятым до конца
-            // процесса. Освобождаем её после конвейера: тот же замок StagingSync, что
-            // и у чтения, не даёт снести текстуру под идущим Map.
-            Capture.ScreenshotService.ReleaseStaging();
-        }
+    private void ReleaseStoppedPipeline(PipelineStopIntent intent, PipelineDrain drain)
+    {
         lock (_captureTargetSync) _activeCaptureTarget = null;
+        if (!drain.SafeToRelease)
+        {
+            // Отложенное освобождение разрешено лишь после подтверждённой остановки всех клиентов устройства.
+            var old = _pipeline;
+            AbandonWedgedPipeline(stopWhenLimitReached: intent != PipelineStopIntent.CaptureBlocked);
+            if (drain.PendingCaptureStop is { } stop) _ = AbandonedPipelines.RetireAfterCaptureStop(old, stop);
+            return;
+        }
 
+        _pipeline.DisposeOrdered();
+        // Обе staging-текстуры отдельно держат устройство. Их замки исключают одновременный Map.
+        Capture.ScreenshotService.ReleaseStaging();
+        Capture.PreviewReadback.Release();
+    }
+
+    private void CompletePipelineStop(PipelineStopIntent intent, PipelineRestartActions actions, long generation)
+    {
         // Выключили совсем — арену отдаём системе целиком. Пересборка захвата с
         // несовместимым форматом — чистим, сохраняя ёмкость: следующий старт
         // конвейера продолжит писать в неё без нового выделения.
         if (intent == PipelineStopIntent.UserStop) _videoBuffer.Release();
-        else if (!restartActions.KeepReplayBuffer) _videoBuffer.Clear();
-        if (!restartActions.KeepAudioBuffer) _audioBuffer.Release();
+        else if (!actions.KeepReplayBuffer) _videoBuffer.Clear();
+        if (!actions.KeepAudioBuffer) ReleaseReplayAudioOnStop();
         System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.Interactive;
         SetState(intent switch
         {
@@ -1716,6 +1806,7 @@ public sealed partial class ReplayEngine : IDisposable
             PipelineStopIntent.CaptureBlocked => EngineState.CaptureBlocked,
             _ => EngineState.Recovering
         });
+        if (intent != PipelineStopIntent.UserStop) ScheduleHistoryExpiry();
         Log.Info("Engine", intent switch
         {
             PipelineStopIntent.UserStop => "Instant Replay выключен",
@@ -1730,22 +1821,36 @@ public sealed partial class ReplayEngine : IDisposable
             Log.Info("Encoder", $"NVENC за сеанс повтора: {NvencStats.Take().Since(replayStart)}");
             _replayNvencStats = null;
         }
-        if (intent == PipelineStopIntent.UserStop) ReleaseMemory();
+        if (intent == PipelineStopIntent.UserStop) ReleaseMemoryAfterStop(generation);
     }
 
     /// <summary>
-    /// Остановить захват, но не ждать дольше трёх секунд. false — остановка
+    /// Остановить захват с ограниченным сроком ожидания. false — остановка
     /// повисла: поток захвата стоит внутри видеокарты (так бывает, когда драйвер
     /// заблокировал очередь устройства), и WGC ждёт его при отписке без
     /// ограничения. Раньше в этот момент вставал весь снос конвейера под замком
     /// жизненного цикла, а с ним и приложение.
     /// </summary>
-    private static bool StopCaptureBounded(IScreenCapture capture, string? extraContext = null)
+    private static bool StopCaptureBounded(IScreenCapture capture, string? extraContext, out Task? pending)
     {
-        var stop = Task.Run(capture.Stop);
+        pending = null;
+        var stop = Task.Run(async () =>
+        {
+            capture.Stop();
+            // Источник мог раньше общего срока вернуть управление по своему
+            // внутреннему тайм-ауту. За пределами срока это же подтверждение
+            // позволит безопасно разобрать старый конвейер в фоне.
+            if (capture.PendingStop is { } remaining)
+            {
+                await remaining.ConfigureAwait(false);
+                // После истечения собственного срока DDA/WGC сохраняют
+                // дупликацию или пул. Их закрытие тоже ограничено общим сроком.
+                capture.Stop();
+            }
+        });
         try
         {
-            if (stop.Wait(TimeSpan.FromSeconds(6)))
+            if (stop.Wait(CaptureHostPolicy.StopTimeoutMs))
             {
                 if (capture.StopCompleted) return true;
                 LogCaptureStopFailure(capture, "поток не завершился, но Stop вернулся", extraContext);
@@ -1757,7 +1862,8 @@ public sealed partial class ReplayEngine : IDisposable
             Log.Error("Engine", $"Ошибка остановки захвата: {ex.GetBaseException().Message}");
             return false;
         }
-        LogCaptureStopFailure(capture, "остановка не уложилась в 6 секунд", extraContext);
+        pending = stop;
+        LogCaptureStopFailure(capture, $"остановка не уложилась в {CaptureHostPolicy.StopTimeoutMs} мс", extraContext);
         return false;
     }
 
@@ -1822,7 +1928,7 @@ public sealed partial class ReplayEngine : IDisposable
     private void AbandonWedgedPipeline(bool stopWhenLimitReached = true)
     {
         var session = _pipeline;
-        session.Encoder?.AbortHost("конвейер брошен", countFailure: false);
+        session.Encoder?.StopAbandonedWork();
         _pipeline = new PipelineSession(0);
         if (session.IsEmpty) return;
         if (AbandonedPipelines.Add(session) >= AbandonedPipelines.Limit)
@@ -1837,7 +1943,7 @@ public sealed partial class ReplayEngine : IDisposable
             _ = Task.Run(() =>
             {
                 try { Stop(); } catch (Exception ex) { Log.Error("Engine", ex); }
-                Warning?.Invoke(Loc.Text("Запись остановлена: видеокарта несколько раз не отпустила захват. Перезапустите Aura.", "Recording stopped because the GPU repeatedly failed to release capture. Restart Aura."));
+                ReportWarning(Loc.Text("Запись остановлена: видеокарта несколько раз не отпустила захват. Перезапустите Aura.", "Recording stopped because the GPU repeatedly failed to release capture. Restart Aura."));
             });
         }
     }
@@ -1853,8 +1959,8 @@ public sealed partial class ReplayEngine : IDisposable
         if (t is null) return;
         timer = null;
 
-        using var done = new ManualResetEvent(false);
-        if (t.Dispose(done)) done.WaitOne(TimeSpan.FromSeconds(5));
+        if (!t.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(5)))
+            Log.Warn("Engine", "Таймер не завершил обратный вызов за 5 секунд");
     }
 
     /// <summary>
@@ -1875,24 +1981,25 @@ public sealed partial class ReplayEngine : IDisposable
         return false;
     }
 
-    /// <summary>
-    /// Дождаться фонового сохранения повтора. Вызов из самого сохраняющего потока
-    /// (например, через обработчик изменения настроек) не ждёт сам себя.
-    /// </summary>
-    private void WaitForPendingWrites()
+    // Take a snapshot before releasing _lifecycle. A new session's writes are
+    // independent. A publication callback must never wait for its own queue.
+    private Task[] PendingWritesLocked()
     {
+        if (ReferenceEquals(_saveWorker, this)) return [];
         var pending = new List<Task>();
-        if (_saveTask is { IsCompleted: false } replay &&
-            !ReferenceEquals(_saveWorker, this))
-            pending.Add(replay);
+        if (_saveTask is { IsCompleted: false } replay) pending.Add(replay);
         lock (_writerTasksSync)
             pending.AddRange(_writerTasks.Where(t => !t.IsCompleted && t.Id != Task.CurrentId));
-        if (pending.Count == 0) return;
+        return [.. pending];
+    }
 
-        Log.Info("Engine", $"Останов ждёт фоновые записи: {pending.Count}");
+    private static void WaitForPendingWrites(Task[] pending)
+    {
+        if (pending.Length == 0) return;
+        Log.Info("Engine", $"Останов ждёт фоновые записи: {pending.Length}");
         try
         {
-            if (!Task.WaitAll([.. pending], TimeSpan.FromMinutes(2)))
+            if (!Task.WaitAll(pending, TimeSpan.FromMinutes(2)))
                 Log.Warn("Engine", "Фоновые записи не закончились за 2 минуты — продолжаю останов");
         }
         catch (AggregateException ex)
@@ -1924,10 +2031,19 @@ public sealed partial class ReplayEngine : IDisposable
         }
     }
 
+    // Наблюдатели UI и плагинов не участвуют в транзакции записи. Исключение одного
+    // не меняет результат операции и не лишает остальных уведомления о завершении.
+    private static void NotifyObservers<T>(T? observers, Action<T> invoke,
+        [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(observers))] string? name = null)
+        where T : Delegate => Observers.Notify("Engine", observers, invoke, name);
+
+    private void ReportWarning(string message) => NotifyObservers(Warning, send => send(message));
+    private void ReportState(EngineState state) => NotifyObservers(StateChanged, send => send(state));
+
     private void SetState(EngineState st)
     {
         lock (_stateSync) _state = st;
-        StateChanged?.Invoke(st);
+        ReportState(st);
     }
 
     /// <summary>
@@ -1944,11 +2060,13 @@ public sealed partial class ReplayEngine : IDisposable
             next = _pipelineOpen ? EngineState.Running : EngineState.Stopped;
             _state = next;
         }
-        StateChanged?.Invoke(next);
+        ReportState(next);
     }
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _settings.Changed -= OnSettingsChanged;
         Stop();
         // PDH-запросы диагностики живут столько же, сколько движок: закрываем их
         // здесь, иначе дескрипторы объектов ядра висят до конца процесса.

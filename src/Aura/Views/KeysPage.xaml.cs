@@ -14,6 +14,8 @@ namespace Aura.Views;
 public partial class KeysPage : PageBase
 {
     private Button? _capturing;
+    private readonly System.Windows.Threading.DispatcherTimer _captureTimeout = new()
+        { Interval = TimeSpan.FromSeconds(12) };
 
     public override string Title => Loc.Text("Клавиши", "Hotkeys");
 
@@ -24,13 +26,17 @@ public partial class KeysPage : PageBase
         InitializeComponent();
         AddTips(Aside, "keys");
         HideAsideWhenNarrow(AsideCol, Aside);
-        Loaded += (_, _) => Build();
+        Unloaded += (_, _) => CancelCapture();
+        _captureTimeout.Tick += (_, _) => CancelCapture();
     }
 
     public override void OnShown() => Build();
+    public override void OnHidden() => CancelCapture();
+    public override void OnLanguageChanged() { if (IsPageActive) Build(); }
 
     private void Build()
     {
+        CancelCapture();
         Rows.Children.Clear();
         Rows2.Children.Clear();
         var settings = Services.Settings.Current;
@@ -53,17 +59,31 @@ public partial class KeysPage : PageBase
             };
             field.Click += Field_Click;
             field.PreviewKeyDown += Field_KeyDown;
+            field.PreviewKeyUp += (sender, args) =>
+            {
+                if ((args.Key == Key.System ? args.SystemKey : args.Key) == Key.PrintScreen)
+                    Field_KeyDown(sender, args);
+            };
             field.PreviewMouseDown += Field_MouseDown;
             field.LostFocus += (_, _) => StopCapture(field, binding.Combo);
+            field.LostKeyboardFocus += (_, _) => StopCapture(field, binding.Combo);
             row.Children.Add(field);
 
-            if (duplicates.ContainsKey(binding.Action))
+            if (duplicates.ContainsKey(binding.Action) ||
+                (binding.Combo.Length > 0 && !HotkeyParser.TryParse(binding.Combo, out _)) ||
+                (binding.Action == HotkeyAction.PushToTalk && settings.InvalidPushToTalk))
                 field.BorderBrush = (System.Windows.Media.Brush)FindResource("RecBrush");
 
             target.Children.Add(row);
         }
 
-        if (duplicates.Count > 0)
+        if (settings.InvalidPushToTalk)
+        {
+            ConflictText.Text = Loc.Text("Клавиша микрофона не распознана. Микрофон выключен до переназначения.",
+                "Push to talk is invalid. The microphone stays muted until you change the shortcut.");
+            ConflictBar.Visibility = Visibility.Visible;
+        }
+        else if (duplicates.Count > 0)
         {
             ConflictText.Text = Loc.Text("Одно сочетание назначено на несколько действий: ", "Multiple actions use the same shortcut · ") +
                 string.Join(", ", duplicates.Values.Distinct()) + Loc.Text(". Сработает только одно из них.", ". Only one will run.");
@@ -142,7 +162,10 @@ public partial class KeysPage : PageBase
     private void Field_Click(object sender, RoutedEventArgs e)
     {
         var field = (Button)sender;
+        CancelCapture();
         _capturing = field;
+        Services.Hotkeys.Suspended = true;
+        _captureTimeout.Start();
         field.Content = new TextBlock
         {
             Text = Loc.Text("Жми клавишу или кнопку мыши, Esc снимает", "Press a key or mouse button. Esc clears the shortcut."),
@@ -150,7 +173,7 @@ public partial class KeysPage : PageBase
             Foreground = (System.Windows.Media.Brush)FindResource("AccentTxBrush")
         };
         field.BorderBrush = (System.Windows.Media.Brush)FindResource("AccentBrush");
-        field.Focus();
+        if (!field.Focus()) CancelCapture();
     }
 
     private void Field_KeyDown(object sender, KeyEventArgs e)
@@ -165,9 +188,7 @@ public partial class KeysPage : PageBase
         // Escape снимает сочетание совсем: действие останется только в окне и трее
         if (key == Key.Escape)
         {
-            Save((HotkeyAction)field.Tag, "");
-            _capturing = null;
-            Build();
+            Assign(field, "");
             return;
         }
 
@@ -214,8 +235,17 @@ public partial class KeysPage : PageBase
         string combo = string.Join("+", parts);
         if (HotkeyParser.Normalize(combo).Length == 0) return;
 
-        Save((HotkeyAction)field.Tag, combo);
-        _capturing = null;
+        Assign(field, combo);
+    }
+
+    private void Assign(Button field, string combo)
+    {
+        var action = (HotkeyAction)field.Tag;
+        CancelCapture();
+        var change = HotkeyConflicts.PrepareAssignment(Services.Settings.Current, action, combo,
+            warning => Dialogs.Ask(Loc.Text("Изменить сочетание?", "Change shortcut?"), warning,
+                                   Loc.Text("Изменить", "Change")));
+        if (change is not null) Services.Settings.Update(change, "hotkeys");
         Build();
     }
 
@@ -227,6 +257,9 @@ public partial class KeysPage : PageBase
         Key.Space => "Space",
         Key.Enter => "Enter",
         Key.Tab => "Tab",
+        Key.PrintScreen => "PrintScreen",
+        Key.Back => "Backspace",
+        Key.Pause => "Pause",
         Key.Insert => "Insert",
         Key.Delete => "Delete",
         Key.Home => "Home",
@@ -254,44 +287,17 @@ public partial class KeysPage : PageBase
     {
         if (!ReferenceEquals(_capturing, field)) return;
         _capturing = null;
+        _captureTimeout.Stop();
+        Services.Hotkeys.Suspended = false;
         field.Content = Caps(combo);
         field.BorderBrush = System.Windows.Media.Brushes.Transparent;
     }
 
-    private static string Current(HotkeyAction action)
+    private void CancelCapture()
     {
-        var s = Services.Settings.Current;
-        return action switch
-        {
-            HotkeyAction.SaveReplay => s.HotkeySaveReplay,
-            HotkeyAction.SaveLast30 => s.HotkeySaveLast30,
-            HotkeyAction.ToggleInstantReplay => s.HotkeyToggleInstantReplay,
-            HotkeyAction.StartRecording => s.HotkeyStartRecording,
-            HotkeyAction.StopRecording => s.HotkeyStopRecording,
-            HotkeyAction.Screenshot => s.HotkeyScreenshot,
-            HotkeyAction.ScreenshotRegion => s.HotkeyScreenshotRegion,
-            HotkeyAction.PushToTalk => s.HotkeyPushToTalk,
-            _ => s.HotkeyOpenFolder
-        };
-    }
-
-    private static void Save(HotkeyAction action, string combo)
-    {
-        Services.Settings.Update(s =>
-        {
-            switch (action)
-            {
-                case HotkeyAction.SaveReplay: s.HotkeySaveReplay = combo; break;
-                case HotkeyAction.SaveLast30: s.HotkeySaveLast30 = combo; break;
-                case HotkeyAction.ToggleInstantReplay: s.HotkeyToggleInstantReplay = combo; break;
-                case HotkeyAction.StartRecording: s.HotkeyStartRecording = combo; break;
-                case HotkeyAction.StopRecording: s.HotkeyStopRecording = combo; break;
-                case HotkeyAction.Screenshot: s.HotkeyScreenshot = combo; break;
-                case HotkeyAction.ScreenshotRegion: s.HotkeyScreenshotRegion = combo; break;
-                case HotkeyAction.OpenFolder: s.HotkeyOpenFolder = combo; break;
-                case HotkeyAction.PushToTalk: s.HotkeyPushToTalk = combo; break;
-            }
-        }, "hotkeys");
+        if (_capturing is not { } field) return;
+        var binding = HotkeyConflicts.Bindings(Services.Settings.Current).First(b => b.Action == (HotkeyAction)field.Tag);
+        StopCapture(field, binding.Combo);
     }
 
     private void Reset_Click(object sender, RoutedEventArgs e)

@@ -107,7 +107,9 @@
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                                 <TextBlock Text="{l:Tr 'Какие программы', 'Apps to record'}" Style="{StaticResource RowLabel}"/>
                                 <TextBlock x:Name="GameProcessSub" Style="{StaticResource RowSub}" TextWrapping="Wrap"
-                                           Text="{l:Tr 'Пока программа не запущена, её звук не пишется', 'Only running apps can be recorded'}"/>
+                                           Text="{l:Tr 'Все запущенные экземпляры. Дочерние процессы учитываются один раз', 'All running instances. Child processes are included once'}"/>
+                                <TextBlock x:Name="GameProcessLive" Style="{StaticResource RowSub}"
+                                           TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
                             </StackPanel>
                             <StackPanel Orientation="Horizontal">
                                 <Grid>
@@ -155,6 +157,10 @@
                         <c:AdaptiveRow x:Name="MicDeviceRow" Margin="32,4,16,12">
                             <TextBlock Text="{l:Tr 'Какой микрофон писать', 'Microphone to record'}" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
                             <ComboBox x:Name="CaptureDevice" MinWidth="260" SelectionChanged="AudioSelection_Changed"/>
+                        </c:AdaptiveRow>
+                        <c:AdaptiveRow x:Name="MicChannelRow" Margin="32,4,16,12">
+                            <TextBlock Text="{l:Tr 'Канал микрофона', 'Microphone channel'}" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="MicChannel" MinWidth="160" MaxDropDownHeight="260" SelectionChanged="AudioSelection_Changed"/>
                         </c:AdaptiveRow>
                     </StackPanel>
                 </Border>

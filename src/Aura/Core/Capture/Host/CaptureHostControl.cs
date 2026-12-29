@@ -1,6 +1,7 @@
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Text;
+using Aura.Core.Logging;
 
 namespace Aura.Core.Capture.Host;
 
@@ -29,8 +30,13 @@ internal sealed unsafe class CaptureHostControl : IDisposable
 
     public byte* Pointer => _base;
 
-    public int ReadInt(int offset) => *(int*)(_base + offset);
-    public long ReadLong(int offset) => *(long*)(_base + offset);
+    public int ReadInt(int offset) => Volatile.Read(ref *(int*)(_base + offset));
+    public long ReadLong(int offset) => Volatile.Read(ref *(long*)(_base + offset));
+
+    public bool TryTransition(CaptureHostState expected, CaptureHostState next) =>
+        Interlocked.CompareExchange(ref *(int*)(_base + CaptureHostProtocol.OffState),
+            (int)next, (int)expected) == (int)expected;
+
     public void WriteInt(int offset, int value)
     {
         *(int*)(_base + offset) = value;
@@ -96,7 +102,8 @@ internal sealed unsafe class CaptureHostControl : IDisposable
     {
         if (_hasPointer)
         {
-            try { _view.SafeMemoryMappedViewHandle.ReleasePointer(); } catch { }
+            try { _view.SafeMemoryMappedViewHandle.ReleasePointer(); }
+            catch (Exception ex) { Log.Error("CaptureHost", $"Ошибка возврата указателя управляющего блока: {ex}"); }
             _hasPointer = false;
             _base = null;
         }
@@ -127,7 +134,13 @@ internal static class CaptureHostNative
         uint options);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool CloseHandle(IntPtr handle);
+    private static extern bool CloseHandle(IntPtr handle);
+
+    internal static void CloseSharedHandle(nint handle)
+    {
+        if (handle != 0 && !CloseHandle(handle))
+            Log.Warn("CaptureHost", $"Не закрыт дескриптор общей текстуры или fence, код {Marshal.GetLastWin32Error()}");
+    }
 
     [DllImport("kernel32.dll")]
     public static extern IntPtr GetCurrentProcess();

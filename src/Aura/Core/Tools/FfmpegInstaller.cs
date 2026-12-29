@@ -128,8 +128,8 @@ public static class FfmpegInstaller
         }
         finally
         {
-            try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
-            try { if (File.Exists(tempExe)) File.Delete(tempExe); } catch { }
+            VideoAssembly.DeleteTemporary(tempZip);
+            VideoAssembly.DeleteTemporary(tempExe);
         }
     }
 

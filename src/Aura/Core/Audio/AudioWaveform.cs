@@ -40,27 +40,23 @@ public sealed class AudioWaveform
     public static IReadOnlyList<AudioWaveform> Read(string path, CancellationToken ct)
     {
         var result = new List<AudioWaveform>();
-        foreach (var audio in Mp4Trim.ReadAudio(path, ct))
+        using var file = new Mp4AudioSource(path, ct);
+        for (int index = 0; index < file.TrackCount; index++)
         {
-            using var decoder = new AacDecoder(audio.SampleRate, audio.Channels, audio.Config);
-            var peaks = new List<float>();
-            var pcm = new List<float>();
-            long position = 0;
-            for (int frame = 0; frame < audio.Frames.Count; frame++)
+            ct.ThrowIfCancellationRequested();
+            var audio = file.Select(index, ct);
+            const int rate = 50;
+            var peaks = new float[checked((int)Math.Ceiling(audio.DurationSamples * (double)rate / audio.SampleRate))];
+            AudioMixdown.ReadPcm(audio, 0, audio.DurationSamples, (position, pcm) =>
             {
-                ct.ThrowIfCancellationRequested();
-                pcm.Clear();
-                decoder.Decode(audio.Frames[frame], (long)frame * Mp4AudioFormat.FrameSamples * 10_000_000 / audio.SampleRate, pcm);
-                if (pcm.Count % audio.Channels != 0) throw new InvalidDataException("Неполный звуковой кадр.");
-                for (int i = 0; i < pcm.Count; i += audio.Channels, position++)
+                for (int i = 0; i < pcm.Length; i += audio.Channels, position++)
                 {
-                    int bin = checked((int)(position * 50 / audio.SampleRate));
-                    while (peaks.Count <= bin) peaks.Add(0);
+                    int bin = checked((int)(position * rate / audio.SampleRate));
                     for (int channel = 0; channel < audio.Channels; channel++)
                         peaks[bin] = Math.Max(peaks[bin], Math.Abs(pcm[i + channel]));
                 }
-            }
-            result.Add(new(peaks.ToArray(), audio.StartSeconds));
+            }, ct);
+            result.Add(new(peaks, 0, rate));
         }
         return result;
     }

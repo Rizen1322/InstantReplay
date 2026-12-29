@@ -6,6 +6,7 @@ using Aura.Core.Encoding;
 using Aura.Core.GameDetection;
 using Aura.Core.Logging;
 using Aura.Core.Saving;
+using Aura.Core.Saving.Mp4;
 using Aura.Core.Settings;
 using Aura.Core.Storage;
 
@@ -31,10 +32,25 @@ public sealed partial class ReplayEngine
     /// _audio и _recorder, а параллельный Stop() обнуляет ровно их. Monitor
     /// реентерантен, поэтому вызов из StopLocked и из восстановления проходит.
     /// </summary>
-    public void StartRecordingToFile()
+    public void StartRecordingToFile() => StartRequestedRecording(CaptureRecordingStart());
+
+    // Команда может ждать UI или замка конвейера дольше, чем живёт отдельная
+    // часть записи. «Стоп» отменяет все старты, принятые до него, включая
+    // автоматическое продолжение в промежутке между двумя файлами.
+    internal readonly record struct RecordingStart(long StopRevision);
+    internal readonly record struct RecordingStop(long Revision);
+    private long _stopRecordingRevision;
+    private long _acceptedStopRevision;
+    private bool RecordingStopPending => Volatile.Read(ref _stopRecordingRevision) != _acceptedStopRevision;
+    internal RecordingStart CaptureRecordingStart() => new(Volatile.Read(ref _stopRecordingRevision));
+
+    internal void StartRequestedRecording(RecordingStart request)
     {
         lock (_lifecycle)
         {
+            if (request.StopRevision != Volatile.Read(ref _stopRecordingRevision)) return;
+            if (RecordingStopPending && IsRecordingToFile) return;
+            _acceptedStopRevision = request.StopRevision;
             // Запись в файл нельзя начать на заблокированном захвате: конвейера
             // нет, а попытка старта снова упрётся в удерживаемый выход. Честно
             // говорим об этом вместо «не удалось включить повтор».
@@ -87,10 +103,11 @@ public sealed partial class ReplayEngine
     /// </summary>
     private void ResumeRecordingLocked()
     {
+        if (RecordingStopPending) return;
         try
         {
             StartRecordingLocked();
-            if (_continuousRecordingRequested && (_recorder is null || _recorderDetached))
+            if (!RecordingStopPending && _continuousRecordingRequested && (_recorder is null || _recorderDetached))
                 RecordingResumeFailedLocked(Loc.Text("кодировщик не готов", "encoder is not ready"));
         }
         catch (Exception ex) { RecordingResumeFailedLocked(ex.Message); }
@@ -101,14 +118,14 @@ public sealed partial class ReplayEngine
         _continuousRecordingRequested = false;
         RecordingStartedUtc = null;
         if (_recorder is not null) StopRecordingLocked(wait: false);
-        else RecordingChanged?.Invoke(false);
+        else NotifyObservers(RecordingChanged, send => send(false));
         if (_recordingOnly)
         {
             _recordingOnly = false;
             if (_state is not (EngineState.Stopped or EngineState.CaptureBlocked)) StopLocked();
         }
         Log.Warn("Recorder", $"Запись в файл не продолжена: {reason}");
-        Warning?.Invoke((Loc.English ? $"Recording stopped: {reason}" : $"Запись в файл остановлена: {reason}"));
+        ReportWarning((Loc.English ? $"Recording stopped: {reason}" : $"Запись в файл остановлена: {reason}"));
     }
 
     /// <summary>Обработчик кадров энкодера, через который пишет текущая запись.</summary>
@@ -117,9 +134,7 @@ public sealed partial class ReplayEngine
     /// <summary>Запись отцеплена от энкодера на время пересборки конвейера.</summary>
     private bool _recorderDetached;
 
-    /// <summary>Заголовок кодека, с которым открыта запись: по нему решаем, продолжать ли файл.</summary>
-    private byte[]? _recorderSequenceHeader;
-    private (VideoCodec Codec, int Width, int Height, int Fps) _recorderStream;
+    private RecordingFormat? _recorderFormat;
 
     /// <summary>
     /// Пересборка конвейера: запись отцепляется только от старого энкодера. Файл
@@ -129,7 +144,7 @@ public sealed partial class ReplayEngine
     {
         if (_recorder is null || _recorderDetached) return;
         if (_pipeline.Encoder is { } encoder && _recorderFrameHandler is { } handler) encoder.FrameEncoded -= handler;
-        _recorderFrameHandler = null;
+        Volatile.Write(ref _recorderFrameHandler, null);
         _recorderDetached = true;
     }
 
@@ -146,7 +161,8 @@ public sealed partial class ReplayEngine
         var encoder = _pipeline.Encoder;
         if (encoder is not { StreamReady: true }) return;   // энкодер ещё не готов — попробуем при следующем старте
 
-        if (_recorderStream != (_bufferCodec, _bufferWidth, _bufferHeight, _bufferFps))
+        if (_recorderFormat is not { } format ||
+            !format.Matches(ContainerCodec(_bufferCodec), _bufferWidth, _bufferHeight, _bufferFps))
         {
             Log.Info("Recorder", "Формат видео после пересборки другой — запись продолжится новым файлом");
             SplitRecordingLocked();
@@ -154,18 +170,28 @@ public sealed partial class ReplayEngine
         }
 
         recorder.ResumeAfterGap();
-        byte[]? expected = _recorderSequenceHeader;
-        bool checkedHeader = false;
+        AttachRecorderLocked(recorder, encoder, format);
+        Log.Info("Recorder", "Запись продолжается в тот же файл после пересборки конвейера");
+    }
+
+    private void AttachRecorderLocked(ManualRecorder recorder, VideoEncoder encoder, RecordingFormat format)
+    {
+        bool confirmed = false;
         Action<EncodedFrame> handler = null!;
         handler = frame =>
         {
-            if (!checkedHeader)
+            if (!ReferenceEquals(Volatile.Read(ref _recorderFrameHandler), handler)) return;
+            if (!confirmed)
             {
                 if (!frame.IsKeyframe) return;
-                checkedHeader = true;
-                byte[]? header = encoder.TryGetSequenceHeader();
-                if (expected is not null && header is not null &&
-                    !EncodedStreamCompatibility.SameSequenceHeader(expected, header))
+                try { confirmed = format.TryBind(encoder.TryGetSequenceHeader(), frame.Data.AsSpan(frame.Offset, frame.Length)); }
+                catch (Exception ex)
+                {
+                    encoder.FrameEncoded -= handler;
+                    recorder.RejectVideoFormat(ex);
+                    return;
+                }
+                if (!confirmed)
                 {
                     // Поток кодека другой — в тот же файл его не положить. Решаем
                     // вне потока энкодера: разделение берёт замок жизненного цикла.
@@ -181,17 +207,14 @@ public sealed partial class ReplayEngine
                     });
                     return;
                 }
-                _recorderSequenceHeader ??= header;
             }
             recorder.OnFrame(frame);
         };
-        encoder.FrameEncoded += handler;
-        _recorderFrameHandler = handler;
+        Volatile.Write(ref _recorderFrameHandler, handler);
         _recorderDetached = false;
-        Log.Info("Recorder", "Запись продолжается в тот же файл после пересборки конвейера");
+        encoder.FrameEncoded += handler;
     }
 
-    /// <summary>Закрыть текущий файл записи и сразу начать следующий.</summary>
     private void SplitRecordingLocked()
     {
         string? failure = null;
@@ -200,10 +223,10 @@ public sealed partial class ReplayEngine
         try
         {
             StopRecordingLocked(wait: false);
-            if (_continuousRecordingRequested)
+            if (_continuousRecordingRequested && !RecordingStopPending)
             {
                 StartRecordingLocked();
-                if (_recorder is null) failure = Loc.Text("кодировщик не готов", "encoder is not ready");
+                if (_recorder is null && !RecordingStopPending) failure = Loc.Text("кодировщик не готов", "encoder is not ready");
             }
         }
         catch (Exception ex) { failure = ex.Message; }
@@ -219,65 +242,95 @@ public sealed partial class ReplayEngine
 
     private void StartRecordingLocked()
     {
+        long firstPts = _splittingRecording ? long.MinValue : NowTicks();
+        if (RecordingStopPending) return;
         if (_recorder is not null)
         {
             if (_recorderDetached) ReattachRecorderLocked();
             return;
         }
         if (_state == EngineState.Stopped) StartWithFallbackLocked(preserveBuffers: false); // может бросить — наружу, UI покажет
-        if (_pipeline.Encoder is not { StreamReady: true }) return;
+        if (_pipeline.Encoder is not { StreamReady: true } encoder) return;
 
-        var s = _settings.Current;
+        var s = ActivePipelineSettings;
         // Места нет — запись не начинаем: файл оборвался бы через пару минут.
         DiskSpace.Require(s.SaveRootPath,
                           Math.Max(DiskSpace.RecordingMinimumBytes, s.BitrateBps / 8 * 120),
                           Loc.Text("записи в файл", "recording"));
 
         string game = GameDetector.DetectForegroundGame();
-        // Описание видеодорожки собирается на первом ключевом кадре записи: к нему
-        // энкодер уже отдал заголовки кодека.
-        var codec = ContainerCodec(_bufferCodec);
-        int width = _bufferWidth, height = _bufferHeight, fps = _bufferFps;
-        // Заголовок берём у движка, а не у энкодера: файл открывается в потоке
-        // писателя, когда энкодер мог уже смениться при восстановлении захвата.
-        Func<byte[], Saving.Mp4.Mp4VideoFormat> videoFormat = keyframe =>
-            Saving.Mp4.Mp4VideoFormat.FromBitstream(codec, width, height,
-                _bufferSequenceHeader ?? [], keyframe) with { FrameRate = fps };
-
+        int fps = _bufferFps;
+        var format = new RecordingFormat(ContainerCodec(_bufferCodec), _bufferWidth, _bufferHeight, fps);
         var audioTracks = new List<(AudioTrackKind, Saving.Mp4.Mp4AudioFormat)>();
         foreach (var kind in ReplaySaver.TracksFor(s.TrackMode, s.CaptureGameAudio, s.CaptureMicrophone))
-            if (_audio.FormatOf(kind) is { } format) audioTracks.Add((kind, format));
+            audioTracks.Add((kind, _audio.FormatOf(kind) ??
+                throw new InvalidOperationException($"Кодировщик звука {kind} не готов")));
 
         string file = ReserveFilePath(game, "recording", DateTime.Now);
         ManualRecorder recorder;
         try
         {
-            recorder = new ManualRecorder(file, videoFormat, audioTracks, 10_000_000L / Math.Max(1, fps));
+            recorder = new ManualRecorder(file, _ => format.Value, audioTracks, 10_000_000L / Math.Max(1, fps))
+            {
+                FirstAllowedPts = firstPts
+            };
         }
         catch
         {
             ReleaseFilePath(file);
             throw;
         }
+        recorder.VideoInterrupted += () => OnRecordingInterrupted(recorder);
         recorder.Faulted += _ =>
         {
             // Пользователь мог уже остановить эту запись и начать другую.
             OnRecorderFaulted(recorder);
         };
-        _recorderFrameHandler = recorder.OnFrame;
-        _pipeline.Encoder.FrameEncoded += _recorderFrameHandler;
+        // Если стоп произошёл во время создания писателя, он либо увидит
+        // этот экземпляр, либо мы увидим его номер до подписки на кадры.
+        Interlocked.Exchange(ref _recorder, recorder);
+        if (RecordingStopPending)
+        {
+            _recorder = null;
+            try { recorder.Discard(); recorder.Dispose(); }
+            finally { ReleaseFilePath(file); }
+            return;
+        }
+        _recorderFormat = format;
+        _audio.FrameEncoded += recorder.OnAudio;
+        AttachRecorderLocked(recorder, encoder, format);
         // Файл начинается с ключевого кадра, а они идут раз в две секунды. Без
         // просьбы запись теряла до двух секунд в начале: нажал «Запись», а в
         // файле первые мгновения отсутствуют.
-        _pipeline.Encoder.RequestKeyframe();
-        _audio.FrameEncoded += recorder.OnAudio;
-        _recorder = recorder;
+        encoder.RequestRecordingKeyframe(firstPts);
         RecordingStartedUtc ??= DateTime.UtcNow;
         _recorderNvencStats = NvencStats.Take();
-        _recorderDetached = false;
-        _recorderSequenceHeader = _bufferSequenceHeader ?? _pipeline.Encoder.TryGetSequenceHeader();
-        _recorderStream = (_bufferCodec, _bufferWidth, _bufferHeight, _bufferFps);
-        if (!_splittingRecording) RecordingChanged?.Invoke(true);
+        if (!_splittingRecording) NotifyObservers(RecordingChanged, send => send(true));
+    }
+
+    private void OnRecordingInterrupted(ManualRecorder recorder)
+    {
+        lock (_lifecycle)
+        {
+            if (!ReferenceEquals(_recorder, recorder) || !_continuousRecordingRequested) return;
+            ReportWarning(Loc.Text(
+                "Поток видео прервался. Запись продолжится в новом файле с первого ключевого кадра.",
+                "Video interrupted. Recording will resume in a new file from the first keyframe."));
+            if (_state == EngineState.Recovering || _recorderDetached)
+            {
+                // Возобновление выполняет обычный путь восстановления захвата.
+                FinishRecordingPartLocked();
+            }
+            else SplitRecordingLocked();
+        }
+    }
+
+    private void FinishRecordingPartLocked()
+    {
+        bool wasSplitting = _splittingRecording;
+        _splittingRecording = true;
+        try { StopRecordingLocked(wait: false); }
+        finally { _splittingRecording = wasSplitting; }
     }
 
     private void OnRecorderFaulted(ManualRecorder recorder)
@@ -295,15 +348,21 @@ public sealed partial class ReplayEngine
     /// это заметное время, и держать на нём UI-поток нельзя. Событие (RecordingSaved
     /// или SaveFailed) приходит, когда файл реально закрыт.
     /// </summary>
-    public string? StopRecordingToFile(bool wait = false)
+    public string? StopRecordingToFile(bool wait = false) => StopRequestedRecording(RequestRecordingStop(), wait);
+
+    internal string? StopRequestedRecording(RecordingStop request, bool wait = false)
     {
         lock (_lifecycle)
         {
+            if (request.Revision <= _acceptedStopRevision) return null;
+            _acceptedStopRevision = request.Revision;
+            bool betweenParts = _recorder == null && _continuousRecordingRequested;
             // Важен даже вызов между двумя сегментами, когда _recorder уже null:
             // recovery не должен после него снова открыть файл.
             _continuousRecordingRequested = false;
             RecordingStartedUtc = null;
             string? file = StopRecordingLocked(wait);
+            if (betweenParts) NotifyObservers(RecordingChanged, send => send(false));
             if (_recordingOnly)
             {
                 // Повтор не включали: конвейер был нужен только записи. Файл уже
@@ -316,98 +375,113 @@ public sealed partial class ReplayEngine
         }
     }
 
-    /// <summary>
-    /// Оборвать запись в файл без сохранения: Aura закрывается ради обновления.
-    /// Человек сам нажал «Обновить», дописывать и показывать «Запись сохранена»
-    /// незачем, недописанный файл удаляется.
-    /// </summary>
-    public void DiscardRecordingForExit()
+    /// <summary>Ждём выход AAC каждой выбранной дорожки, включая задержку кодека.</summary>
+    private void WaitForAudioUpTo(long ticks, AudioTrackKind[] kinds)
     {
-        lock (_lifecycle)
+        if (ticks == long.MinValue || kinds.Length == 0) return;
+        long deadline = Environment.TickCount64 + 1000;
+        while (_audio.IsRunning && !_audio.EncodedThrough(kinds, ticks))
         {
-            _continuousRecordingRequested = false;
-            RecordingStartedUtc = null;
-            var recorder = _recorder;
-            if (recorder is null) return;
-            _recorder = null;
-            var encoder = _pipeline.Encoder;
-            if (encoder is not null && _recorderFrameHandler is { } handler) encoder.FrameEncoded -= handler;
-            _recorderFrameHandler = null;
-            _recorderDetached = false;
-            _audio.FrameEncoded -= recorder.OnAudio;
-            recorder.Discard();
-            try { recorder.Dispose(); } catch { }
-            ReleaseFilePath(recorder.FilePath);
-            RecordingChanged?.Invoke(false);
+            if (Environment.TickCount64 >= deadline)
+            {
+                Log.Warn("Audio", $"Не все пакеты {string.Join(", ", kinds)} готовы к {ticks}");
+                ReportWarning(Loc.Text(
+                    "Кодировщик не успел выдать звук до конца видео. Проверьте последние секунды записи.",
+                    "Audio encoding timed out. Check the last seconds of your recording."));
+                return;
+            }
+            Thread.Sleep(10);
         }
     }
 
-    /// <summary>Дождаться, пока микшер сведёт звук до <paramref name="ticks"/> (не дольше секунды).</summary>
-    private void WaitForAudioUpTo(long ticks)
+    private NvencStats.Snapshot _recorderNvencStats;
+
+    // Время нажатия фиксируем до ожидания очереди команд и блокировки конвейера.
+    internal RecordingStop RequestRecordingStop()
     {
-        if (ticks == long.MinValue || !_audio.IsRunning) return;
-        long need = ticks + ReplayAudioBuffer.FrameTicks * 2;
-        var clock = System.Diagnostics.Stopwatch.StartNew();
-        while (_audio.IsRunning && _audio.MixedUpToTicks < need && clock.ElapsedMilliseconds < 1000)
-            Thread.Sleep(20);
+        long at = NowTicks();
+        long revision = Interlocked.Increment(ref _stopRecordingRevision);
+        var recorder = Volatile.Read(ref _recorder);
+        if (recorder != null && Volatile.Read(ref _acceptedStopRevision) < revision)
+            recorder.LimitVideoThrough(_pipeline.Encoder?.LastQueuedPts ?? long.MinValue, at);
+        return new RecordingStop(revision);
     }
 
-    /// <summary>Счётчики NVENC в начале записи в файл: в конце печатаем разницу.</summary>
-    private NvencStats.Snapshot _recorderNvencStats;
+    // Both exit and the record button must give the live feeder a chance to deliver
+    // the already accepted inputs. Dispose can drain the driver, but not its input queue.
+    private void DrainRecording(ManualRecorder recorder)
+    {
+        if (_recorderDetached || recorder.HasFault || recorder.VideoStalled ||
+            _pipeline.Encoder is not { } encoder) return;
+        long cutoff = recorder.LimitVideoThrough(encoder.LastQueuedPts, NowTicks());
+        if (encoder.WaitForOutputThrough(cutoff)) return;
+        Log.Warn("Recorder", $"Кодировщик не подтвердил выдачу видео до {cutoff}");
+        ReportWarning(Loc.Text("Кодировщик не успел выдать последние кадры. Проверьте конец записи.",
+            "The encoder did not deliver the last frames in time. Check the end of the recording."));
+    }
 
     private string? StopRecordingLocked(bool wait)
     {
         var recorder = _recorder;
         if (recorder is null) return null;
-        long cutoff = (long)(System.Diagnostics.Stopwatch.GetTimestamp() *
-            (10_000_000.0 / System.Diagnostics.Stopwatch.Frequency));
-        if (!_recorderDetached && !recorder.HasFault) _pipeline.Encoder?.WaitForOutputThrough(cutoff);
+        DrainRecording(recorder);
         _recorder = null;
+        _recorderFormat = null;
         Log.Info("Encoder", $"NVENC за запись: {NvencStats.Take().Since(_recorderNvencStats)}");
         // Одно чтение поля вместо двух: параллельный снос обнулял _pipeline.Encoder ровно
         // между проверкой и использованием
         var encoder = _pipeline.Encoder;
         if (encoder is not null && _recorderFrameHandler is { } handler) encoder.FrameEncoded -= handler;
-        _recorderFrameHandler = null;
+        Volatile.Write(ref _recorderFrameHandler, null);
         _recorderDetached = false;
         // Видео отключено. Звук сводится на 200 мс позже, поэтому от него запись
         // отписывается только когда микшер дойдёт до конца последнего кадра
         recorder.SealVideo();
         bool part = _splittingRecording;
-        if (!part) RecordingChanged?.Invoke(false);
+        if (!part) NotifyObservers(RecordingChanged, send => send(false));
 
-        var finish = Task.Run(() =>
+        var finish = Task.Run(async () =>
         {
+            _saveWorker = this;
             try
             {
-                WaitForAudioUpTo(recorder.LastVideoEndTicks);
+                WaitForAudioUpTo(recorder.LastAudioEndTicks, recorder.AudioKinds);
                 _audio.FrameEncoded -= recorder.OnAudio;
                 var result = recorder.Finish();
-
-                // Индекс наполняем ТОЛЬКО удачными файлами. Раньше RegisterSaved шёл до
-                // проверки Ok, и незакрытые части попадали в библиотеку и в статистику
-                // хранилища как полноценные записи — карточка есть, а файла нет.
-                if (result.Ok)
+                if (result.Status == ManualRecorder.PublicationStatus.Failed)
                 {
-                    foreach (var file in result.Files) _storage.RegisterSaved(file);
-                    VerifyPublished(result.Files[0], result.Seconds, null);
-                    if (part) RecordingPartSaved?.Invoke(result.Files[0]);
-                    else RecordingSaved?.Invoke(result.Files[0], Math.Max(result.Seconds, 1));
-                    // Записанное целое, но запись оборвалась раньше (кончилось место) —
-                    // человек должен узнать, почему файл короче.
-                    if (result.Error is { } error) Warning?.Invoke(error);
+                    NotifySaveFailed(result.Error ?? Loc.Text("запись не закрылась", "could not finalize the recording"));
+                    return;
                 }
-                else SaveFailed?.Invoke(result.Error ?? Loc.Text("запись не закрылась", "could not finalize the recording"));
+                string published = result.Files[0];
+                _storage.RegisterSaved(published);
+                if (result.Status == ManualRecorder.PublicationStatus.Partial)
+                {
+                    NotifyObservers(RecordingPartiallySaved, send => send(published));
+                    ReportWarning(Loc.Text(
+                        $"Сохранена часть записи «{Path.GetFileName(published)}» ({result.Seconds} с). {result.Error}",
+                        $"Part of “{Path.GetFileName(published)}” was saved ({result.Seconds} s). {result.Error}"));
+                }
+                else if (part) NotifyObservers(RecordingPartSaved, send => send(published));
+                else NotifyObservers(RecordingSaved, send => send(published, Math.Max(result.Seconds, 1)));
             }
             catch (Exception ex)
             {
                 Log.Error("Recorder", ex);
-                SaveFailed?.Invoke(ex.Message);
+                NotifySaveFailed(ex.Message);
             }
             finally
             {
-                try { recorder.Dispose(); }
-                finally { ReleaseFilePath(recorder.FilePath); }
+                _saveWorker = null;
+                _audio.FrameEncoded -= recorder.OnAudio;
+                try
+                {
+                    recorder.Dispose();
+                    // Даже после таймаута Finish запретить обновление и удерживать
+                    // резерв имени, пока файловый поток действительно не закрыт.
+                    await recorder.WriterExited.ConfigureAwait(false);
+                }
+                finally { ReleaseFilePath(recorder.ReservedPath); }
             }
         });
         lock (_writerTasksSync) _writerTasks.Add(finish);

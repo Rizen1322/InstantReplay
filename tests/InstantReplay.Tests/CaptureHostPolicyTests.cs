@@ -62,6 +62,39 @@ public sealed class CaptureHostPolicyTests
     }
 
     [Fact]
+    public void Only_the_ready_state_can_publish_shared_handles()
+    {
+        CaptureHostPolicy.RequireReady(CaptureHostState.Ready, true, false, 0);
+        foreach (var state in Enum.GetValues<CaptureHostState>().Where(s => s != CaptureHostState.Ready))
+            Assert.Throws<InvalidOperationException>(() => CaptureHostPolicy.RequireReady(state, true, false, 0));
+        Assert.Throws<TimeoutException>(() => CaptureHostPolicy.RequireReady(CaptureHostState.Ready, false, false, 0));
+        Assert.Throws<InvalidOperationException>(() => CaptureHostPolicy.RequireReady(CaptureHostState.Ready, true, true, 0));
+        int hr = unchecked((int)0x887A0026);
+        var error = Assert.Throws<System.Runtime.InteropServices.COMException>(
+            () => CaptureHostPolicy.RequireReady(CaptureHostState.Failed, true, true, hr));
+        Assert.Equal(hr, error.HResult);
+    }
+
+    [Fact]
+    public void Format_changes_and_temporary_desktop_errors_do_not_burn_attempts()
+    {
+        RemoteCaptureFailureBudget.ResetForTests();
+        try
+        {
+            RemoteCaptureFailureBudget.NoteFailure();
+            for (int i = 0; i < 5; i++)
+            {
+                RemoteCaptureFailureBudget.NoteFailure(CaptureFailureKind.CaptureFormatChanged);
+                RemoteCaptureFailureBudget.NoteFailure(hresult: unchecked((int)0x80070005));
+                RemoteCaptureFailureBudget.NoteFailure(hresult: unchecked((int)0x887A0026));
+                RemoteCaptureFailureBudget.ThrowIfUnavailable();
+            }
+            Assert.Equal(1, RemoteCaptureFailureBudget.ConsecutiveFailures);
+        }
+        finally { RemoteCaptureFailureBudget.ResetForTests(); }
+    }
+
+    [Fact]
     public void Failure_budget_allows_exactly_three_consecutive_failures()
     {
         RemoteCaptureFailureBudget.ResetForTests();
@@ -72,9 +105,11 @@ public sealed class CaptureHostPolicyTests
             {
                 RemoteCaptureFailureBudget.NoteFailure();
                 Assert.False(RemoteCaptureFailureBudget.Exhausted);
+                RemoteCaptureFailureBudget.ThrowIfUnavailable();
             }
             RemoteCaptureFailureBudget.NoteFailure();
             Assert.True(RemoteCaptureFailureBudget.Exhausted);
+            Assert.Throws<RemoteCaptureHostUnavailableException>(RemoteCaptureFailureBudget.ThrowIfUnavailable);
         }
         finally
         {
@@ -111,6 +146,7 @@ public sealed class CaptureHostPolicyTests
             Assert.False(RemoteCaptureFailureBudget.HasUnretiredWorker);
             RemoteCaptureFailureBudget.NoteUnretiredWorker();
             Assert.True(RemoteCaptureFailureBudget.HasUnretiredWorker);
+            Assert.Throws<RemoteCaptureHostUnavailableException>(RemoteCaptureFailureBudget.ThrowIfUnavailable);
         }
         finally
         {

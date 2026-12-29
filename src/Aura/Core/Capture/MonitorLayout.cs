@@ -44,6 +44,19 @@ public static class MonitorLayout
         var monitors = Monitors(refresh: true);
         return MonitorSelection.Resolve(monitors.Select(m => DeviceId(m.DeviceName)).ToArray(), monitorIndex, deviceId);
     }
+
+    internal static int RefreshRateFor(int monitorIndex)
+    {
+        var monitors = Monitors();
+        if ((uint)monitorIndex >= (uint)monitors.Count) return 0;
+        var mode = new NativeMethods.DEVMODEW
+        {
+            dmSize = (ushort)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.DEVMODEW>()
+        };
+        return NativeMethods.EnumDisplaySettingsW(monitors[monitorIndex].DeviceName,
+            NativeMethods.ENUM_CURRENT_SETTINGS, ref mode) && mode.dmDisplayFrequency is > 1 and < 10000
+            ? (int)mode.dmDisplayFrequency : 0;
+    }
     private static readonly TimeSpan CacheLifetime = TimeSpan.FromSeconds(2);
     private static readonly object Sync = new();
     private static List<(IntPtr Handle, NativeMethods.RECT Bounds, string DeviceName)>? _cache;

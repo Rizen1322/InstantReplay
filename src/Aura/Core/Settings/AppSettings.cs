@@ -32,6 +32,21 @@ public enum AudioTrackMode
     GameOnly,
     MicOnly
 }
+/// <summary>Проверка состава до открытия захвата. Ни одна коррекция режима
+/// не должна включать устройство, отключённое пользователем.</summary>
+public readonly record struct AudioSelection(AudioTrackMode Mode, bool Game, bool Mic)
+{
+    public bool Conflict => (Game || Mic) &&
+        (Mode == AudioTrackMode.GameOnly && !Game || Mode == AudioTrackMode.MicOnly && !Mic);
+
+    public AudioTrackMode CompatibleMode => Conflict
+        ? Game ? AudioTrackMode.GameOnly : AudioTrackMode.MicOnly
+        : Mode;
+
+    public bool IncludesGame => Game && CompatibleMode != AudioTrackMode.MicOnly;
+    public bool IncludesMic => Mic && CompatibleMode != AudioTrackMode.GameOnly;
+}
+
 public enum NotificationPosition { TopLeft, TopRight, BottomLeft, BottomRight, TopCenter }
 /// <summary>
 /// Deep осталась только для чтения старых настроек: тема «Глубокая» убрана в 2.0,
@@ -47,6 +62,10 @@ public enum SaveSound { None, Classic, Soft, Custom, Glass, Drop }
 /// </summary>
 public sealed class AppSettings
 {
+    // Снимок для подмены скалярных параметров конвейера. Вложенные объекты
+    // общие с исходной конфигурацией, изменять их через копию нельзя.
+    internal AppSettings ShallowCopy() => (AppSettings)MemberwiseClone();
+
     // ---------- Replay ----------
     /// <summary>Длина Instant Replay в секундах (15..900, либо своё значение).</summary>
     public int ReplayLengthSeconds { get; set; } = 180;
@@ -62,12 +81,15 @@ public sealed class AppSettings
     /// <summary>Высота кадра: 720/1080/1440/2160. Ширина считается по аспекту монитора.</summary>
     public int VerticalResolution { get; set; } = 1080;
     public const int MinFps = 15, MaxFps = 240;
+    public const int MinBitrateMbps = 1, MaxBitrateMbps = 200;
     public int Fps { get; set; } = 60;
     /// <summary>
-    /// Битрейт в Мбит/с (ползунок 4..150). 20 — набор «Обычный» для HEVC 1080p60,
+    /// Битрейт в Мбит/с. 20 — набор «Обычный» для HEVC 1080p60,
     /// см. RecordingQualityPolicy.
     /// </summary>
     public int BitrateMbps { get; set; } = 20;
+    /// <summary>Ручное число сохраняется при смене разрешения, даже если совпало с рекомендацией.</summary>
+    public bool ManualBitrate { get; set; }
     /// <summary>
     /// HEVC по умолчанию: файлы вдвое легче при той же картинке, и битрейты готовых
     /// наборов рассчитаны именно под него. Если видеокарта его не умеет, запуск
@@ -105,6 +127,10 @@ public sealed class AppSettings
     public bool CaptureGameAudio { get; set; } = true;
     public bool CaptureMicrophone { get; set; } = true;
     public AudioTrackMode TrackMode { get; set; } = AudioTrackMode.Mixed;
+    [JsonIgnore] public AudioSelection Audio => new(TrackMode, CaptureGameAudio, CaptureMicrophone);
+    // Сохраняем предупреждение при несвязанной записи настроек до выбора источников.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AudioNeedsReview { get; set; }
     /// <summary>ID устройства вывода (loopback). null = устройство по умолчанию.</summary>
     public string? RenderDeviceId { get; set; }
 
@@ -116,6 +142,8 @@ public sealed class AppSettings
     public string? GameAudioProcess { get; set; }
     /// <summary>ID микрофона. null = устройство по умолчанию.</summary>
     public string? CaptureDeviceId { get; set; }
+    /// <summary>0 для автоматического сведения, иначе номер входа с единицы.</summary>
+    public int MicrophoneChannel { get; set; }
     /// <summary>Шумоподавление микрофона (noise gate: убирает фоновый гул в паузах).</summary>
     public bool MicNoiseSuppression { get; set; } = false;
     /// <summary>
@@ -154,15 +182,33 @@ public sealed class AppSettings
     public string HotkeyOpenFolder { get; set; } = "Alt+F8";
 
     /// <summary>
-    /// Push-to-talk: микрофон попадает в запись, только пока зажата эта клавиша.
+    /// Push-to-talk: микрофон попадает в запись, пока удерживается всё сочетание.
     /// Пусто — микрофон пишется всегда. Клавиша не перехватывается: её же обычно
     /// держат для Discord, и она обязана доходить и до него, и до игры.
     /// </summary>
-    public string HotkeyPushToTalk { get; set; } = "";
+    public string? HotkeyPushToTalk { get; set; } = "";
+
+    // Только явное пустое значение выключает PTT. Неразбираемая привязка
+    // (включая JSON null) не должна сама включить постоянную запись микрофона.
+    [JsonIgnore] public bool HasPushToTalk => HotkeyPushToTalk != "";
+    [JsonIgnore] public bool InvalidPushToTalk =>
+        HasPushToTalk && !Hotkeys.HotkeyParser.TryParse(HotkeyPushToTalk, out _);
 
     // ---------- Хранилище ----------
-    public string SaveRootPath { get; set; } =
+    [JsonPropertyName("SaveRootPath")]
+    public string ConfiguredSaveRootPath { get; set; } =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Aura");
+
+    [JsonIgnore] internal string? TemporarySaveRoot { get; set; }
+    [JsonIgnore] public string SaveRootPath
+    {
+        get => TemporarySaveRoot ?? ConfiguredSaveRootPath;
+        set
+        {
+            ConfiguredSaveRootPath = value;
+            TemporarySaveRoot = null;
+        }
+    }
 
     /// <summary>
     /// Папка для скриншотов — отдельная от записей: картинки не должны попадать в
@@ -212,9 +258,6 @@ public sealed class AppSettings
 
     /// <summary>Лимит вложения Discord без Nitro. Был 10 МБ, с 2025-го — 20.</summary>
     public const int DefaultAttachmentSizeMb = 20;
-
-    /// <summary>Прежний лимит: старые settings.json донесли его до нас записанным числом.</summary>
-    public const int LegacyAttachmentSizeMb = 10;
 
     // ---------- Уведомления / UI ----------
     public bool ShowNotifications { get; set; } = true;
@@ -270,11 +313,12 @@ public sealed class AppSettings
         ReplayLengthSeconds = Math.Clamp(ReplayLengthSeconds, 5, 1800);
         VerticalResolution = Math.Clamp(VerticalResolution, 360, 4320);
         Fps = Math.Clamp(Fps, MinFps, MaxFps);
-        BitrateMbps = Math.Clamp(BitrateMbps, 1, 200);
+        BitrateMbps = Math.Clamp(BitrateMbps, MinBitrateMbps, MaxBitrateMbps);
         MonitorIndex = Math.Max(0, MonitorIndex);
         MicNoiseGateDb = float.IsFinite(MicNoiseGateDb) ? Math.Clamp(MicNoiseGateDb, -70f, -10f) : -44f;
         GameVolumePercent = Math.Clamp(GameVolumePercent, 0, 200);
         MicVolumePercent = Math.Clamp(MicVolumePercent, 0, 200);
+        if (MicrophoneChannel is < 0 or > 32) MicrophoneChannel = 0;
         EditorVolumePercent = Math.Clamp(EditorVolumePercent, 0, 150);
         AttachmentSizeMb = Math.Clamp(AttachmentSizeMb, 2, 2048);
         NotificationDurationSeconds = double.IsFinite(NotificationDurationSeconds)
@@ -286,13 +330,23 @@ public sealed class AppSettings
         if (!Enum.IsDefined(BitrateMode)) BitrateMode = BitrateMode.Quality;
         if (!Enum.IsDefined(BitDepth)) BitDepth = VideoBitDepth.Auto;
         if (!Enum.IsDefined(TrackMode)) TrackMode = AudioTrackMode.Mixed;
+        TrackMode = Audio.CompatibleMode;
         if (!Enum.IsDefined(NotificationPosition)) NotificationPosition = NotificationPosition.BottomRight;
         if (!Enum.IsDefined(Theme) || Theme == AppTheme.Deep) Theme = AppTheme.Dark;
         if (!Enum.IsDefined(Language)) Language = AppLanguage.System;
         // «Капля» убрана в 2.0: у кого она была выбрана, играет «Мягкий»
         if (!Enum.IsDefined(SaveSound) || SaveSound == SaveSound.Drop) SaveSound = SaveSound.Soft;
 
-        SaveRootPath = ValidDirectoryOrDefault(SaveRootPath,
+        HotkeySaveReplay ??= "";
+        HotkeySaveLast30 ??= "";
+        HotkeyToggleInstantReplay ??= "";
+        HotkeyStartRecording ??= "";
+        HotkeyStopRecording ??= "";
+        HotkeyScreenshot ??= "";
+        HotkeyScreenshotRegion ??= "";
+        HotkeyOpenFolder ??= "";
+
+        ConfiguredSaveRootPath = ValidDirectoryOrDefault(ConfiguredSaveRootPath,
             Environment.SpecialFolder.MyVideos, "Aura");
         ScreenshotFolder = ValidDirectoryOrDefault(ScreenshotFolder,
             Environment.SpecialFolder.MyPictures, "Aura");

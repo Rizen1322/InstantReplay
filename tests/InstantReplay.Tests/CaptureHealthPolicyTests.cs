@@ -38,6 +38,44 @@ public sealed class CaptureHealthPolicyTests
     }
 
     [Fact]
+    public void Stable_30_fps_game_at_240_fps_does_not_trigger_recovery()
+    {
+        var policy = new CaptureHealthPolicy();
+        var sample = StarvedWgc() with
+        {
+            TargetFps = 240, RefreshHz = 144, FramesReceived = 30, FramesEncoded = 240, FramesDuplicated = 210
+        };
+        for (int i = 0; i < 60; i++)
+            Assert.False(policy.Observe(sample, Now.AddSeconds(i)).SwitchBackend);
+    }
+
+    [Fact]
+    public void Stable_low_refresh_or_low_input_during_warmup_establishes_its_own_cadence()
+    {
+        var policy = new CaptureHealthPolicy();
+        for (int i = 0; i < 20; i++)
+            Assert.False(policy.Observe(StarvedWgc() with { RefreshHz = 30 }, Now.AddSeconds(i)).SwitchBackend);
+        policy.BeginSession();
+        policy.Observe(StarvedWgc() with { Uptime = TimeSpan.FromSeconds(4) }, Now);
+        for (int i = 0; i < 20; i++)
+            Assert.False(policy.Observe(StarvedWgc(), Now.AddSeconds(i + 1)).SwitchBackend);
+    }
+
+    [Fact]
+    public void A_collapse_from_144_to_two_fps_with_healthy_output_still_switches()
+    {
+        var policy = new CaptureHealthPolicy();
+        var sample = StarvedWgc() with
+        {
+            TargetFps = 240, RefreshHz = 144, FramesReceived = 144, FramesEncoded = 240, FramesDuplicated = 96
+        };
+        for (int i = 0; i < 10; i++) policy.Observe(sample, Now.AddSeconds(i));
+        sample = sample with { FramesReceived = 2, FramesDuplicated = 238 };
+        for (int i = 10; i < 20; i++)
+            Assert.Equal(i == 19, policy.Observe(sample, Now.AddSeconds(i)).SwitchBackend);
+    }
+
+    [Fact]
     public void TenStarvedWgcSecondsInGameSwitchToDda()
     {
         var policy = new CaptureHealthPolicy();

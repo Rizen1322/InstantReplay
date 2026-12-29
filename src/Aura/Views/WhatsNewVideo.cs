@@ -4,7 +4,9 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
+using LibVLCSharp.Shared;
+using Player = LibVLCSharp.Shared.MediaPlayer;
+using VideoView = LibVLCSharp.WPF.VideoView;
 using System.Windows.Threading;
 using Aura.Core.Logging;
 
@@ -45,20 +47,37 @@ public static class WhatsNewVideo
                 .Select(x => x.File)
                 .FirstOrDefault();
         }
-        catch { return null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warn("App", $"Список роликов обновления: {ex.Message}");
+            return null;
+        }
     }
 
-    /// <summary>Удалить все ролики: показанный, старые и не нужные этой установке.</summary>
-    public static void DeleteAll()
+    /// <summary>Удалять можно только ролики, которые привёз установщик.</summary>
+    public static void DeleteAll() => DeletePackagedVideos(AppContext.BaseDirectory);
+
+    internal static void DeletePackagedVideos(string app)
     {
         try
         {
-            if (!Directory.Exists(Folder)) return;
-            foreach (string file in Directory.EnumerateFiles(Folder, "whatsnew-*.mp4"))
-                try { File.Delete(file); Log.Info("App", $"Ролик «что нового» удалён: {Path.GetFileName(file)}"); }
-                catch (Exception ex) { Log.Warn("App", $"Ролик не удалён ({ex.Message}): {file}"); }
+            var folder = new DirectoryInfo(Path.Combine(app, "Assets"));
+            string inventory = Path.Combine(app, ".aura-package-files");
+            if (!folder.Exists || !File.Exists(inventory) ||
+                (folder.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                (File.GetAttributes(inventory) & FileAttributes.ReparsePoint) != 0) return;
+            var files = new HashSet<string>(File.ReadLines(inventory), StringComparer.OrdinalIgnoreCase);
+            foreach (var file in folder.EnumerateFiles("whatsnew-*.mp4"))
+            {
+                if (!files.Contains("Assets/" + file.Name) || (file.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                try { file.Delete(); Log.Info("App", $"Ролик «что нового» удалён: {file.Name}"); }
+                catch (Exception ex) { Log.Warn("App", $"Ролик не удалён ({ex.Message}): {file.Name}"); }
+            }
         }
-        catch { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warn("App", $"Очистка роликов обновления: {ex.Message}");
+        }
     }
 
     /// <summary>Показать ролик модально и дождаться конца.</summary>
@@ -83,36 +102,11 @@ public static class WhatsNewVideo
     internal static Window Create(string path, bool offscreenTest = false)
     {
         var app = Application.Current;
-        var owner = app.Windows.OfType<MainWindow>().FirstOrDefault(w => w.IsVisible);
-        bool canClose = false;
-        const double width = 1000;
+        var window = CreateWindow(app, offscreenTest);
 
-        var window = new Window
+        var view = new VideoView
         {
-            WindowStyle = WindowStyle.None,
-            ResizeMode = ResizeMode.NoResize,
-            Background = (Brush)app.FindResource("CanvasBrush"),
-            BorderBrush = (Brush)app.FindResource("HairBrush"),
-            BorderThickness = new Thickness(1),
-            ShowInTaskbar = owner is null,
-            Width = width,
-            SizeToContent = SizeToContent.Height,
-            WindowStartupLocation = owner is null ? WindowStartupLocation.CenterScreen : WindowStartupLocation.CenterOwner
-        };
-        if (owner is not null && !offscreenTest)
-            try { window.Owner = owner; } catch { window.WindowStartupLocation = WindowStartupLocation.CenterScreen; }
-        if (offscreenTest)
-        {
-            // Проверка в --dev: окно за пределами экрана, без звука и само закрывается
-            window.WindowStartupLocation = WindowStartupLocation.Manual;
-            window.Left = -30000;
-            window.Top = -30000;
-            window.ShowActivated = false;
-        }
-
-        var view = new LibVLCSharp.WPF.VideoView
-        {
-            Height = (width - 2 - 32) * 9.0 / 16,
+            Height = (window.Width - 2 - 32) * 9.0 / 16,
             Background = Brushes.Black
         };
 
@@ -144,16 +138,6 @@ public static class WhatsNewVideo
         };
         button.Click += (_, _) => window.Close();
 
-        void AllowClose(string label)
-        {
-            if (canClose) return;
-            canClose = true;
-            button.IsEnabled = true;
-            button.Opacity = 1;
-            button.Content = label;
-            button.Focus();
-        }
-
         var bar = new Grid { Margin = new Thickness(0, 14, 0, 0) };
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -170,71 +154,133 @@ public static class WhatsNewVideo
         panel.Children.Add(bar);
         window.Content = panel;
 
-        // Ни Esc, ни Alt+F4 не закрывают ролик раньше конца
-        window.Closing += (_, e) => { if (!canClose) e.Cancel = true; };
         window.MouseLeftButtonDown += (_, e) => { if (e.ButtonState == MouseButtonState.Pressed) window.DragMove(); };
+        AttachPlayback(window, view, volume, progress, button, path, offscreenTest);
+        return window;
+    }
 
-        LibVLCSharp.Shared.LibVLC? engine = null;
-        LibVLCSharp.Shared.MediaPlayer? player = null;
-        LibVLCSharp.Shared.Media? media = null;
+    private static Window CreateWindow(Application app, bool offscreenTest)
+    {
+        const double width = 1000;
+        var owner = app.Windows.OfType<MainWindow>().FirstOrDefault(w => w.IsVisible);
+        var window = new Window
+        {
+            WindowStyle = WindowStyle.None,
+            ResizeMode = ResizeMode.NoResize,
+            Background = (Brush)app.FindResource("CanvasBrush"),
+            BorderBrush = (Brush)app.FindResource("HairBrush"),
+            BorderThickness = new Thickness(1),
+            ShowInTaskbar = !offscreenTest && owner is null,
+            Width = width,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = owner is null ? WindowStartupLocation.CenterScreen : WindowStartupLocation.CenterOwner
+        };
+        if (owner is not null && !offscreenTest)
+            try { window.Owner = owner; } catch (InvalidOperationException) { window.WindowStartupLocation = WindowStartupLocation.CenterScreen; }
+        if (offscreenTest)
+        {
+            // Проверка в --dev: окно за пределами экрана, без звука и само закрывается
+            window.WindowStartupLocation = WindowStartupLocation.Manual;
+            window.Left = -30000;
+            window.Top = -30000;
+            window.ShowActivated = false;
+        }
 
+        return window;
+    }
+
+    private sealed record Playback(LibVLC Engine, Player Player, Media Media) : IDisposable
+    {
+        internal static Playback Open(string path, bool silent)
+        {
+            LibVLCSharp.Shared.Core.Initialize();
+            string[] options = ["--no-video-title-show", "--quiet", "--audio-resampler=speex_resampler"];
+            var engine = new LibVLC(silent ? [.. options, "--aout=dummy"] : options);
+            Player? player = null;
+            Media? media = null;
+            try
+            {
+                player = new Player(engine);
+                player.EnableHardwareDecoding = true;
+                media = new Media(engine, new Uri(path));
+                return new(engine, player, media);
+            }
+            catch
+            {
+                PreviewCleanup.ReleaseMedia(player, media, disposePlayer: true);
+                PreviewCleanup.Run("Закрытие VLC", engine.Dispose);
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            PreviewCleanup.ReleaseMedia(Player, Media, disposePlayer: true);
+            PreviewCleanup.Run("Закрытие VLC", Engine.Dispose);
+        }
+    }
+
+    private static void AttachPlayback(Window window, VideoView view, Slider volume, ProgressBar progress,
+        Button button, string path, bool offscreenTest)
+    {
+        bool canClose = false, closed = false;
+        Task<Playback>? opening = null;
+        Player? player = null;
         var tick = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         tick.Tick += (_, _) =>
         {
-            if (player is { } p && p.Length > 0) progress.Value = Math.Clamp(p.Position, 0, 1);
+            if (player is { Length: > 0 } p) progress.Value = Math.Clamp(p.Position, 0, 1);
         };
-        volume.ValueChanged += (_, e) => { if (player is not null) player.Volume = (int)e.NewValue; };
+        volume.ValueChanged += (_, e) => { if (player != null) player.Volume = (int)e.NewValue; };
+        window.Closing += (_, e) => { if (!canClose) e.Cancel = true; };
 
-        // Страховка: ролик 20 секунд. Если конец так и не пришёл (плеер завис),
-        // через минуту окно всё равно можно закрыть.
         var safety = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
-        safety.Tick += (_, _) => { safety.Stop(); AllowClose(Loc.Text("Закрыть", "Close")); };
+        safety.Tick += (_, _) => AllowClose(Loc.Text("Закрыть", "Close"));
+
+        void AllowClose(string label)
+        {
+            safety.Stop();
+            if (closed || canClose) return;
+            canClose = true;
+            button.IsEnabled = true;
+            button.Opacity = 1;
+            button.Content = label;
+            button.Focus();
+        }
 
         void Fail(string why)
         {
             Log.Warn("App", $"Ролик «что нового» не проигрывается: {why}");
+            if (closed) return;
             AllowClose(Loc.Text("Закрыть", "Close"));
             window.Close();
         }
 
+        // События с потоков VLC могут уже ждать в очереди при закрытии окна.
+        void OnUi(Action action) => window.Dispatcher.BeginInvoke(() => { if (!closed) action(); });
+
         window.Loaded += async (_, _) =>
         {
+            if (closed || opening != null) return;
             if (!offscreenTest) window.Activate();
             safety.Start();
             try
             {
-                // Загрузка модулей LibVLC ощутима, окну она мешать не должна
-                (engine, player, media) = await Task.Run(() =>
-                {
-                    LibVLCSharp.Shared.Core.Initialize();
-                    var e = new LibVLCSharp.Shared.LibVLC("--no-video-title-show", "--quiet",
-                                                          "--audio-resampler=speex_resampler");
-                    var p = new LibVLCSharp.Shared.MediaPlayer(e) { EnableHardwareDecoding = true };
-                    return (e, p, new LibVLCSharp.Shared.Media(e, new Uri(path)));
-                });
-                if (!window.IsVisible)
-                {
-                    var (earlyE, earlyP, earlyM) = (engine, player, media);
-                    engine = null; player = null; media = null;
-                    _ = Task.Run(() =>
-                    {
-                        earlyM?.Dispose();
-                        earlyP?.Dispose();
-                        earlyE?.Dispose();
-                    });
-                    return;
-                }
-                player.EndReached += (_, _) => window.Dispatcher.BeginInvoke(() =>
+                opening = Task.Run(() => Playback.Open(path, offscreenTest));
+                var session = await opening;
+                if (closed) return;
+                player = session.Player;
+                player.EndReached += (_, _) => OnUi(() =>
                 {
                     progress.Value = 1;
                     Log.Info("App", "Ролик «что нового» досмотрен до конца");
                     AllowClose(Loc.Text("Отлично", "Great"));
                     if (offscreenTest) window.Close();
                 });
-                player.EncounteredError += (_, _) => window.Dispatcher.BeginInvoke(() => Fail(Loc.Text("ошибка LibVLC", "LibVLC error")));
-                player.Playing += (_, _) => window.Dispatcher.BeginInvoke(() => player.Volume = (int)volume.Value);
+                player.EncounteredError += (_, _) => OnUi(() => Fail(Loc.Text("ошибка LibVLC", "LibVLC error")));
+                player.Playing += (_, _) => OnUi(() => session.Player.Volume = (int)volume.Value);
                 view.MediaPlayer = player;
-                if (!player.Play(media)) { Fail(Loc.Text("LibVLC не принял файл", "LibVLC rejected this file")); return; }
+                if (!player.Play(session.Media)) { Fail(Loc.Text("LibVLC не принял файл", "LibVLC rejected this file")); return; }
                 tick.Start();
             }
             catch (Exception ex) { Fail(ex.Message); }
@@ -242,21 +288,17 @@ public static class WhatsNewVideo
 
         window.Closed += (_, _) =>
         {
+            closed = true;
             tick.Stop();
             safety.Stop();
-            view.MediaPlayer = null;
-            // Остановка LibVLC в фоне: из потока окна она может подвиснуть (см. редактор)
-            var (e, p, m) = (engine, player, media);
-            engine = null; player = null; media = null;
-            window.Tag = Task.Run(() =>
+            player = null;
+            PreviewCleanup.Run("Отключение ролика", () => view.MediaPlayer = null);
+            // Учитываем и закрытие, пока VLC ещё загружает модули.
+            window.Tag = opening is { } pending ? Task.Run(async () =>
             {
-                try { p?.Stop(); } catch { }
-                m?.Dispose();
-                p?.Dispose();
-                e?.Dispose();
-            });
+                try { (await pending.ConfigureAwait(false)).Dispose(); }
+                catch (Exception ex) when (pending.IsFaulted) { Log.Warn("App", $"Загрузка VLC: {ex.Message}"); }
+            }) : Task.CompletedTask;
         };
-
-        return window;
     }
 }

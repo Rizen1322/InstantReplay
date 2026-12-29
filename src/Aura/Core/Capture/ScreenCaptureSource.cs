@@ -45,6 +45,7 @@ internal sealed class ScreenCaptureSource : IScreenCapture
     public void Start() => _inner.Start();
     public void Stop() => _inner.Stop();
     public bool StopCompleted => _inner.StopCompleted;
+    public Task? PendingStop => _inner.PendingStop;
     public void Dispose() => _inner.Dispose();
 
     private static nint GetMonitorHandle(string identity)

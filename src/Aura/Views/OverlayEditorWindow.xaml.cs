@@ -19,7 +19,7 @@ internal partial class OverlayEditorWindow : Window
         public PluginSession Session { get; } = session;
         public string Title { get; } = title;
         internal readonly Image Preview = new() { Stretch = Stretch.Fill };
-        internal OverlayImage Layer = session.Layer!;
+        internal OverlayImage? Layer = session.Layer;
         internal OverlayPlacement? Placement = session.Layer!.Placement;
         internal Rect Bounds;
         internal CancellationTokenRegistration Stop;
@@ -27,7 +27,8 @@ internal partial class OverlayEditorWindow : Window
 
     private readonly List<Item> _items = [];
     private Item Selected => (Item)LayerPicker.SelectedItem;
-    private OverlayImage Current => Selected.Layer;
+    private bool CanEdit => LayerPicker.SelectedItem is Item { Layer: not null };
+    private OverlayImage Current => Selected.Layer!;
     private Rect Bounds => Selected.Bounds;
     private Rect _start;
     private Point _mouse;
@@ -57,12 +58,16 @@ internal partial class OverlayEditorWindow : Window
         LayerPicker.SelectedItem = _items.Find(i => i.Session == selected) ?? _items[^1];
         Surface.SizeChanged += (_, _) => Redraw();
         Tools.SizeChanged += (_, _) => PositionTools();
+        bool watching = false;
         Loaded += (_, _) =>
         {
+            if (watching) return;
+            watching = true;
             foreach (var item in _items)
             {
                 item.Session.PropertyChanged += PreviewChanged;
                 item.Stop = item.Session.Stopping.Register(() => Dispatcher.InvokeAsync(() => Remove(item)));
+                UpdatePreview(item);
             }
             Redraw();
         };
@@ -84,9 +89,9 @@ internal partial class OverlayEditorWindow : Window
         if (!_items.Remove(item)) return;
         Unsubscribe(item);
         if (_items.Count == 0) { Close(); return; }
-        if (Selected == item) LayerPicker.SelectedItem = _items[^1];
         Stage.Children.Remove(item.Preview);
         LayerPicker.Items.Remove(item);
+        SelectAvailableLayer();
         Redraw();
     }
 
@@ -121,21 +126,47 @@ internal partial class OverlayEditorWindow : Window
 
     private void PreviewChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName != nameof(PluginSession.Preview) || sender is not PluginSession { Layer: { } layer } session) return;
-        // Keep the last preview for transient overlays between notifications.
-        var item = _items.First(i => i.Session == session);
-        item.Preview.Source = session.Preview;
+        if (e.PropertyName != nameof(PluginSession.Preview) || sender is not PluginSession session) return;
+        if (_items.Find(i => i.Session == session) is { } item) UpdatePreview(item);
+    }
+
+    // SetOverlay(null) скрывает слой, но сессия осталась активной. Черновик
+    // позиции сохраняем в памяти до следующего изображения этой же сессии.
+    private void UpdatePreview(Item item)
+    {
         var last = item.Layer;
-        item.Layer = layer;
-        if (last.Width != layer.Width || last.Height != layer.Height || last.Corner != layer.Corner || last.Margin != layer.Margin)
-            Redraw();
+        item.Layer = item.Session.Layer;
+        item.Preview.Source = item.Session.Preview;
+        if (item.Layer is not { } layer)
+        {
+            if (last is null) return;
+            item.Preview.Visibility = Visibility.Collapsed;
+            item.Bounds = Rect.Empty;
+            LayerPicker.Items.Remove(item);
+            SelectAvailableLayer();
+        }
+        else if (last is null)
+        {
+            item.Preview.Visibility = Visibility.Visible;
+            int position = _items.TakeWhile(other => other != item).Count(other => other.Layer is not null);
+            LayerPicker.Items.Insert(position, item);
+            SelectAvailableLayer();
+        }
+        else if (last.Width == layer.Width && last.Height == layer.Height &&
+                 last.Corner == layer.Corner && last.Margin == layer.Margin) return;
+        Redraw();
+    }
+
+    private void SelectAvailableLayer()
+    {
+        if (!CanEdit && LayerPicker.Items.Count != 0) LayerPicker.SelectedIndex = 0;
     }
 
     private void LayerChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (LayerPicker.SelectedItem == null) return;
         Box.ReleaseMouseCapture();
-        foreach (var item in _items) Panel.SetZIndex(item.Preview, item == Selected ? 1 : 0);
+        _handle = null;
+        foreach (var item in _items) Panel.SetZIndex(item.Preview, item == LayerPicker.SelectedItem ? 1 : 0);
         Redraw();
     }
 
@@ -155,15 +186,25 @@ internal partial class OverlayEditorWindow : Window
 
     private void Redraw()
     {
-        if (W <= 0 || H <= 0 || LayerPicker.SelectedItem == null) return;
+        bool active = CanEdit;
+        Box.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+        LayerPicker.IsEnabled = Zoom.IsEnabled = Grow.IsEnabled = Shrink.IsEnabled =
+            ResetSelected.IsEnabled = ApplyLayout.IsEnabled = active;
+        ClearGuides();
+        if (!active)
+        {
+            Info.Text = Loc.Text("Нет активных оверлеев.", "No active overlays.");
+            return;
+        }
+        if (W <= 0 || H <= 0) return;
         foreach (var item in _items)
         {
-            item.Bounds = OverlayPlacement.Bounds(item.Layer, W, H, item.Placement);
+            if (item.Layer is not { } layer) continue;
+            item.Bounds = OverlayPlacement.Bounds(layer, W, H, item.Placement);
             Place(item.Preview, item.Bounds);
         }
         Place(Box, Bounds);
         UpdateTools();
-        ClearGuides();
     }
 
     private void UpdateTools()
@@ -179,7 +220,7 @@ internal partial class OverlayEditorWindow : Window
 
     private void PositionTools()
     {
-        if (_items.Count == 0 || Tools.ActualWidth <= 0 || LayerPicker.SelectedItem == null) return;
+        if (!CanEdit || Tools.ActualWidth <= 0) return;
         // Try the opposite edge first, then the corners if another plugin is there.
         bool bottom = Bounds.Top + Bounds.Height / 2 <= H / 2;
         foreach (bool below in new[] { bottom, !bottom })
@@ -223,7 +264,7 @@ internal partial class OverlayEditorWindow : Window
         Consider(extent / 2, size / 2);
         foreach (var item in _items)
         {
-            if (item == Selected) continue;
+            if (item == Selected || item.Layer is null) continue;
             var r = item.Bounds;
             double first = horizontal ? r.Left : r.Top, last = horizontal ? r.Right : r.Bottom;
             Consider(first, 0);
@@ -242,6 +283,7 @@ internal partial class OverlayEditorWindow : Window
 
     internal void Move(double x, double y, double scale, bool snap = false)
     {
+        if (!CanEdit || W <= 0 || H <= 0) return;
         scale = Math.Clamp(scale, OverlayPlacement.MinScale, Math.Max(OverlayPlacement.MinScale, MaxZoom));
         double w = Current.Width * scale * H / 1080, h = Current.Height * scale * H / 1080;
         ClearGuides();
@@ -260,6 +302,7 @@ internal partial class OverlayEditorWindow : Window
     private void BeginDrag(object sender, MouseButtonEventArgs e)
     {
         if (sender is Image { Tag: Item item }) LayerPicker.SelectedItem = item;
+        if (!CanEdit) return;
         _mouse = e.GetPosition(Surface);
         _start = Bounds;
         _handle = (e.OriginalSource as Border)?.Tag as string;
@@ -269,7 +312,7 @@ internal partial class OverlayEditorWindow : Window
 
     private void Drag(object sender, MouseEventArgs e)
     {
-        if (!Box.IsMouseCaptured) return;
+        if (!CanEdit || !Box.IsMouseCaptured) return;
         var delta = e.GetPosition(Surface) - _mouse;
         if (_handle == null)
         {
@@ -295,7 +338,7 @@ internal partial class OverlayEditorWindow : Window
 
     private void Resize(double value)
     {
-        if (H <= 0 || W <= 0) return;
+        if (!CanEdit || H <= 0 || W <= 0) return;
         value = Math.Clamp(value, OverlayPlacement.MinScale, Math.Max(OverlayPlacement.MinScale, MaxZoom));
         double offset = (Scale - value) * H / 2160;
         Move(Bounds.X + Current.Width * offset, Bounds.Y + Current.Height * offset, value);
@@ -308,25 +351,31 @@ internal partial class OverlayEditorWindow : Window
 
     private void Wheel(object sender, MouseWheelEventArgs e)
     {
-        if (LayerPicker.IsDropDownOpen) return;
+        if (!CanEdit || LayerPicker.IsDropDownOpen) return;
         if (e.OriginalSource is Image { Tag: Item item }) LayerPicker.SelectedItem = item;
         Resize(Scale * Math.Pow(1.08, e.Delta / 120.0));
         e.Handled = true;
     }
 
-    private void Smaller(object sender, RoutedEventArgs e) => Resize(Scale / 1.1);
-    private void Larger(object sender, RoutedEventArgs e) => Resize(Scale * 1.1);
-    private void Reset(object sender, RoutedEventArgs e) { Selected.Placement = null; Redraw(); }
+    private void Smaller(object sender, RoutedEventArgs e) { if (CanEdit) Resize(Scale / 1.1); }
+    private void Larger(object sender, RoutedEventArgs e) { if (CanEdit) Resize(Scale * 1.1); }
+    private void Reset(object sender, RoutedEventArgs e)
+    {
+        if (!CanEdit) return;
+        Selected.Placement = null;
+        Redraw();
+    }
 
     private void KeyPressed(object sender, KeyEventArgs e)
     {
-        if (LayerPicker.IsDropDownOpen) return;
+        if (!CanEdit || LayerPicker.IsDropDownOpen) return;
         bool shift = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
         double n = (shift ? 10 : 1) / VisualTreeHelper.GetDpi(this).DpiScaleX;
         switch (e.Key)
         {
             case Key.Tab:
-                LayerPicker.SelectedIndex = (LayerPicker.SelectedIndex + (shift ? -1 : 1) + _items.Count) % _items.Count;
+                int count = LayerPicker.Items.Count;
+                LayerPicker.SelectedIndex = (LayerPicker.SelectedIndex + (shift ? -1 : 1) + count) % count;
                 break;
             case Key.Left: Move(Bounds.X - n, Bounds.Y, Scale); break;
             case Key.Right: Move(Bounds.X + n, Bounds.Y, Scale); break;
@@ -341,9 +390,10 @@ internal partial class OverlayEditorWindow : Window
 
     private void Save(object sender, RoutedEventArgs e)
     {
+        if (!CanEdit) return;
         try
         {
-            PluginSession.SavePlacements(_items.Select(i => (i.Session, i.Placement)));
+            PluginSession.SavePlacements(_items.Where(i => i.Layer is not null).Select(i => (i.Session, i.Placement)));
             DialogResult = true;
         }
         catch (Exception ex)

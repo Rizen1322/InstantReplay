@@ -1,11 +1,49 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Windows.Controls;
 using Aura.Core.Encoding;
 using Aura.Core.Engine;
 
 static void Require(bool ok, string message) { if (!ok) throw new Exception(message); }
 const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
 var engineType = typeof(ReplayEngine);
+if (args is ["--process-audio"])
+{
+    // Собственный молчащий процесс без дочерних программ. Нет перехода на устройство вывода.
+    using var current = System.Diagnostics.Process.GetCurrentProcess();
+    int baseline = 0;
+    for (int i = 0; i <= 12; i++)
+    {
+        var timeline = new Aura.Core.Audio.AudioTimeline(0, 2);
+        using (var source = new Aura.Core.Audio.WasapiSource(current.Id, current.ProcessName, timeline))
+        {
+            Require(source.DeviceId is null && source.ProcessId == current.Id, "Unexpected loopback target");
+            Thread.Sleep(30);
+            Require(!source.HasFailed, "Self-process loopback failed");
+        }
+        if (i is 0 or 12)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            current.Refresh();
+            if (i == 0) baseline = current.HandleCount;
+        }
+    }
+    int delta = current.HandleCount - baseline;
+    Require(delta <= 4, $"Loopback leaked {delta} handles");
+    Console.WriteLine($"PASS: 12 self-process loopback cycles on MTA, handle delta {delta}");
+    return;
+}
+if (args is ["--audio-boundaries", var media])
+{
+    AudioBoundaryCheck.Run(media);
+    return;
+}
+if (args is ["--history", var folder])
+{
+    await ReplayHistoryCheck.Run(folder);
+    return;
+}
 if (args.Contains("--nvenc-shutdown"))
 {
     NvencShutdownCheck.Check();
@@ -32,43 +70,9 @@ if (args.Contains("--desktop-session"))
     return;
 }
 StorageCycleCheck.Run();
-// Замедляем именно диск. Подготовка второго снимка должна начаться
-// немедленно, а публикация и ожидание последней задачи остаются FIFO.
-{
-    var queue = (ReplayEngine)RuntimeHelpers.GetUninitializedObject(engineType);
-    engineType.GetField("_stateSync", Private)!.SetValue(queue, new object());
-    var enqueue = engineType.GetMethod("QueueSave", Private)!;
-    int captures = 0;
-    queue.ReplayCaptured += _ => Interlocked.Increment(ref captures);
-    using var releaseDisk = new ManualResetEventSlim();
-    using var prepared = new ManualResetEventSlim();
-    var writes = new System.Collections.Concurrent.ConcurrentQueue<int>();
-    void Submit(Func<Action<long>, Action> prepare) => enqueue.Invoke(queue, [10, prepare, null, null]);
-    Submit(account => { account(10); return () => { releaseDisk.Wait(5000); writes.Enqueue(1); }; });
-    Submit(account => { account(20); prepared.Set(); return () => writes.Enqueue(2); });
-    var last = (Task)engineType.GetField("_saveTask", Private)!.GetValue(queue)!;
-    try
-    {
-        Require(prepared.Wait(3000) && captures == 2, "Second clip waited for the disk before capture");
-        Require(!last.IsCompleted && writes.IsEmpty, "Second publication bypassed the first");
-    }
-    finally { releaseDisk.Set(); }
-    await last.WaitAsync(TimeSpan.FromSeconds(5));
-    Require(writes.SequenceEqual([1, 2]), "Publication order or tail wait broken");
-    Require((long)engineType.GetField("_queuedAudioBytes", Private)!.GetValue(queue)! == 0 &&
-            (int)engineType.GetField("_saveCount", Private)!.GetValue(queue)! == 0, "Save queue leaked resources");
-    int failures = 0;
-    queue.SaveFailed += _ => Interlocked.Increment(ref failures);
-    Submit(account => { account(10); account(20); throw new System.IO.IOException("Simulated preparation failure"); });
-    Submit(account => () => throw new System.IO.IOException("Simulated disk failure"));
-    Submit(account => () => writes.Enqueue(3));
-    var tail = (Task)engineType.GetField("_saveTask", Private)!.GetValue(queue)!;
-    await tail.WaitAsync(TimeSpan.FromSeconds(5));
-    Require(failures == 2 && writes.SequenceEqual([1, 2, 3]), "A failed clip blocked the queue");
-    Require((long)engineType.GetField("_queuedAudioBytes", Private)!.GetValue(queue)! == 0,
-        "Failed preparation leaked audio accounting");
-    Console.WriteLine("PASS: independent capture, FIFO writes, tail wait and queued audio accounting");
-}
+DiagnosticCleanupCheck.Run();
+ReplayModeCheck.Run();
+await SaveQueueCheck.Run();
 var encoderType = typeof(VideoEncoder);
 var engine = (ReplayEngine)RuntimeHelpers.GetUninitializedObject(engineType);
 
@@ -186,6 +190,16 @@ int leakedHandles = self.HandleCount - handlesBefore;
 Require(leakedHandles <= 4, "Failed WASAPI constructors leaked handles: " + leakedHandles);
 Console.WriteLine($"PASS: 128 missing-device WASAPI failures, no fallback, handle delta {leakedHandles}");
 
+using (var current = System.Diagnostics.Process.GetCurrentProcess())
+{
+    var selves = Aura.Core.Audio.ProcessLoopback.Targets([current.ProcessName]);
+    var ownProcess = selves.Single(process => process.Id == current.Id);
+    Require(Aura.Core.Audio.ProcessLoopback.StillRunning(ownProcess), "Cannot recognize own audio process");
+    Require(!Aura.Core.Audio.ProcessLoopback.StillRunning(ownProcess with { Started = ownProcess.Started - 1 }),
+        "Reused PID incorrectly counted as previous process");
+    Console.WriteLine("PASS: verified the identity of the synthetic test process without recording it");
+}
+
 Exception? dispatchError = null;
 // Загрузка WPF на холодной Windows-машине не входит в бюджет доставки события.
 using var dispatchReady = new ManualResetEventSlim();
@@ -195,6 +209,21 @@ var dispatchThread = new Thread(() =>
     var dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
     try
     {
+        const string headset = "test-selected-headset";
+        var picker = new ComboBox();
+        picker.Items.Add(new ComboBoxItem { Content = "Default" });
+        Aura.Views.AudioPage.SelectTag(picker, headset);
+        Require(picker.SelectedItem is ComboBoxItem { Tag: headset } && picker.Items.Count == 2,
+            "Missing audio device silently changed to default");
+        var preserved = ((ComboBoxItem)picker.SelectedItem).Tag as string;
+        picker.Items.RemoveAt(1);
+        var connected = new ComboBoxItem { Tag = headset, Content = "Reconnected" };
+        picker.Items.Add(connected);
+        Aura.Views.AudioPage.SelectTag(picker, preserved);
+        Require(picker.SelectedItem == connected && picker.Items.Count == 2, "Headset selection was lost");
+        Aura.Views.AudioPage.SelectTag(picker, null);
+        Require(picker.SelectedIndex == 0, "Explicit choice of default audio device was ignored");
+        Console.WriteLine("PASS: missing headset retained its ID until explicit selection");
         var ui = new Aura.Core.Notifications.UiDispatcher(dispatcher);
         var frame = new System.Windows.Threading.DispatcherFrame();
         bool invoked = false;
@@ -338,7 +367,9 @@ foreach (var error in new[] { Vortice.MediaFoundation.ResultCode.TransformStream
 }
 Console.WriteLine("PASS: MFT need-more-input preserves the session; stream-change and real errors request recovery exactly once");
 
-Vortice.Direct3D11.D3D11.D3D11CreateDevice(null, Vortice.Direct3D.DriverType.Hardware,
+bool software = args.Contains("--ci");
+var driver = software ? Vortice.Direct3D.DriverType.Warp : Vortice.Direct3D.DriverType.Hardware;
+Vortice.Direct3D11.D3D11.D3D11CreateDevice(null, driver,
     Vortice.Direct3D11.DeviceCreationFlags.BgraSupport,
     [Vortice.Direct3D.FeatureLevel.Level_11_0],
     out Vortice.Direct3D11.ID3D11Device rotationDevice, out _, out Vortice.Direct3D11.ID3D11DeviceContext rotationContext).CheckError();
@@ -376,7 +407,7 @@ using (rotationContext)
             "DDA GPU rotation mirrored or misplaced pixels: " + rotation);
     }
 }
-Console.WriteLine("PASS: actual GPU pixels at identity,90,180,270 degrees; desktop capture never started");
+Console.WriteLine($"PASS: {driver} D3D11 pixels at identity,90,180,270 degrees; desktop capture never started");
 
 var monitorList = Aura.Core.Capture.MonitorEnumerator.Enumerate();
 foreach (var monitor in monitorList.Where(m => m.Width > 0))
@@ -397,11 +428,10 @@ var ddaType = engineType.Assembly.GetType("Aura.Core.Capture.DesktopDuplicationS
 using (var stoppedDda = (IDisposable)Activator.CreateInstance(ddaType, nonPublic: true)!)
 {
     var stopBounded = engineType.GetMethod("StopCaptureBounded", BindingFlags.Static | BindingFlags.NonPublic)!;
-    // Необязательный контекст диагностики передаётся явно: reflection не
-    // подставляет значения по умолчанию для пропущенных аргументов.
-    Require((bool)stopBounded.Invoke(null, [stoppedDda, null])!, "Idle DDA failed to stop");
+    object?[] stopArgs = [stoppedDda, null, null];
+    Require((bool)stopBounded.Invoke(null, stopArgs)! && stopArgs[2] is null, "Idle DDA failed to stop");
     ddaType.GetField("_threadStuck", Private)!.SetValue(stoppedDda, true);
-    Require(!(bool)stopBounded.Invoke(null, [stoppedDda, null])!, "Stuck DDA reported a safe pipeline teardown");
+    Require(!(bool)stopBounded.Invoke(null, stopArgs)! && stopArgs[2] is null, "Stuck DDA reported a safe pipeline teardown");
 }
 Console.WriteLine("PASS: stop distinguishes completed teardown from a timed-out capture thread");
 
@@ -442,6 +472,8 @@ using (var releaseOldEncoder = new ManualResetEventSlim())
     void SetRecoveryField(string name, object value) => engineType.GetField(name, Private)!.SetValue(recoveringEngine, value);
     SetRecoveryField("_pipeline", oldPipeline);
     SetRecoveryField("_rescueSync", new object());
+    SetRecoveryField("_rescued", new List<ReplayEngine.RescuedPart>());
+    SetRecoveryField("_historyAudio", new Aura.Core.Buffering.SharedAudioBytes());
     SetRecoveryField("_writerTasksSync", new object());
     SetRecoveryField("_writerTasks", new HashSet<Task>());
     SetRecoveryField("_captureTargetSync", new object());
@@ -487,6 +519,9 @@ using (var releaseOldEncoder = new ManualResetEventSlim())
 Console.WriteLine("PASS: real StopLocked detaches a continuing recorder from an abandoned encoder before recovery");
 
 RecordingStopCheck.Check();
+await RecordingShutdownCheck.Run();
+ReplayAudioWindowCheck.Check();
+ReplaySpaceCheck.Check();
 
 var runCommand = typeof(Aura.App).GetMethod("RunEngineCommandAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
 using (var commandEntered = new ManualResetEventSlim())
@@ -524,6 +559,12 @@ using (var releaseStart = new ManualResetEventSlim())
     finally { releaseStart.Set(); await start; }
 }
 Console.WriteLine("PASS: stop requested during startup waits its turn and stops the resulting recording");
+
+if (software)
+{
+    Console.WriteLine("SKIP: NV12/P010 GPU color requires a D3D11 video device. Run without --ci on hardware.");
+    return;
+}
 
 Vortice.Direct3D11.D3D11.D3D11CreateDevice(null, Vortice.Direct3D.DriverType.Hardware,
     Vortice.Direct3D11.DeviceCreationFlags.BgraSupport | Vortice.Direct3D11.DeviceCreationFlags.VideoSupport,

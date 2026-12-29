@@ -12,6 +12,11 @@ namespace Aura.Views;
 public partial class AppSettingsPage : PageBase
 {
     private bool _loading;
+    private int _visit;
+    private readonly Brush _defaultBackdrop;
+    private readonly Func<long> _measureThumbnails;
+    private readonly Func<ImageSource?> _latestFrame;
+    private Task<long>? _thumbnailSize;
     private readonly Button[] _positions = new Button[6];
 
     /// <summary>Порядок кнопок в сетке 3×2: верх слева → низ справа.</summary>
@@ -25,24 +30,41 @@ public partial class AppSettingsPage : PageBase
 
     public override bool FillsWindow => true;
 
-    public AppSettingsPage()
+    public AppSettingsPage() : this(Core.Library.ClipThumbnails.CacheBytes,
+        () => ReplayFilmstrip.Snapshot().LastOrDefault()?.Image) { }
+
+    internal AppSettingsPage(Func<long> measureThumbnails, Func<ImageSource?> latestFrame)
     {
         InitializeComponent();
+        _measureThumbnails = measureThumbnails;
+        _latestFrame = latestFrame;
+        _defaultBackdrop = PositionScreen.Background;
         AddTips(Aside, "app");
         HideAsideWhenNarrow(AsideCol, Aside);
         Duration.ValueChanged += Duration_Changed;
         BuildPositions();
-        Loaded += (_, _) => Load();
     }
 
-    public override void OnShown() => Load();
+    public override void OnShown()
+    {
+        _visit++;
+        Load();
+        ShowScreenBackdrop();
+        _ = ShowThumbCacheSizeAsync();
+    }
+
+    public override void OnHidden()
+    {
+        _visit++;
+        PositionScreen.Background = _defaultBackdrop;
+    }
 
     public override void OnLanguageChanged()
     {
         for (int i = 0; i < _positions.Length; i++)
             _positions[i].ToolTip = PositionName(PositionOrder[i]);
         UpdateStatus.Text = "";
-        Load();
+        if (IsPageActive) Load();
     }
 
     private void BuildPositions()
@@ -75,7 +97,7 @@ public partial class AppSettingsPage : PageBase
         var s = Services.Settings.Current;
 
         SelectTag(LanguageChoice, s.Language.ToString());
-        AutoStart.IsChecked = s.AutoStartWithWindows;
+        UpdateStartupStatus();
         StartInTray.IsChecked = s.StartMinimizedToTray;
         AutoBuffer.IsChecked = s.AutoStartReplayBuffer;
 
@@ -87,7 +109,6 @@ public partial class AppSettingsPage : PageBase
         HighlightPosition(s.NotificationPosition);
 
         MarkOn(Themes, s.Theme.ToString());
-        ShowScreenBackdrop();
         SelectTag(Scale, s.UiScale switch
         {
             0 => "0", 0.9 => "0.9", 1 => "1", 1.15 => "1.15", 1.35 => "1.35", _ => "0"
@@ -99,41 +120,41 @@ public partial class AppSettingsPage : PageBase
         // Обновление могли уже найти при запуске — показываем его сразу, вместе
         // с кнопкой установки. Иначе переход по карточке «Есть обновление»
         // приводил на страницу, где ничего про обновление не сказано.
-        if (Services.Updates.Available is { } found)
-        {
-            UpdateStatus.Text = (Loc.English ? $"Version {found.Version} available" : $"Доступна версия {found.Version}");
-            UpdateStatus.Foreground = (Brush)FindResource("AccentTxBrush");
-            InstallButton.Visibility = Visibility.Visible;
-            InstallButton.Tag = found;
-        }
+        if (Services.Updates.Available is { } found) ShowAvailableUpdate(found);
         else if (UpdateStatus.Text.Length == 0) UpdateStatus.Text = Loc.Text("Обновлений не искали", "No checks yet");
-
-        ShowThumbCacheSize();
         _loading = false;
     }
 
     // ---------------- Кэш превью ----------------
 
     /// <summary>Размер кэша считаем в фоне: это обход папки, иногда на тысячи файлов.</summary>
-    private void ShowThumbCacheSize()
+    private async Task ShowThumbCacheSizeAsync()
     {
+        int visit = _visit;
         ThumbCacheSize.Text = Loc.Text("считаю…", "calculating…");
-        _ = Task.Run(() =>
+        var pending = _thumbnailSize is { IsCompleted: false } current ? current :
+            _thumbnailSize = Task.Run(_measureThumbnails);
+        try
         {
-            long bytes = Core.Library.ClipThumbnails.CacheBytes();
-            Dispatcher.BeginInvoke(() => ThumbCacheSize.Text = bytes == 0
-                ? Loc.Text("кэш пуст", "cache is empty")
-                : (Loc.English ? $"{Core.Storage.ByteSize.Format(bytes)} · thumbnails will be regenerated" : $"{Core.Storage.ByteSize.Format(bytes)}: кадры карточек, соберутся заново"));
-        });
+            long bytes = await pending;
+            if (_visit != visit || pending != _thumbnailSize) return;
+            ThumbCacheSize.Text = bytes == 0 ? Loc.Text("кэш пуст", "cache is empty")
+                : (Loc.English ? $"{Core.Storage.ByteSize.Format(bytes)} · thumbnails will be regenerated" : $"{Core.Storage.ByteSize.Format(bytes)}: кадры карточек, соберутся заново");
+        }
+        catch (Exception ex)
+        {
+            if (_visit != visit || pending != _thumbnailSize) return;
+            Core.Logging.Log.Warn("UI", $"Подсчёт кэша: {ex.Message}");
+            ThumbCacheSize.Text = Loc.Text("размер недоступен", "size unavailable");
+        }
     }
 
-    private void ClearThumbs_Click(object sender, RoutedEventArgs e)
+    private async void ClearThumbs_Click(object sender, RoutedEventArgs e)
     {
-        _ = Task.Run(() =>
-        {
-            Core.Library.ClipThumbnails.ClearCache();
-            Dispatcher.BeginInvoke(ShowThumbCacheSize);
-        });
+        try { await Task.Run(Core.Library.ClipThumbnails.ClearCache); }
+        catch (Exception ex) { Core.Logging.Log.Warn("UI", $"Очистка кэша: {ex.Message}"); }
+        _thumbnailSize = null;
+        if (IsPageActive) await ShowThumbCacheSizeAsync();
     }
 
     /// <summary>Отметить выбранную кнопку в ряду: Tag="on" включает подсветку стиля.</summary>
@@ -150,23 +171,31 @@ public partial class AppSettingsPage : PageBase
     /// </summary>
     private void ShowScreenBackdrop()
     {
-        var frames = ReplayFilmstrip.Snapshot();
-        if (frames.Count > 0)
+        if (_latestFrame() is { } frame)
         {
-            SetBackdrop(frames[^1].Image);
+            SetBackdrop(frame);
             return;
         }
+        int visit = _visit;
         string folder = Services.Settings.Current.ScreenshotFolder;
         _ = Task.Run(() =>
         {
             try
             {
                 if (!Directory.Exists(folder)) return;
-                var file = new DirectoryInfo(folder)
-                    .EnumerateFiles("*.*", SearchOption.AllDirectories)
-                    .Where(f => f.Extension is ".png" or ".jpg" or ".jpeg")
-                    .OrderByDescending(f => f.LastWriteTimeUtc)
-                    .FirstOrDefault();
+                var options = new EnumerationOptions
+                {
+                    RecurseSubdirectories = true,
+                    IgnoreInaccessible = true,
+                    AttributesToSkip = FileAttributes.ReparsePoint
+                };
+                FileInfo? file = null;
+                foreach (var candidate in new DirectoryInfo(folder).EnumerateFiles("*", options))
+                {
+                    if (Volatile.Read(ref _visit) != visit) return;
+                    if (candidate.Extension.ToLowerInvariant() is not (".png" or ".jpg" or ".jpeg")) continue;
+                    if (file is null || candidate.LastWriteTimeUtc > file.LastWriteTimeUtc) file = candidate;
+                }
                 if (file is null) return;
                 var image = new System.Windows.Media.Imaging.BitmapImage();
                 image.BeginInit();
@@ -175,9 +204,9 @@ public partial class AppSettingsPage : PageBase
                 image.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
                 image.EndInit();
                 image.Freeze();
-                Dispatcher.BeginInvoke(() => SetBackdrop(image));
+                Dispatcher.BeginInvoke(() => { if (_visit == visit) SetBackdrop(image); });
             }
-            catch { }
+            catch (Exception ex) { Core.Logging.Log.Warn("UI", $"Фон уведомлений: {ex.Message}"); }
         });
     }
 
@@ -206,25 +235,39 @@ public partial class AppSettingsPage : PageBase
         Services.Settings.Update(s => s.Language = language, "language");
     }
 
+    internal void UpdateStartupStatus()
+    {
+        bool wanted = Services.Settings.Current.AutoStartWithWindows;
+        AutoStart.IsChecked = StartupManager.Actual ?? wanted;
+        StartupWarning.Visibility = StartupManager.Error is null ? Visibility.Collapsed : Visibility.Visible;
+        StartupWarning.Text = StartupManager.Error is not { } error ? "" :
+            (StartupManager.Actual is null
+                ? Loc.Text("Не удалось проверить автозапуск. ", "Startup status unavailable. ")
+                : Loc.Text("Не удалось изменить автозапуск. ", "Startup change failed. ")) +
+            (wanted ? Loc.Text("Выбрано включение. ", "Requested on. ") : Loc.Text("Выбрано отключение. ", "Requested off. ")) + error;
+    }
+
     private void System_Changed(object sender, RoutedEventArgs e)
     {
         if (_loading) return;
         Services.Settings.Update(s =>
         {
-            s.AutoStartWithWindows = AutoStart.IsChecked == true;
+            if (ReferenceEquals(sender, AutoStart)) s.AutoStartWithWindows = AutoStart.IsChecked == true;
             s.StartMinimizedToTray = StartInTray.IsChecked == true;
             s.AutoStartReplayBuffer = AutoBuffer.IsChecked == true;
             s.ShowNotifications = ShowNotifications.IsChecked == true;
             s.CheckForUpdates = CheckUpdates.IsChecked == true;
             s.CheckNvidiaDriver = DriverWatch.IsChecked == true;
         }, "system");
+        UpdateStartupStatus();
     }
 
     /// <summary>Общий выключатель уведомлений заодно убирает их настройки с глаз.</summary>
     private void Notifications_Changed(object sender, RoutedEventArgs e)
     {
         UpdateNotificationOptions();
-        System_Changed(sender, e);
+        if (!_loading) Services.Settings.Update(s => s.ShowNotifications = ShowNotifications.IsChecked == true,
+            "notifications");
     }
 
     private void UpdateNotificationOptions()
@@ -249,13 +292,13 @@ public partial class AppSettingsPage : PageBase
     {
         DurationValue.Text = Duration.Value.ToString("0.#", Loc.Culture) + Loc.Text(" с", " s");
         if (_loading) return;
-        Services.Settings.UpdateDeferred(s => s.NotificationDurationSeconds = Duration.Value, "ui");
+        Services.Settings.UpdateDeferred(s => s.NotificationDurationSeconds = Duration.Value, "notifications");
     }
 
     private void Position_Click(object sender, RoutedEventArgs e)
     {
         if (((Button)sender).Tag is not NotificationPosition position) return;
-        Services.Settings.Update(s => s.NotificationPosition = position, "ui");
+        Services.Settings.Update(s => s.NotificationPosition = position, "notifications");
         HighlightPosition(position);
         Services.Notifications.Show(NotificationKind.ReplayOn, Loc.Text("Уведомления теперь здесь", "Notifications will appear here"));
     }
@@ -293,7 +336,7 @@ public partial class AppSettingsPage : PageBase
         {
             s.SaveSound = sound;
             if (customPath is not null) s.CustomSaveSoundPath = customPath;
-        }, "ui");
+        }, "notifications");
         MarkOn(Sounds, sound.ToString());
         PlaySound_Click(sender, e);
     }
@@ -317,20 +360,32 @@ public partial class AppSettingsPage : PageBase
     private void Theme_Click(object sender, RoutedEventArgs e)
     {
         var theme = Enum.Parse<AppTheme>(((Button)sender).Uid);
+        if (theme == Services.Settings.Current.Theme) return;
         MarkOn(Themes, theme.ToString());
         Services.Settings.Update(s => s.Theme = theme, "ui");
-        App.ApplyTheme(theme);
     }
 
     private void Scale_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (_loading || Scale.SelectedItem is not ListBoxItem item) return;
         double value = double.Parse((string)item.Tag, System.Globalization.CultureInfo.InvariantCulture);
-        Services.Settings.Update(s => s.UiScale = value, "ui");
-        (Window.GetWindow(this) as MainWindow)?.ApplyUiScale(value);
+        if (value != Services.Settings.Current.UiScale) Services.Settings.Update(s => s.UiScale = value, "scale");
     }
 
     // ---------------- Обновления ----------------
+
+    internal void ShowAvailableUpdate(UpdateInfo found, bool manual = false)
+    {
+        if (UpdateProgress.Visibility == Visibility.Visible || (!manual && !CheckButton.IsEnabled)) return;
+        UpdateStatus.Text = UpdateAvailableText(found.Version);
+        UpdateStatus.Foreground = (Brush)FindResource("AccentTxBrush");
+        InstallButton.Visibility = Visibility.Visible;
+        InstallButton.Tag = found;
+    }
+
+    private static string UpdateAvailableText(string version) => Loc.English
+        ? $"Version {version} available. Aura will restart to install it."
+        : $"Доступна версия {version}. Для установки Aura перезапустится.";
 
     private async void Check_Click(object sender, RoutedEventArgs e)
     {
@@ -344,14 +399,10 @@ public partial class AppSettingsPage : PageBase
             {
                 UpdateStatus.Text = (Loc.English ? $"Up to date · {UpdateService.CurrentVersion.ToString(3)} · {DateTime.Now:HH:mm:ss}" : $"Установлена последняя версия {UpdateService.CurrentVersion.ToString(3)} · {DateTime.Now:HH:mm:ss}");
                 InstallButton.Visibility = Visibility.Collapsed;
+                InstallButton.Tag = null;
             }
-            else
-            {
-                UpdateStatus.Text = (Loc.English ? $"Version {info.Version} available" : $"Доступна версия {info.Version}");
-                UpdateStatus.Foreground = (Brush)FindResource("AccentTxBrush");
-                InstallButton.Visibility = Visibility.Visible;
-                InstallButton.Tag = info;
-            }
+            else ShowAvailableUpdate(info, manual: true);
+            (Window.GetWindow(this) as MainWindow)?.RefreshUpdateCard();
         }
         catch (Exception ex) { UpdateStatus.Text = Loc.Text("Не удалось проверить: ", "Check failed · ") + ex.Message; }
         finally { CheckButton.IsEnabled = true; }
@@ -361,7 +412,7 @@ public partial class AppSettingsPage : PageBase
     /// Начать установку сразу, без второго клика.
     ///
     /// Зовётся из карточки «Есть обновление» в боковой колонке: она уже подписана
-    /// «Нажми, чтобы поставить», и требовать после неё ещё одного нажатия по
+    /// «Обновить и перезапустить», и требовать после неё ещё одного нажатия по
     /// «Обновить» на открывшейся странице — обманывать эту подпись.
     /// Если обновления нет или установка уже идёт, ничего не делаем.
     /// </summary>
@@ -383,28 +434,40 @@ public partial class AppSettingsPage : PageBase
         UpdateProgress.Visibility = Visibility.Visible;
         try
         {
-            var progress = new Progress<double>(value => UpdateProgress.Value = value);
-
-            // Установщик приезжает под замком и остаётся под ним до Process.Start:
-            // подменить проверенный файл между проверкой и запуском нельзя.
-            // LaunchInstaller снимает замок сам, поэтому using — только на случай,
-            // когда до запуска дело не дошло.
-            using var installer = await Services.Updates.DownloadAsync(info, progress);
-
-            // Установщик сам погасит приложение, обновит файлы и запустит новую версию
+            string busy = Loc.Text("Завершите запись или сохранение файла и повторите.",
+                                   "Finish recording or saving and try again.");
+            if (!App.Installation.CanInstall) throw new InvalidOperationException(busy);
             string? root = Core.SystemIntegration.UpdateService.InstallRoot;
-            // В фоне: запуск ждёт до 2.5 с, не упал ли установщик сразу
-            if (root is null || !await Task.Run(() => Core.SystemIntegration.UpdateService.LaunchInstaller(installer, root)))
-                throw new InvalidOperationException(Loc.Text("не удалось запустить установщик. Скачай его вручную: ", "Could not start the installer. Download it manually from ") +
-                                                    "github.com/Rizen1322/InstantReplay/releases");
+            if (root is null)
+                throw new InvalidOperationException(Loc.Text(
+                    "Не найдена папка установки Aura.", "Could not locate the Aura installation folder."));
 
-            // Закрываемся сами и штатно, настройки сохраняются. Идущая запись в
-            // файл при этом выбрасывается: человек сам нажал «Обновить».
-            Services.Engine.DiscardRecordingForExit();
-            (Application.Current as App)?.ExitApp();
+            string app = Path.Combine(root, "app");
+            void CheckStorageFolders()
+            {
+                var settings = Services.Settings.Current;
+                if (Core.SystemIntegration.InstallLocation.IsInside(settings.ConfiguredSaveRootPath, app) ||
+                    Core.SystemIntegration.InstallLocation.IsInside(settings.ScreenshotFolder, app))
+                    throw new IOException(Loc.Text(
+                        "Перенесите записи и снимки из папки приложения и выберите новые папки в настройках.",
+                        "Move recordings and screenshots outside the application folder and select new folders in Settings."));
+            }
+            CheckStorageFolders();
+            var progress = new Progress<double>(value => UpdateProgress.Value = value);
+            UpdateStatus.Text = Loc.Text("Скачивание. Перед установкой Aura закроется.",
+                                         "Downloading. Aura will close before installation.");
+            using var installer = await Services.Updates.DownloadAsync(info, progress);
+            CheckStorageFolders();
+            UpdateStatus.Text = Loc.Text("Ожидание установщика…", "Waiting for the installer…");
+            // Пока шло скачивание, могла начаться запись. Повторно проверяем
+            // состояние уже под той же блокировкой, что и команды старта записи.
+            if (!await App.Installation.TryLaunchAsync(() => Task.Run(() =>
+                    Core.SystemIntegration.UpdateService.LaunchInstallerAsync(installer, root))))
+                throw new InvalidOperationException(busy);
         }
         catch (Exception ex)
         {
+            Core.Logging.Log.Warn("Update", $"Установка обновления: {ex}");
             UpdateStatus.Text = Loc.Text("Не удалось обновить: ", "Update failed · ") + ex.Message;
             UpdateProgress.Visibility = Visibility.Collapsed;
             InstallButton.IsEnabled = true;
@@ -423,12 +486,16 @@ public partial class AppSettingsPage : PageBase
     {
         try
         {
-            if (Directory.Exists(path))
-                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{path}\"") { UseShellExecute = true });
-            else if (File.Exists(path))
-                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
+            string args = Directory.Exists(path) ? $"\"{path}\"" :
+                File.Exists(path) ? $"/select,\"{path}\"" :
+                throw new FileNotFoundException(Loc.Text("Файл или папка пока не созданы.", "The file or folder does not exist yet."));
+            using var explorer = Process.Start(new ProcessStartInfo("explorer.exe", args) { UseShellExecute = true });
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Core.Logging.Log.Warn("UI", $"Открытие папки настроек: {ex.Message}");
+            Dialogs.Say(Loc.Text("Не удалось открыть папку", "Could not open folder"), ex.Message);
+        }
     }
 
     private void Reset_Click(object sender, RoutedEventArgs e)
@@ -438,8 +505,6 @@ public partial class AppSettingsPage : PageBase
 
         Services.Settings.Reset();
         (Window.GetWindow(this) as MainWindow)?.RevertAllPending();
-        App.ApplyTheme(Services.Settings.Current.Theme);
-        (Window.GetWindow(this) as MainWindow)?.ApplyUiScale(Services.Settings.Current.UiScale);
         Load();
     }
 }

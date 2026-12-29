@@ -30,7 +30,10 @@ internal readonly record struct CaptureHealthSample(
     int FramesEncoded,
     int FramesDuplicated,
     bool GameForeground,
-    TimeSpan Uptime);
+    TimeSpan Uptime)
+{
+    public int RefreshHz { get; init; }
+}
 
 internal readonly record struct CaptureHealthDecision(bool SwitchBackend, string Reason)
 {
@@ -72,21 +75,46 @@ internal sealed class CaptureHealthPolicy
     private int RequiredStarvationSamples =>
         Math.Min(MaxBadWgcSamples, RequiredBadWgcSamples << Math.Min(_starvationSwitches, 6));
     private int _frozenDdaSamples;
+    private double _recentWgcFps;
+
+    internal void BeginSession()
+    {
+        lock (_sync)
+        {
+            _recentWgcFps = 0;
+            _badWgcSamples = _frozenDdaSamples = 0;
+        }
+    }
+
+    private bool WgcInputStalled(CaptureHealthSample sample)
+    {
+        if (sample.Backend != CaptureBackend.Wgc || !sample.GameForeground || sample.TargetFps <= 0)
+        {
+            _recentWgcFps = 0;
+            return false;
+        }
+        double ceiling = sample.RefreshHz > 0 ? Math.Min(sample.TargetFps, sample.RefreshHz) : sample.TargetFps;
+        double usual = _recentWgcFps > 0 ? Math.Min(ceiling, _recentWgcFps) : ceiling;
+        // Лимит игры 15/24/30 к/с сам по себе не свидетельствует о сбое WGC.
+        // Для смены источника требуется устойчивый провал ниже четверти
+        // привычного темпа и ниже 12 к/с либо практически неподвижный источник.
+        int received = sample.FramesReceived;
+        bool low = received <= 1 || received < Math.Min(12, usual * .25);
+        bool starved = sample.Uptime >= Warmup && low &&
+                       sample.FramesEncoded >= sample.TargetFps * .75 &&
+                       sample.FramesDuplicated >= sample.FramesEncoded * .35;
+        // Не обучаемся на самом провале. На прогреве, напротив, измеряем
+        // темп даже у игры с очень низким штатным ограничением.
+        if (!starved && received > 1)
+            _recentWgcFps = _recentWgcFps == 0 ? received : _recentWgcFps * .8 + received * .2;
+        return starved;
+    }
 
     public CaptureHealthDecision Observe(CaptureHealthSample sample, DateTimeOffset now)
     {
         lock (_sync)
         {
-            bool starvedWgc = sample.Backend == CaptureBackend.Wgc &&
-                              sample.Uptime >= Warmup &&
-                              sample.GameForeground &&
-                              sample.TargetFps > 0 &&
-                              // 25%, не 60%: тяжёлая сцена RE4 честно даёт 33–36 fps, и
-                              // пересборка на этом только рвала запись (7 ноября 2026).
-                              // Настоящий отказ WGC — 0–3 кадра в секунду.
-                              sample.FramesReceived < sample.TargetFps * 0.25 &&
-                              sample.FramesEncoded >= sample.TargetFps * 0.75 &&
-                              sample.FramesDuplicated >= sample.FramesEncoded * 0.35;
+            bool starvedWgc = WgcInputStalled(sample);
             bool frozenDda = sample.Backend == CaptureBackend.DesktopDuplication &&
                              sample.Uptime >= Warmup &&
                              sample.GameForeground &&

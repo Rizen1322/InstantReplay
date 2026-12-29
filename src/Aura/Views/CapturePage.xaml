@@ -71,7 +71,7 @@
                                            Style="{StaticResource RowSub}"/>
                             </StackPanel>
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <Slider x:Name="Bitrate" Minimum="4" Maximum="150" TickFrequency="1"
+                                <Slider x:Name="Bitrate" TickFrequency="1"
                                         IsSnapToTickEnabled="True" Width="180"/>
                                 <TextBlock x:Name="BitrateValue" Style="{StaticResource RowValue}" Width="84"
                                            TextAlignment="Right" FontFamily="{DynamicResource DispFont}"

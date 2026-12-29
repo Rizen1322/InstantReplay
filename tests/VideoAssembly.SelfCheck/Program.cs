@@ -12,14 +12,23 @@ using Vortice.MediaFoundation;
 
 static void Require(bool ok, string message) { if (!ok) throw new Exception(message); }
 bool uiOnly = args.Length == 2 && args[0] == "--ui-only";
-bool syncOnly = args.Length >= 1 && args[0] == "--sync-check";
+bool syncOnly = args.Length >= 1 && args[0] is "--sync-check" or "--sync-check-libx264";
 string root = uiOnly ? Path.GetFullPath(args[1]) : Path.GetFullPath(Path.Combine("artifacts", "tests", "assembly-" + Guid.NewGuid().ToString("N")));
 Directory.CreateDirectory(root);
+if (args is ["--editor-integrity" or "--editor-integrity-cpu"] or ["--editor-integrity" or "--editor-integrity-cpu", _])
+{
+    Environment.SetEnvironmentVariable("AURA_DATA_DIR", Path.Combine(root, "profile"));
+    MediaFactory.MFStartup();
+    try { await EditorIntegrityCheck.Run(root, args.ElementAtOrDefault(1), cpuOnly: args[0] == "--editor-integrity-cpu"); }
+    finally { MediaFactory.MFShutdown(); }
+    return;
+}
 if (args is ["--ffmpeg-check", var executable])
 {
     MediaFactory.MFStartup();
+    Aura.Core.Logging.Log.Init(root);
     try { await CompressionCheck.CheckFfmpeg(root, executable); }
-    finally { MediaFactory.MFShutdown(); }
+    finally { Aura.Core.Logging.Log.Shutdown(); MediaFactory.MFShutdown(); }
     return;
 }
 if (args is ["--compression-check"] or ["--compression-check", _])
@@ -30,10 +39,17 @@ if (args is ["--compression-check"] or ["--compression-check", _])
 MediaFactory.MFStartup();
 if (syncOnly)
 {
-    await SyncCheck.Run(args.Length >= 2 ? args[1] : null, Path.Combine(root, "sync"));
-    MediaFactory.MFShutdown();
+    try
+    {
+        Environment.SetEnvironmentVariable("AURA_DATA_DIR", Path.Combine(root, "profile"));
+        bool useLibx264 = args[0] == "--sync-check-libx264";
+        if (useLibx264 && args.Length != 2) throw new ArgumentException("Supply the path to FFmpeg with libx264.");
+        await SyncCheck.Run(args.ElementAtOrDefault(1), Path.Combine(root, "sync"), useLibx264);
+    }
+    finally { MediaFactory.MFShutdown(); }
     return;
 }
+if (args is ["--native-check"]) Aura.Core.Logging.Log.Init(root);
 if (!uiOnly) await CheckClipLibrary(root);
 string? mixedPreviewSource = null;
 async Task<string> Fixture(string name, Color color, int width, int height, double seconds, int frequency)
@@ -125,7 +141,7 @@ using var cancelNative = new CancellationTokenSource();
 try
 {
     await VideoAssembly.RenderAsync(Enumerable.Repeat(parts, 8).SelectMany(p => p).ToArray(), Path.Combine(root, "cancel-native.mp4"),
-        progress: new CancelOnProgress(cancelNative), ct: cancelNative.Token);
+        progress: new CancelOnProgress(cancelNative), ct: cancelNative.Token).WaitAsync(TimeSpan.FromSeconds(30));
     throw new Exception("Running Windows render cancellation ignored");
 }
 catch (OperationCanceledException) { }
@@ -133,6 +149,12 @@ Require(!File.Exists(Path.Combine(root, "cancel-native.mp4")) && !Directory.GetF
 string limited = await VideoAssembly.RenderAsync(parts, Path.Combine(root, "limited.mp4"), targetMegabytes: 1);
 Require(new FileInfo(limited).Length <= 1024 * 1024, "Size limit ignored");
 Console.WriteLine("PASS: overwrite guards, cancellation, partial cleanup, size limit");
+if (args is ["--native-check"])
+{
+    Aura.Core.Logging.Log.Shutdown();
+    MediaFactory.MFShutdown();
+    return;
+}
 if (args.Length > 0)
 {
     string ffmpeg = args[0];
@@ -202,8 +224,7 @@ if (args.Length > 0)
     {
         string editedAudio = Path.Combine(root, "independent-audio-" + renderer + ".mp4");
         if (renderer == "fallback")
-            await (Task)typeof(VideoAssembly).GetMethod("RenderWithVlcAsync", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!
-                .Invoke(null, [new[] { independent }, editedAudio, null, null, CancellationToken.None])!;
+            await VideoAssembly.RenderWithVlcAsync([independent], editedAudio, null, null, CancellationToken.None);
         else await VideoAssembly.RenderAsync([independent], editedAudio, renderer == "ffmpeg" ? ffmpeg : null);
         Mp4Trim.AacClip? edited = null;
         Mp4Trim.MixAudio(editedAudio, Path.ChangeExtension(editedAudio, ".m4a"), tracks => edited = tracks[0]);
@@ -249,7 +270,7 @@ if (args.Length > 0)
     try
     {
         await VideoAssembly.RenderAsync(Enumerable.Repeat(parts, 20).SelectMany(p => p).ToArray(), Path.Combine(root, "cancel-ffmpeg.mp4"), ffmpeg,
-            progress: new CancelOnProgress(cancelRender), ct: cancelRender.Token);
+            progress: new CancelOnProgress(cancelRender), ct: cancelRender.Token).WaitAsync(TimeSpan.FromSeconds(30));
         throw new Exception("Running FFmpeg cancellation ignored");
     }
     catch (OperationCanceledException) { }
@@ -258,15 +279,13 @@ if (args.Length > 0)
     Console.WriteLine("PASS: FFmpeg size limit, foreign MKV, multiple audio tracks, together, explicit track, silence, running cancellation");
     string fallbackRoot = Path.Combine(root, "встроенные кодеки ' проверка");
     Directory.CreateDirectory(fallbackRoot);
-    var fallbackMethod = typeof(VideoAssembly).GetMethod("RenderWithVlcAsync",
-        System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
     VideoSegment[] fallbackParts = [new(twoTrackMp4, TimeSpan.FromSeconds(0.5), TimeSpan.FromSeconds(1.5), 0),
         new(twoTrackMp4, TimeSpan.FromSeconds(1.5), TimeSpan.FromSeconds(2.5), 1),
         new(twoTrackMp4, TimeSpan.Zero, TimeSpan.FromSeconds(0.5))];
     for (int repeat = 0; repeat < 3; repeat++)
     {
         string fallbackOutput = Path.Combine(fallbackRoot, $"fallback-{repeat}.mp4");
-        await (Task)fallbackMethod.Invoke(null, [fallbackParts, fallbackOutput, null, null, CancellationToken.None])!;
+        await VideoAssembly.RenderWithVlcAsync(fallbackParts, fallbackOutput, null, null, CancellationToken.None);
         Require(Math.Abs((await VideoAssembly.ReadInfoAsync(fallbackOutput)).Duration.TotalSeconds - 2.5) < 0.15,
             "Built-in codec fallback changed montage duration");
         Mp4Trim.AacClip? fallbackAudio = null;
@@ -284,8 +303,8 @@ if (args.Length > 0)
     using var cancelFallback = new CancellationTokenSource();
     try
     {
-        await (Task)fallbackMethod.Invoke(null, [fallbackParts, Path.Combine(fallbackRoot, "cancelled.mp4"), null,
-            new CancelOnProgress(cancelFallback), cancelFallback.Token])!;
+        await VideoAssembly.RenderWithVlcAsync(fallbackParts, Path.Combine(fallbackRoot, "cancelled.mp4"), null,
+            new CancelOnProgress(cancelFallback), cancelFallback.Token).WaitAsync(TimeSpan.FromSeconds(30));
         throw new Exception("Running built-in codec cancellation ignored");
     }
     catch (OperationCanceledException) { }

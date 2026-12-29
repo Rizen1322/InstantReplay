@@ -77,10 +77,20 @@ public static class ClipQuery
 {
     private const long Mb = 1024L * 1024L;
 
+    internal static bool MayMatchResolution(string text)
+    {
+        var query = text.Trim();
+        return query.Any(char.IsAsciiDigit) &&
+            query.All(c => char.IsAsciiDigit(c) || c is 'x' or 'X' or '×' or 'p' or 'P' or 'х' or 'Х' or ' ');
+    }
+
     public static List<T> Apply<T>(IEnumerable<T> source, ClipFilter filter, Func<T, ClipQueryFields> selector, DateTime? today = null)
     {
         DateTime localToday = (today ?? DateTime.Today).Date;
         string query = filter.Query.Trim();
+        string resolution = query.ToLowerInvariant().Replace('x', '×').Replace('х', '×').Replace(" ", "");
+        bool height = resolution.EndsWith('p') && int.TryParse(resolution.AsSpan(0, resolution.Length - 1), out _);
+        if (height) resolution = "×" + resolution[..^1];
 
         var filtered = source.Select(item => (Item: item, F: selector(item))).Where(entry =>
         {
@@ -140,7 +150,9 @@ public static class ClipQuery
                     f.Title.Contains(query, StringComparison.CurrentCultureIgnoreCase) ||
                     f.Game.Contains(query, StringComparison.CurrentCultureIgnoreCase) ||
                     f.FileName.Contains(query, StringComparison.CurrentCultureIgnoreCase) ||
-                    (f.Resolution is { Length: > 0 } res && res.Contains(query, StringComparison.CurrentCultureIgnoreCase));
+                    (f.Resolution is { Length: > 0 } res && (height
+                        ? res.EndsWith(resolution, StringComparison.Ordinal)
+                        : res.Contains(resolution, StringComparison.OrdinalIgnoreCase)));
                 if (!match) return false;
             }
 

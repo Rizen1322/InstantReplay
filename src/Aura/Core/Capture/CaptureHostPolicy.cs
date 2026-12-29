@@ -11,6 +11,25 @@ namespace Aura.Core.Capture;
 /// </summary>
 internal static class CaptureHostPolicy
 {
+    public const int StopTimeoutMs = 6000;
+    // Оставить время на подтверждение принудительного завершения и возврат
+    // в движок. Ожидание рабочего потока и штатный выход хоста делят один срок.
+    public const int ForcedExitMs = 1000;
+    public const int GracefulStopMs = StopTimeoutMs - ForcedExitMs - 250;
+
+    // Сигнал ready также будит родителя при отказе Prepare. Не сравнивать
+    // состояния через >= Ready: у Failed и Ended номера тоже больше Ready.
+    internal static void RequireReady(Host.CaptureHostState state, bool signaled, bool exited, int failureHResult)
+    {
+        if (state == Host.CaptureHostState.Failed && failureHResult < 0)
+            throw new System.Runtime.InteropServices.COMException(
+                $"Воркер не подготовил захват (0x{failureHResult:X8})", failureHResult);
+        if (exited) throw new InvalidOperationException("Воркер завершился до подготовки захвата");
+        if (!signaled) throw new TimeoutException("Воркер не инициализировался за 20 секунд");
+        if (state != Host.CaptureHostState.Ready)
+            throw new InvalidOperationException($"Воркер не сообщил о готовности ({state})");
+    }
+
     internal static bool UseRemoteDda => UseRemoteDdaFor(
         Environment.OSVersion.Version.Build,
         Environment.GetEnvironmentVariable("AURA_CAPTURE_HOST"));
@@ -58,7 +77,22 @@ internal static class RemoteCaptureFailureBudget
     /// </summary>
     internal static bool HasUnretiredWorker => Volatile.Read(ref s_unretiredWorkers) > 0;
 
-    internal static void NoteFailure() => Interlocked.Increment(ref s_consecutiveFailures);
+    internal static void ThrowIfUnavailable()
+    {
+        if (HasUnretiredWorker)
+            throw new RemoteCaptureHostUnavailableException("предыдущий воркер захвата не завершился");
+        if (Exhausted)
+            throw new RemoteCaptureHostUnavailableException(
+                $"воркер захвата не поднимается после {ConsecutiveFailures} попыток");
+    }
+
+    internal static void NoteFailure(CaptureFailureKind kind = CaptureFailureKind.BackendUnavailable, int hresult = 0)
+    {
+        if (kind == CaptureFailureKind.CaptureFormatChanged ||
+            (kind == CaptureFailureKind.BackendUnavailable && DuplicationRecovery.IsTemporaryHResult(hresult)))
+            return;
+        Interlocked.Increment(ref s_consecutiveFailures);
+    }
     internal static void NoteUnretiredWorker() => Interlocked.Increment(ref s_unretiredWorkers);
 
     internal static void NoteHealthy(long framesCaptured)

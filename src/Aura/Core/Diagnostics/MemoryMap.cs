@@ -1,5 +1,4 @@
 ﻿using Aura.Core.Interop;
-using Aura.Core.Logging;
 
 namespace Aura.Core.Diagnostics;
 
@@ -23,68 +22,37 @@ namespace Aura.Core.Diagnostics;
 /// </summary>
 public static class MemoryMap
 {
-    /// <summary>
-    /// Сумма закоммиченных ЧАСТНЫХ областей — то же число, что в «Карте памяти»,
-    /// но без разбора и без записи в лог.
-    ///
-    /// Нужна для поэтапного замера внутри сохранения: PrivateMemorySize64 сюда не
-    /// годится, он включает управляемую кучу, а её коммит меняется сам по себе.
-    /// Обход занимает единицы миллисекунд, а зовут его считаные разы за сохранение.
-    /// </summary>
-    public static long PrivateCommittedBytes()
+    private static IEnumerable<NativeMethods.MemoryBasicInformation> CommittedRegions()
     {
-        try
+        IntPtr address = IntPtr.Zero;
+        nuint length = (nuint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MemoryBasicInformation>();
+        while (NativeMethods.VirtualQuery(address, out var info, length) != 0)
         {
-            long priv = 0;
-            IntPtr address = IntPtr.Zero;
-            int guard = 0;
-            while (guard++ < 200_000)
-            {
-                nuint written = NativeMethods.VirtualQuery(
-                    address, out var info, (nuint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MemoryBasicInformation>());
-                if (written == 0) break;
-
-                long size = (long)info.RegionSize;
-                if (size <= 0) break;
-                if (info.State == NativeMethods.MemCommit && info.Type == NativeMethods.MemPrivate) priv += size;
-
-                long next = (long)address + size;
-                if (next <= (long)address) break;
-                address = (IntPtr)next;
-            }
-            return priv;
+            long next = checked((long)info.BaseAddress + (long)info.RegionSize);
+            if (next <= (long)address) throw new InvalidOperationException("VirtualQuery не продвинул адрес");
+            if (info.State == NativeMethods.MemCommit) yield return info;
+            address = (IntPtr)next;
         }
-        catch { return 0; }
     }
 
-    /// <summary>Закоммиченная память по типам: образы DLL, отображения, частные и число частных областей.</summary>
+    /// <summary>Сумма частных областей, включая управляемую кучу.</summary>
+    public static long PrivateCommittedBytes() => Breakdown().Private;
+
     public static (long Image, long Mapped, long Private, int PrivateRegions) Breakdown()
     {
         long image = 0, mapped = 0, priv = 0;
         int count = 0;
         try
         {
-            IntPtr address = IntPtr.Zero;
-            int guard = 0;
-            while (guard++ < 200_000)
+            foreach (var info in CommittedRegions())
             {
-                nuint written = NativeMethods.VirtualQuery(
-                    address, out var info, (nuint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MemoryBasicInformation>());
-                if (written == 0) break;
                 long size = (long)info.RegionSize;
-                if (size <= 0) break;
-                if (info.State == NativeMethods.MemCommit)
-                {
-                    if (info.Type == NativeMethods.MemImage) image += size;
-                    else if (info.Type == NativeMethods.MemMapped) mapped += size;
-                    else if (info.Type == NativeMethods.MemPrivate) { priv += size; count++; }
-                }
-                long next = (long)address + size;
-                if (next <= (long)address) break;
-                address = (IntPtr)next;
+                if (info.Type == NativeMethods.MemImage) image += size;
+                else if (info.Type == NativeMethods.MemMapped) mapped += size;
+                else if (info.Type == NativeMethods.MemPrivate) { priv += size; count++; }
             }
         }
-        catch { }
+        catch (Exception ex) { Logging.Log.Warn("Memory", $"Карта адресов неполная: {ex.Message}"); }
         return (image, mapped, priv, count);
     }
 
@@ -107,40 +75,25 @@ public static class MemoryMap
             int privCount = 0;
             var regions = new List<(long Size, IntPtr Base, uint Type)>();
 
-            IntPtr address = IntPtr.Zero;
-            int guard = 0;
-            while (guard++ < 200_000)
+            foreach (var info in CommittedRegions())
             {
-                nuint written = NativeMethods.VirtualQuery(
-                    address, out var info, (nuint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MemoryBasicInformation>());
-                if (written == 0) break;
-
                 long size = (long)info.RegionSize;
-                if (size <= 0) break;
-
-                if (info.State == NativeMethods.MemCommit)
+                switch (info.Type)
                 {
-                    switch (info.Type)
-                    {
-                        case NativeMethods.MemImage: image += size; break;
-                        case NativeMethods.MemMapped: mapped += size; break;
-                        case NativeMethods.MemPrivate:
-                            priv += size;
-                            privCount++;
-                            // Раскладка по размеру: по ней видно, ЧТО именно растёт —
-                            // одна большая область (собственный аллокатор, драйвер)
-                            // или россыпь мелких (обычная куча, то есть живые выделения).
-                            if (size < 1L << 20) privSmall += size;
-                            else if (size < 16L << 20) privMedium += size;
-                            else privLarge += size;
-                            if (size >= 16L * 1024 * 1024) regions.Add((size, info.AllocationBase, info.Type));
-                            break;
-                    }
+                    case NativeMethods.MemImage: image += size; break;
+                    case NativeMethods.MemMapped: mapped += size; break;
+                    case NativeMethods.MemPrivate:
+                        priv += size;
+                        privCount++;
+                        // Раскладка по размеру: по ней видно, ЧТО именно растёт —
+                        // одна большая область (собственный аллокатор, драйвер)
+                        // или россыпь мелких (обычная куча, то есть живые выделения).
+                        if (size < 1L << 20) privSmall += size;
+                        else if (size < 16L << 20) privMedium += size;
+                        else privLarge += size;
+                        if (size >= 16L * 1024 * 1024) regions.Add((size, info.AllocationBase, info.Type));
+                        break;
                 }
-
-                long next = (long)address + size;
-                if (next <= (long)address) break;
-                address = (IntPtr)next;
             }
 
             long gc = GC.GetGCMemoryInfo().TotalCommittedBytes;
@@ -155,7 +108,7 @@ public static class MemoryMap
                 .Take(6)
                 .Select(Mb));
 
-            Log2($"Карта памяти ({when}): образы {Mb(image)}, отображения {Mb(mapped)}, " +
+            WriteSummary($"Карта памяти ({when}): образы {Mb(image)}, отображения {Mb(mapped)}, " +
                  $"частные {Mb(priv)} (из них сборщик {Mb(gc)}, нативные ~{Mb(Math.Max(0, priv - gc))}); " +
                  $"крупные частные области: {(top.Length > 0 ? top : "нет")}");
 
@@ -163,14 +116,14 @@ public static class MemoryMap
             // растёт ЧИСЛО областей — это живые выделения, то есть настоящая утечка.
             // Если число стоит, а объём растёт — куча просто удерживает достигнутый
             // пик и новой памяти у системы не просит.
-            Log2($"Частные области ({when}): всего {privCount} шт; " +
+            WriteSummary($"Частные области ({when}): всего {privCount} шт; " +
                  $"до 1 МБ — {Mb(privSmall)}, 1–16 МБ — {Mb(privMedium)}, от 16 МБ — {Mb(privLarge)}");
         }
         catch (Exception ex)
         {
-            Log2($"Карта памяти недоступна: {ex.Message}");
+            WriteSummary($"Карта памяти недоступна: {ex.Message}");
         }
     }
 
-    private static void Log2(string message) => Logging.Log.Info("Memory", message);
+    private static void WriteSummary(string message) => Logging.Log.Info("Memory", message);
 }

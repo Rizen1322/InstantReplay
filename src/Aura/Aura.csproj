@@ -29,6 +29,11 @@
     <!-- Ship the portable compiler assemblies without the SDK's large ReadyToRun images. -->
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.0.0" />
     <InternalsVisibleTo Include="Plugins.SelfCheck" />
+    <InternalsVisibleTo Include="Aura.OverlayCheck" />
+    <InternalsVisibleTo Include="Lifecycle.SelfCheck" />
+    <InternalsVisibleTo Include="AudioMixdown.SelfCheck" />
+    <InternalsVisibleTo Include="VideoAssembly.SelfCheck" />
+    <InternalsVisibleTo Include="VideoEncoder.SelfCheck" />
     <ProjectReference Include="..\Aura.PluginSdk\Aura.PluginSdk.csproj" />
     <Content Include="..\..\plugins\ClipLog\Plugin.cs;..\..\plugins\ClipLog\ClipLog.csproj;..\Aura.PluginSdk\Api.cs;..\..\plugins\Keyframe.cs"
              Link="PluginTemplate\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />

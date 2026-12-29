@@ -40,7 +40,6 @@ internal sealed unsafe class OpenGlGameFrameBridge : IDisposable
     private readonly ManualResetEvent _stopEvent = new(false);
     private readonly Thread _readerThread;
     private readonly WaitHandle[] _waitHandles;
-    private readonly byte[] _scratch;
     private readonly GameHookSessionNames _names;
     private readonly long _mappingSize;
     private readonly long _slotStride;
@@ -55,12 +54,10 @@ internal sealed unsafe class OpenGlGameFrameBridge : IDisposable
     private byte* _framePointer;
     private IGameHookMemoryView? _memoryView;
     private GameHookFrameExpectedIdentity _expected;
-    private ID3D11Texture2D? _uploadTexture;
-    private ID3D11Texture2D? _frameTexture;
-    private int _textureWidth;
-    private int _textureHeight;
+    private CaptureResourcePair<ID3D11Texture2D, ID3D11Texture2D>? _textures;
+
     private bool _started;
-    private bool _disposed;
+    private volatile bool _disposed;
     private long _framesUploaded;
     private long _framesRejected;
     private long _healthGraceUntilTick;
@@ -95,7 +92,6 @@ internal sealed unsafe class OpenGlGameFrameBridge : IDisposable
         _generation = generation;
         _slotStride = GameHookProtocol.CalculateSlotStride(maximumWidth, maximumHeight);
         _mappingSize = checked(GameHookProtocol.HeaderSize + GameHookProtocol.SlotCount * _slotStride);
-        _scratch = new byte[GameHookProtocol.CalculateFrameByteCount(maximumWidth, maximumHeight)];
         _names = GameHookSessionNames.Create(target.ProcessId, Environment.ProcessId);
         _expected = new GameHookFrameExpectedIdentity(
             target.ProcessId,
@@ -205,10 +201,12 @@ internal sealed unsafe class OpenGlGameFrameBridge : IDisposable
 
         lock (_identitySync)
         {
-            _expected = _expected with { RouteEpoch = routeEpoch };
             lock (_viewSync)
             {
-                if (_framePointer is null) return;
+                // Между Stop и последним чтением указатель ещё действителен.
+                // Поздний SetRoute не должен перезаписать команду остановки.
+                if (_disposed || _framePointer is null) return;
+                _expected = _expected with { RouteEpoch = routeEpoch };
                 GameHookHeader* header = (GameHookHeader*)_framePointer;
                 Volatile.Write(ref header->RouteEpoch, routeEpoch);
                 Volatile.Write(
@@ -216,16 +214,16 @@ internal sealed unsafe class OpenGlGameFrameBridge : IDisposable
                     captureEnabled
                         ? (int)GameHookCommand.Capture
                         : (int)GameHookCommand.Idle);
+                Volatile.Write(ref _captureEnabled, captureEnabled ? 1 : 0);
+                if (captureEnabled)
+                {
+                    long now = Environment.TickCount64;
+                    Volatile.Write(ref _healthGraceUntilTick, now + 3_000);
+                    Volatile.Write(ref _lastFrameProgressTick, now);
+                }
+                _controlEvent?.Set();
             }
         }
-        Volatile.Write(ref _captureEnabled, captureEnabled ? 1 : 0);
-        if (captureEnabled)
-        {
-            long now = Environment.TickCount64;
-            Volatile.Write(ref _healthGraceUntilTick, now + 3_000);
-            Volatile.Write(ref _lastFrameProgressTick, now);
-        }
-        try { _controlEvent?.Set(); } catch (ObjectDisposedException) { }
     }
 
     private void CreateSharedObjects(
@@ -327,89 +325,24 @@ internal sealed unsafe class OpenGlGameFrameBridge : IDisposable
                 lock (_device)
                 {
                     EnsureTextures(peek.Width, peek.Height);
-                    MappedSubresource mapped = _context.Map(
-                        _uploadTexture!,
-                        0,
-                        MapMode.WriteDiscard,
-                        Vortice.Direct3D11.MapFlags.None);
+                    ID3D11Texture2D upload = _textures!.Source;
+                    MappedSubresource mapped = _context.Map(upload, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
                     try
                     {
-                        int peekByteCount = checked(peek.Stride * peek.Height);
-                        if (peek.Stride > 0 && mapped.RowPitch == peek.Stride &&
-                            peekByteCount <= _scratch.Length)
-                        {
-                            var directDestination = new Span<byte>(
-                                (void*)mapped.DataPointer,
-                                peekByteCount);
-                            accepted = _reader.TryRead(
-                                memoryView,
-                                expected,
-                                directDestination,
-                                out frame,
-                                out _);
-                            if (accepted &&
-                                (frame.Width != peek.Width ||
-                                 frame.Height != peek.Height ||
-                                 frame.Stride != peek.Stride ||
-                                 frame.ByteCount != peekByteCount))
-                            {
-                                accepted = false;
-                            }
-                        }
-                        else
-                        {
-                            accepted = _reader.TryRead(
-                                memoryView,
-                                expected,
-                                _scratch,
-                                out frame,
-                                out _);
-                            if (accepted)
-                            {
-                                if (frame.Width != _textureWidth || frame.Height != _textureHeight)
-                                {
-                                    _context.Unmap(_uploadTexture!, 0);
-                                    EnsureTextures(frame.Width, frame.Height);
-                                    mapped = _context.Map(
-                                        _uploadTexture!,
-                                        0,
-                                        MapMode.WriteDiscard,
-                                        Vortice.Direct3D11.MapFlags.None);
-                                }
-
-                                if (frame.Width <= 0 || frame.Height <= 0 ||
-                                    frame.Height > _textureHeight ||
-                                    frame.Stride <= 0 || frame.Stride > mapped.RowPitch ||
-                                    frame.ByteCount < checked(frame.Stride * frame.Height) ||
-                                    frame.ByteCount > _scratch.Length)
-                                {
-                                    accepted = false;
-                                }
-                                else
-                                {
-                                    fixed (byte* source = _scratch)
-                                    {
-                                        byte* destination = (byte*)mapped.DataPointer;
-                                        for (int row = 0; row < frame.Height; ++row)
-                                        {
-                                            Buffer.MemoryCopy(
-                                                source + (nint)row * frame.Stride,
-                                                destination + (nint)row * mapped.RowPitch,
-                                                mapped.RowPitch,
-                                                frame.Stride);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        int pitch = checked((int)mapped.RowPitch);
+                        int bytes = checked((peek.Height - 1) * pitch + peek.Width * 4);
+                        var destination = new Span<byte>((void*)mapped.DataPointer, bytes);
+                        accepted = _reader.TryRead(memoryView, expected, destination, out frame, out _,
+                            pitch, peek.Width, peek.Height);
                     }
                     finally
                     {
-                        _context.Unmap(_uploadTexture!, 0);
+                        _context.Unmap(upload, 0);
                     }
 
                     if (accepted)
-                        _context.CopyResource(_frameTexture!, _uploadTexture!);
+                        _context.CopyResource(_textures.Dependent, upload);
+
                 }
 
                 if (!accepted)
@@ -420,17 +353,13 @@ internal sealed unsafe class OpenGlGameFrameBridge : IDisposable
 
                 Interlocked.Increment(ref _framesUploaded);
                 FrameArrived?.Invoke(new OpenGlGameFrame(
-                    _frameTexture!,
+                    _textures!.Dependent,
                     frame.Timestamp100ns,
                     frame.RouteEpoch,
                     _target.Revision,
                     frame.Sequence,
-                    // Курсор рисуем, только если игра и правда его показывает.
-                    // Minecraft в полноэкранном режиме прячет курсор у себя, а
-                    // GetCursorInfo из НАШЕГО процесса об этом не знает: счётчик
-                    // показа ведётся на очередь ввода потока. Ответ берём у хука,
-                    // он читает состояние внутри игры.
-                    _cursorSampler.Sample(_captureCursor && frame.CursorVisible)));
+                    _cursorSampler.Sample(_captureCursor, frame)));
+
             }
             catch (Exception ex)
             {
@@ -441,13 +370,8 @@ internal sealed unsafe class OpenGlGameFrameBridge : IDisposable
 
     private void EnsureTextures(int width, int height)
     {
-        if (_uploadTexture is not null && _textureWidth == width && _textureHeight == height)
-            return;
+        if (_textures?.Matches(width, height) == true) return;
 
-        _frameTexture?.Dispose();
-        _uploadTexture?.Dispose();
-        _textureWidth = width;
-        _textureHeight = height;
         var uploadDescription = new Texture2DDescription
         {
             Width = (uint)width,
@@ -460,14 +384,16 @@ internal sealed unsafe class OpenGlGameFrameBridge : IDisposable
             CPUAccessFlags = CpuAccessFlags.Write,
             BindFlags = BindFlags.ShaderResource
         };
-        _uploadTexture = Aura.Core.Diagnostics.GpuResourceLedger.Track(_device.CreateTexture2D(uploadDescription), "мост OpenGL");
-        _frameTexture = Aura.Core.Diagnostics.GpuResourceLedger.Track(_device.CreateTexture2D(uploadDescription with
-        {
-            Usage = ResourceUsage.Default,
-            CPUAccessFlags = CpuAccessFlags.None,
-            BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget
-        }), "мост OpenGL");
+        CaptureResourcePair<ID3D11Texture2D, ID3D11Texture2D>.Replace(ref _textures, width, height,
+            () => Diagnostics.GpuResourceLedger.Track(_device.CreateTexture2D(uploadDescription), "мост OpenGL"),
+            _ => Diagnostics.GpuResourceLedger.Track(_device.CreateTexture2D(uploadDescription with
+            {
+                Usage = ResourceUsage.Default,
+                CPUAccessFlags = CpuAccessFlags.None,
+                BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget
+            }), "мост OpenGL"));
     }
+
 
     private void HeartbeatAndCheckHealth()
     {
@@ -520,8 +446,11 @@ internal sealed unsafe class OpenGlGameFrameBridge : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        lock (_viewSync)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
         // Dispose() таймера не ждёт уже идущий обратный вызов, а тот читает общую
         // память, которую ниже освобождаем: чтение освобождённой памяти роняет
         // процесс без шанса поймать исключение. Ждём, пока вызов закончится.
@@ -585,8 +514,7 @@ internal sealed unsafe class OpenGlGameFrameBridge : IDisposable
                 _bootstrapView.SafeMemoryMappedViewHandle.ReleasePointer();
             }
         }
-        _frameTexture?.Dispose();
-        _uploadTexture?.Dispose();
+        _textures?.Dispose();
         _controlEvent?.Dispose();
         _frameReadyEvent?.Dispose();
         _frameView?.Dispose();

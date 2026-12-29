@@ -17,8 +17,7 @@ internal sealed class GpuCaptureFrameBroker : IDisposable
     private readonly object _publishSync = new();
     private readonly int _width;
     private readonly int _height;
-    private ID3D11Texture2D? _windowCursorComposed;
-    private ID3D11RenderTargetView? _windowCursorComposedView;
+    private CaptureResourcePair<ID3D11Texture2D, ID3D11RenderTargetView>? _cursorTextures;
     private bool _disposed;
     private long _framesRejected;
 
@@ -42,18 +41,29 @@ internal sealed class GpuCaptureFrameBroker : IDisposable
         _width = width;
         _height = height;
         _separateCursor = separateCursor;
-        _cursorOverlay = separateCursor ? new CursorOverlay(device, context) : null;
-        _windowNormalizer = hybridEpisode
-            ? new WindowFrameNormalizer(device, context, width, height)
-            : null;
-        _admissionGate = new CaptureFrameAdmissionGate(
-            generation,
-            targetRevision,
-            hybridEpisode ? CaptureFrameAdmissionMode.Hybrid : CaptureFrameAdmissionMode.Monitor);
-        _broker = new CaptureFrameBroker<GpuCaptureFrameSlot>(
-            () => new GpuCaptureFrameSlot(device, width, height, separateCursor),
-            slot => slot.Dispose());
-        _cursorState.Reset(generation);
+        try
+        {
+            _cursorOverlay = separateCursor ? new CursorOverlay(device, context) : null;
+            _windowNormalizer = hybridEpisode
+                ? new WindowFrameNormalizer(device, context, width, height)
+                : null;
+            _admissionGate = new CaptureFrameAdmissionGate(
+                generation,
+                targetRevision,
+                hybridEpisode ? CaptureFrameAdmissionMode.Hybrid : CaptureFrameAdmissionMode.Monitor);
+            _broker = new CaptureFrameBroker<GpuCaptureFrameSlot>(
+                () => new GpuCaptureFrameSlot(device, width, height, separateCursor),
+                slot => slot.Dispose());
+            _cursorState.Reset(generation);
+        }
+        catch
+        {
+            _broker?.Dispose();
+            _windowNormalizer?.Dispose();
+            _cursorOverlay?.Dispose();
+            throw;
+        }
+
         _broker.Reset(generation);
     }
 
@@ -183,24 +193,21 @@ internal sealed class GpuCaptureFrameBroker : IDisposable
     {
         EnsureWindowCursorTextures(source.Description);
         // Compose уже копирует source в RTV перед отрисовкой курсора.
-        _cursorOverlay!.Compose(source, _windowCursorComposed!,
-                                _windowCursorComposedView!, cursor);
+        _cursorOverlay!.Compose(source, _cursorTextures!.Source,
+                                _cursorTextures.Dependent, cursor);
         (_windowNormalizer ?? throw new InvalidOperationException(
             "Оконный normalizer не создан"))
-            .Normalize(_windowCursorComposed!, destination);
+            .Normalize(_cursorTextures!.Source, destination);
     }
+
 
     private void EnsureWindowCursorTextures(in Texture2DDescription source)
     {
-        if (_windowCursorComposed is not null &&
-            _windowCursorComposed.Description.Width == source.Width &&
-            _windowCursorComposed.Description.Height == source.Height)
-        {
-            return;
-        }
+        int width = checked((int)source.Width);
+        int height = checked((int)source.Height);
+        if (_cursorTextures?.Matches(width, height) == true) return;
 
-        _windowCursorComposedView?.Dispose();
-        _windowCursorComposed?.Dispose();
+
         var description = new Texture2DDescription
         {
             Width = source.Width,
@@ -214,9 +221,11 @@ internal sealed class GpuCaptureFrameBroker : IDisposable
             MiscFlags = ResourceOptionFlags.None,
             BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget
         };
-        _windowCursorComposed = Aura.Core.Diagnostics.GpuResourceLedger.Track(_device.CreateTexture2D(description), "курсор окна");
-        _windowCursorComposedView = _device.CreateRenderTargetView(_windowCursorComposed);
+        CaptureResourcePair<ID3D11Texture2D, ID3D11RenderTargetView>.Replace(ref _cursorTextures, width, height,
+            () => Diagnostics.GpuResourceLedger.Track(_device.CreateTexture2D(description), "курсор окна"),
+            texture => _device.CreateRenderTargetView(texture));
     }
+
 
     private void CopyFrame(in CapturedSurface captured, ID3D11Texture2D destination)
     {
@@ -335,8 +344,7 @@ internal sealed class GpuCaptureFrameBroker : IDisposable
             if (_disposed) return;
             _disposed = true;
             _cursorOverlay?.Dispose();
-            _windowCursorComposedView?.Dispose();
-            _windowCursorComposed?.Dispose();
+            _cursorTextures?.Dispose();
             _windowNormalizer?.Dispose();
             _broker.Dispose();
         }
@@ -368,10 +376,20 @@ internal sealed class GpuCaptureFrameSlot : IDisposable
         Output = Aura.Core.Diagnostics.GpuResourceLedger.Track(device.CreateTexture2D(description), "брокер кадров");
         // Вид на выход создаётся один раз на слот: слотов три, они идут по кругу, и
         // создание вида на каждый кадр было 60 аллокаций драйвера в секунду.
-        OutputView = device.CreateRenderTargetView(Output);
-        if (createCleanTexture)
-            Clean = Aura.Core.Diagnostics.GpuResourceLedger.Track(device.CreateTexture2D(description), "брокер кадров");
+        try
+        {
+            OutputView = device.CreateRenderTargetView(Output);
+            if (createCleanTexture)
+                Clean = Diagnostics.GpuResourceLedger.Track(device.CreateTexture2D(description), "брокер кадров");
+        }
+        catch
+        {
+            OutputView?.Dispose();
+            Output.Dispose();
+            throw;
+        }
     }
+
 
     public ID3D11Texture2D Output { get; }
     public ID3D11RenderTargetView OutputView { get; }

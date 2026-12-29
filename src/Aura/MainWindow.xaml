@@ -153,7 +153,7 @@
                                     <StackPanel Margin="9,0,0,0" VerticalAlignment="Center"
                                                 Visibility="{Binding IsCompact, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource Hide}}">
                                         <TextBlock x:Name="UpdateTitle" FontSize="12" FontWeight="SemiBold" Text="{l:Tr 'Есть обновление', 'Update available'}"/>
-                                        <TextBlock Text="{l:Tr 'Нажми, чтобы поставить', 'Click to install'}" FontSize="11" Foreground="{DynamicResource Tx2Brush}"/>
+                                        <TextBlock Text="{l:Tr 'Обновить и перезапустить', 'Update and restart'}" FontSize="11" Foreground="{DynamicResource Tx2Brush}" TextWrapping="Wrap"/>
                                     </StackPanel>
                                 </StackPanel>
                             </Border>

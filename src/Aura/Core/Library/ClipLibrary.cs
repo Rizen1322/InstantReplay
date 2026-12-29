@@ -18,18 +18,30 @@ namespace Aura.Core.Library;
 public sealed class ClipItem : INotifyPropertyChanged
 {
     internal static readonly ClipProtection Protected = new(Path.Combine(SettingsManager.Dir, "protected-clips.txt"));
-    public bool IsProtected
+    private ClipProtection.Status Protection
     {
         get
         {
-            try { return Protected.Contains(FullPath); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
+            try { return Protected.GetStatus(FullPath); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Log.Warn("Library", $"Защита недоступна: {ex.Message}");
+                return ClipProtection.Status.ConfirmIdentity;
+            }
         }
     }
-    public string ProtectionLabel => IsProtected ? Loc.Text("Снять защиту", "Remove protection") : Loc.Text("Защитить от удаления", "Protect from deletion");
+    public bool IsProtected => Protection != ClipProtection.Status.None;
+    internal bool NeedsProtectionConfirmation => Protection == ClipProtection.Status.ConfirmIdentity;
+    public string ProtectionLabel => Protection switch
+    {
+        ClipProtection.Status.ConfirmIdentity => Loc.Text("Уточнить защиту…", "Confirm protection…"),
+        ClipProtection.Status.Protected => Loc.Text("Снять защиту", "Remove protection"),
+        _ => Loc.Text("Защитить от удаления", "Protect from deletion")
+    };
+
     public void ToggleProtection()
     {
-        Protected.Set(FullPath, !IsProtected);
+        Protected.Set(FullPath, Protection != ClipProtection.Status.Protected);
         Raise(nameof(IsProtected));
         Raise(nameof(ProtectionLabel));
     }
@@ -216,19 +228,26 @@ public static class ClipLibrary
     /// </summary>
     public static List<ClipItem> Scan(string root) => Scan(root, out _);
 
-    private static List<ClipItem> Scan(string root, out bool complete)
+    private static List<ClipItem> Scan(string root, out bool complete, string? nested = null)
     {
         complete = true;
         var list = new List<ClipItem>();
         try
         {
             if (!Directory.Exists(root)) { complete = false; return list; }
-            foreach (var file in new DirectoryInfo(root).EnumerateFiles("*", SearchOption.AllDirectories))
+            var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint,
+                IgnoreInaccessible = false };
+            foreach (var file in new DirectoryInfo(root).EnumerateFiles("*", options))
             {
                 if (!ClipIndex.IsLibraryFile(file.FullName)) continue;
                 // Файл может исчезнуть между перечислением и FileInfo (автоочистка) —
                 // это не повод ронять весь список.
-                try { list.Add(new ClipItem(file, root)); } catch { complete = false; }
+                try { list.Add(new ClipItem(file, nested is not null && IsInside(file.FullName, nested) ? nested : root)); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    complete = false;
+                    Log.Info("Library", "Пропущен недоступный файл: " + ex.Message);
+                }
             }
         }
         catch (Exception ex) { complete = false; Log.Warn("Library", $"Сканирование {root}: {ex.Message}"); }
@@ -248,15 +267,67 @@ public static class ClipLibrary
 
     public static List<ClipItem> ScanAll(string videoRoot, string? screenshotRoot, out bool complete)
     {
+        if (string.IsNullOrWhiteSpace(screenshotRoot)) return Scan(videoRoot, out complete);
+        if (IsInside(screenshotRoot, videoRoot)) return Scan(videoRoot, out complete, screenshotRoot);
+        if (IsInside(videoRoot, screenshotRoot)) return Scan(screenshotRoot, out complete, videoRoot);
         var list = Scan(videoRoot, out complete);
 
-        if (!string.IsNullOrWhiteSpace(screenshotRoot) && !IsInside(screenshotRoot!, videoRoot))
-        {
-            list.AddRange(Scan(screenshotRoot!, out bool shotsComplete));
-            complete &= shotsComplete;
-            list.Sort((a, b) => b.Created.CompareTo(a.Created));
-        }
+        list.AddRange(Scan(screenshotRoot, out bool shotsComplete));
+        complete &= shotsComplete;
+        list.Sort((a, b) => b.Created.CompareTo(a.Created));
         return list;
+    }
+
+    internal static string? RootFor(string path, string videos, string? shots)
+    {
+        bool video = IsInside(path, videos);
+        if (string.IsNullOrWhiteSpace(shots) || !IsInside(path, shots)) return video ? videos : null;
+        return video && IsInside(videos, shots) ? videos : shots;
+    }
+
+    internal static List<ClipItem> Merge(IEnumerable<ClipItem> previous, IEnumerable<ClipItem> scanned,
+        IEnumerable<ClipItem> added)
+    {
+        var byPath = new Dictionary<string, ClipItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in previous) byPath[item.FullPath] = item;
+        var result = new Dictionary<string, ClipItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in scanned.Concat(added))
+        {
+            if (byPath.TryGetValue(item.FullPath, out var old) && old.Created == item.Created &&
+                old.SizeBytes == item.SizeBytes && old.Game == item.Game)
+            {
+                old.Duration ??= item.Duration;
+                old.Resolution ??= item.Resolution;
+                result[item.FullPath] = old;
+            }
+            else result[item.FullPath] = item;
+        }
+        return result.Values.OrderByDescending(c => c.Created).ToList();
+    }
+
+    internal static async Task FillFilterMetadataAsync(IEnumerable<ClipItem> items, ClipFilter filter, Action refresh,
+        CancellationToken ct)
+    {
+        bool resolution = ClipQuery.MayMatchResolution(filter.Query);
+        bool duration = filter.Duration != ClipDurationFilter.All;
+        int changed = 0;
+        long lastUpdate = Environment.TickCount64;
+        foreach (var item in items)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!(resolution && item.Resolution is null) &&
+                !(duration && item.Duration is null && !item.IsGif && !item.IsScreenshot)) continue;
+            var meta = await ClipThumbnails.ReadMetadataAsync(item, ct);
+            ct.ThrowIfCancellationRequested();
+            if (meta.Duration is null && meta.Resolution is null) continue;
+            item.Duration ??= meta.Duration;
+            item.Resolution ??= meta.Resolution;
+            if (++changed < 16 && Environment.TickCount64 - lastUpdate < 250) continue;
+            refresh();
+            changed = 0;
+            lastUpdate = Environment.TickCount64;
+        }
+        if (changed > 0) refresh();
     }
 
     internal static bool IsInside(string path, string root)

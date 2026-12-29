@@ -36,6 +36,47 @@ public sealed class GameHookFrameReaderTests
     }
 
     [Fact]
+    public void Cursor_is_read_from_the_same_frame_and_not_clipped_to_initial_window_size()
+    {
+        var reader = new GameHookFrameReader();
+        var mapping = TestMapping.Valid(1, width: 3, height: 2);
+        var view = new ArrayMemoryView(mapping.Bytes);
+        for (int i = 0; i < 3; i++)
+        {
+            mapping.Publish(i + 1);
+            mapping.WriteSlotHeader(mapping.ReadSlotHeader() with
+            {
+                CursorVisible = i == 1 ? 0 : 1, CursorClientX = i, CursorClientY = 1, CursorHandle = (uint)i + 1
+            });
+            Assert.True(reader.TryRead(view, mapping.Expected, new byte[24], out var frame, out _));
+            Assert.Equal(i, frame.CursorClientX);
+            Assert.Equal((uint)i + 1, frame.CursorHandle);
+            Assert.Equal(i != 1, frame.CursorInsideClient);
+            Assert.False((frame with { CursorClientX = -1 }).CursorInsideClient);
+            Assert.False((frame with { CursorClientX = 3 }).CursorInsideClient);
+            Assert.False((frame with { CursorHandle = 0 }).CursorInsideClient);
+        }
+    }
+
+    [Fact]
+    public void Padded_texture_receives_only_visible_rows_and_rejects_a_resize_before_consumption()
+    {
+        TestMapping mapping = TestMapping.Valid(sequence: 4, width: 2, height: 2);
+        var reader = new GameHookFrameReader();
+        var view = new ArrayMemoryView(mapping.Bytes);
+        byte[] destination = Enumerable.Repeat((byte)42, 24).ToArray();
+        Assert.False(reader.TryRead(view, mapping.Expected, destination, out _, out _, 16, 3, 2));
+        Assert.False(reader.TryRead(view, mapping.Expected, destination, out _, out _, 4, 2, 2));
+        Assert.False(reader.TryRead(view, mapping.Expected, destination, out _, out _, 17, 2, 2));
+        Assert.All(destination, item => Assert.Equal(42, item));
+        Assert.True(reader.TryRead(view, mapping.Expected, destination, out var frame, out _, 16, 2, 2));
+        Assert.Equal(16, frame.ByteCount);
+        Assert.Equal(Enumerable.Range(1, 8).Select(i => (byte)i), destination[..8]);
+        Assert.All(destination[8..16], item => Assert.Equal(42, item));
+        Assert.Equal(Enumerable.Range(9, 8).Select(i => (byte)i), destination[16..]);
+    }
+
+    [Fact]
     public void Odd_or_changed_seqlock_is_rejected_without_advancing_reader()
     {
         TestMapping odd = TestMapping.Valid(sequence: 1);

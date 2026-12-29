@@ -78,8 +78,7 @@ public sealed partial class ReplayEngine
         CaptureFailureKind failureKind,
         long observedGeneration)
     {
-        CaptureBackend next = initialDecision.Backend;
-        CaptureBackend previous = _captureBackend;
+        var previous = _captureBackend;
         var cancellation = new CancellationTokenSource();
         lock (_recoverySync)
         {
@@ -88,153 +87,127 @@ public sealed partial class ReplayEngine
             if (_stopRequested) cancellation.Cancel();
         }
 
-        Task.Run(() =>
+        // Из callback захвата уходим прежде, чем ждать остановки этого же источника.
+        _ = Task.Run(async () =>
         {
+            var token = cancellation.Token;
             try
             {
-                Log.Warn("Engine", $"Захват generation {observedGeneration}: {previous} → {next}; " +
+                Log.Warn("Engine", $"Захват generation {observedGeneration}: {previous} → {initialDecision.Backend}; " +
                                    $"target r{initialDecision.TargetRevision}; {reason}");
-                // Уведомление о начале восстановления не шлём вовсе. Человеку не
-                // нужно знать, что захват переподключается: он узнает об этом только
-                // если восстановиться не вышло. На альт-табе из полноэкранной игры
-                // Desktop Duplication теряет дупликацию несколько раз подряд, и каждый
-                // эпизод давал по два уведомления — отсюда спам.
-
-                long restartGeneration;
-                try
-                {
-                    lock (_lifecycle)
-                    {
-                        if (_stopRequested || observedGeneration != Interlocked.Read(ref _captureGeneration)) return;
-                        if (cancellation.IsCancellationRequested) return;
-                        StopLocked(PipelineStopIntent.CaptureRestart);
-                        restartGeneration = Interlocked.Read(ref _captureGeneration);
-                        if (_state != EngineState.Recovering)
-                            throw new InvalidOperationException("Остановка видеоконвейера не завершилась");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Log.Error("Engine", $"Автовосстановление отменено: конвейер не остановился ({ex.Message})");
-                    Warning?.Invoke(Loc.Text("Не удалось безопасно перезапустить захват", "Could not restart capture safely"));
-                    return;
-                }
-
-                CaptureBackend candidate = next;
-                CaptureRecoveryDecision decision = initialDecision;
-                for (int attempt = 1; ; attempt = attempt == int.MaxValue ? attempt : attempt + 1)
-                {
-                    int delay = attempt == 1 && decision.RetryDelay > TimeSpan.Zero
-                        ? Math.Max(1, (int)decision.RetryDelay.TotalMilliseconds)
-                        : CaptureRecoveryBackoff.DelayMilliseconds(
-                            attempt, failureKind == CaptureFailureKind.DeviceLost);
-                    if (cancellation.Token.WaitHandle.WaitOne(delay)) return;
-
-                    // Пока мы спали, человек мог выключить запись — тогда включать
-                    // её обратно нельзя ни при каких обстоятельствах
-                    if (_stopRequested ||
-                        restartGeneration != Interlocked.Read(ref _captureGeneration))
-                    {
-                        Log.Info("Engine", "Восстановление отменено: состояние конвейера уже изменилось");
-                        return;
-                    }
-
-                    try
-                    {
-                        if (candidate == CaptureBackend.Wgc && !ProbeDesktop().InteractiveDesktopActive)
-                        {
-                            Log.Info("Engine", "Пересборка WGC ждёт возврата пользовательского рабочего стола");
-                            DesktopWaitResult wait = DesktopReadinessWaiter.WaitAsync(
-                                ProbeDesktop,
-                                requireShell: false,
-                                shellTimeout: TimeSpan.Zero,
-                                settleDuration: DesktopSettleDelay,
-                                pollInterval: DesktopPollInterval,
-                                settleIfInitiallyReady: false,
-                                shouldAbort: () => _stopRequested ||
-                                                   restartGeneration != Interlocked.Read(ref _captureGeneration),
-                                wake: _desktopWake,
-                                ct: cancellation.Token).GetAwaiter().GetResult();
-                            if (wait.Aborted) return;
-                        }
-
-                        GameCaptureTarget? candidateTarget = candidate == CaptureBackend.MinecraftOpenGl
-                            ? _gameCaptureRecovery.Target
-                            : null;
-                        lock (_lifecycle)
-                        {
-                            if (_stopRequested || cancellation.IsCancellationRequested ||
-                                restartGeneration != Interlocked.Read(ref _captureGeneration)) return;
-                            try
-                            {
-                                StartLocked(preserveBuffers: true, candidate, candidateTarget);
-                            }
-                            catch (CaptureOutputHeldException held)
-                            {
-                                EnterTerminalCaptureBlockedLocked(cancellation,
-                                    $"выход {held.Output.MonitorDeviceId} удерживает незавершившаяся сессия DDA " +
-                                    $"(генерация {held.Output.Generation})");
-                                return;
-                            }
-                            catch (RemoteCaptureHostUnavailableException)
-                            {
-                                EnterTerminalCaptureBlockedLocked(cancellation,
-                                    "воркер изолированного захвата не поднимается");
-                                return;
-                            }
-                            catch
-                            {
-                                // Откат StartLocked меняет поколение. Запоминаем именно
-                                // его, ещё под замком, а не поколение чужого старта.
-                                restartGeneration = Interlocked.Read(ref _captureGeneration);
-                                throw;
-                            }
-                            if (_stopRequested)
-                            {
-                                StopLocked(PipelineStopIntent.UserStop);
-                                return;
-                            }
-                            // Читаем intent под тем же lifecycle-lock: если человек
-                            // нажал «остановить» в промежутке, новый файл не создаём.
-                            if (_continuousRecordingRequested) ResumeRecordingLocked();
-                            if (_state == EngineState.Stopped) return;
-                            if (_stopRequested)
-                            {
-                                StopLocked(PipelineStopIntent.UserStop);
-                                return;
-                            }
-                        }
-                        Log.Info("Engine", $"Конвейер восстановлен на {candidate} (попытка {attempt})");
-                        // О восстановлении говорим, только если оно было заметным: не с
-                        // первой попытки. Обычная смена режима при альт-табе чинится с
-                        // первой, и сообщать о ней значило бы сообщать о каждом альт-табе.
-                        if (attempt > 1) Warning?.Invoke(Loc.Text("Запись восстановлена", "Recording resumed"));
-                        return;
-                    }
-                    catch (OperationCanceledException) when (_stopRequested)
-                    {
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Warn("Engine", $"Восстановление {candidate}, попытка {attempt}: {ex.Message}");
-                        if (cancellation.IsCancellationRequested || _stopRequested ||
-                            restartGeneration != Interlocked.Read(ref _captureGeneration)) return;
-                        RefreshCaptureTarget();
-                        if (!_gameCaptureRecovery.TryDecide(
-                                candidate,
-                                CaptureFailureKind.BackendUnavailable,
-                                out decision))
-                            return;
-                        candidate = decision.Backend;
-                    }
-                }
+                if (StopForRecovery(observedGeneration, token) is long generation)
+                    await RecoverCaptureAsync(initialDecision, failureKind, generation, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (_stopRequested || token.IsCancellationRequested)
+            {
+                // Пользователь выключил захват, пока мы ожидали возможности перезапуска.
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Engine", $"Автовосстановление прервано: {ex}");
+                ReportWarning(Loc.Text("Не удалось безопасно перезапустить захват", "Could not restart capture safely"));
             }
             finally
             {
                 FinishCaptureRecovery(cancellation);
             }
         });
+    }
+
+    private bool RecoveryCancelled(long generation, CancellationToken token) =>
+        _stopRequested || token.IsCancellationRequested || generation != Interlocked.Read(ref _captureGeneration);
+
+    private long? StopForRecovery(long observedGeneration, CancellationToken token)
+    {
+        lock (_lifecycle)
+        {
+            if (RecoveryCancelled(observedGeneration, token)) return null;
+            StopLocked(PipelineStopIntent.CaptureRestart);
+            if (_state != EngineState.Recovering)
+                throw new InvalidOperationException("Остановка видеоконвейера не завершилась");
+            return Interlocked.Read(ref _captureGeneration);
+        }
+    }
+
+    private async Task RecoverCaptureAsync(CaptureRecoveryDecision decision, CaptureFailureKind failureKind,
+        long generation, CancellationToken token)
+    {
+        for (int attempt = 1; !RecoveryCancelled(generation, token); attempt = attempt == int.MaxValue ? attempt : attempt + 1)
+        {
+            var candidate = decision.Backend;
+            var delay = attempt == 1 && decision.RetryDelay > TimeSpan.Zero
+                ? decision.RetryDelay
+                : TimeSpan.FromMilliseconds(CaptureRecoveryBackoff.DelayMilliseconds(
+                    attempt, failureKind == CaptureFailureKind.DeviceLost));
+            await Task.Delay(delay, token).ConfigureAwait(false);
+            if (RecoveryCancelled(generation, token)) return;
+            try
+            {
+                if (candidate == CaptureBackend.Wgc &&
+                    !await WaitForCaptureDesktopAsync(generation, token).ConfigureAwait(false)) return;
+                if (!TryRestartCapture(candidate, token, ref generation)) return;
+                Log.Info("Engine", $"Конвейер восстановлен на {candidate} (попытка {attempt})");
+                if (attempt > 1) ReportWarning(Loc.Text("Запись восстановлена", "Recording resumed"));
+                return;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
+            {
+                if (RecoveryCancelled(generation, token)) return;
+                Log.Warn("Engine", $"Восстановление {candidate}, попытка {attempt}: {ex.Message}");
+                RefreshCaptureTarget();
+                if (!_gameCaptureRecovery.TryDecide(candidate, CaptureFailureKind.BackendUnavailable, out decision))
+                    return;
+            }
+        }
+    }
+
+    private async Task<bool> WaitForCaptureDesktopAsync(long generation, CancellationToken token)
+    {
+        if (ProbeDesktop().InteractiveDesktopActive) return true;
+        Log.Info("Engine", "Пересборка WGC ждёт возврата пользовательского рабочего стола");
+        var wait = await DesktopReadinessWaiter.WaitAsync(
+            ProbeDesktop, requireShell: false, shellTimeout: TimeSpan.Zero,
+            settleDuration: DesktopSettleDelay, pollInterval: DesktopPollInterval,
+            settleIfInitiallyReady: false, shouldAbort: () => RecoveryCancelled(generation, token),
+            wake: _desktopWake, ct: token).ConfigureAwait(false);
+        return !wait.Aborted;
+    }
+
+    private bool TryRestartCapture(CaptureBackend candidate, CancellationToken token, ref long generation)
+    {
+        lock (_lifecycle)
+        {
+            if (RecoveryCancelled(generation, token)) return false;
+            GameCaptureTarget? target = candidate == CaptureBackend.MinecraftOpenGl ? _gameCaptureRecovery.Target : null;
+            try
+            {
+                StartLocked(preserveBuffers: true, candidate, target);
+            }
+            catch (CaptureOutputHeldException held)
+            {
+                EnterTerminalCaptureBlockedLocked(token,
+                    $"выход {held.Output.MonitorDeviceId} удерживает незавершившаяся сессия DDA " +
+                    $"(генерация {held.Output.Generation})");
+                return false;
+            }
+            catch (RemoteCaptureHostUnavailableException)
+            {
+                EnterTerminalCaptureBlockedLocked(token, "воркер изолированного захвата не поднимается");
+                return false;
+            }
+            catch
+            {
+                // Только под _lifecycle можно отличить собственный откат от нового пользовательского запуска.
+                generation = Interlocked.Read(ref _captureGeneration);
+                throw;
+            }
+
+            if (!_stopRequested && _continuousRecordingRequested) ResumeRecordingLocked();
+            if (_state == EngineState.Stopped) return false;
+            if (!_stopRequested) return true;
+            StopLocked(PipelineStopIntent.UserStop);
+            return false;
+        }
     }
 
     /// <summary>
@@ -244,7 +217,7 @@ public sealed partial class ReplayEngine
     /// Вызывается под _lifecycle сразу после отката StartLocked. Откат оставил
     /// звук и файл живыми для следующей попытки; её уже не будет, их надо закрыть.
     /// </summary>
-    private void EnterTerminalCaptureBlockedLocked(CancellationTokenSource cancellation, string reason)
+    private void EnterTerminalCaptureBlockedLocked(CancellationToken cancellation, string reason)
     {
         if (_stopRequested || cancellation.IsCancellationRequested || _state != EngineState.Recovering) return;
         Interlocked.Exchange(ref _captureBlockRequested, 1);
@@ -262,7 +235,7 @@ public sealed partial class ReplayEngine
         if (Interlocked.Exchange(ref _captureBlockedNotified, 1) != 0) return;
         Log.Warn("Engine", "Захват переведён в терминальную блокировку; накопленный RAM-повтор сохранён, " +
                            "автоматическое восстановление не повторяется до перезапуска Aura");
-        Warning?.Invoke(Loc.Text("Захват не восстановился. Накопленный повтор можно сохранить. " +
+        ReportWarning(Loc.Text("Захват не восстановился. Накопленный повтор можно сохранить. " +
                         "Для продолжения перезапустите Aura.", "Capture failed to recover. You can save the buffered replay. Restart Aura to continue."));
     }
 }

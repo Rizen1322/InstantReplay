@@ -41,7 +41,7 @@ public class Mp4TrimTests : IDisposable
     private static byte[] AnnexB(params byte[][] nals) =>
         nals.SelectMany(n => new byte[] { 0, 0, 0, 1 }.Concat(n)).ToArray();
 
-    private string Source()
+    private string Source(bool delayedFirst = false)
     {
         var frames = Enumerable.Range(0, 240).Select(i => i % 60 == 0
             ? (AnnexB(Sps, Pps, Nal(0x65, 900, (byte)i)), true)
@@ -54,8 +54,9 @@ public class Mp4TrimTests : IDisposable
 
         string path = Path.Combine(_dir, "source.mp4");
         using var file = File.Create(path);
-        Mp4ProgressiveWriter.Write(file, format, new Frames(frames),
-            [new Mp4AudioInput(game, gameFrames, 0), new Mp4AudioInput(mic, micFrames, 5_000_000)]);
+        Mp4AudioInput[] audio = [new(game, gameFrames, 0), new(mic, micFrames, 5_000_000)];
+        if (delayedFirst) Array.Reverse(audio);
+        Mp4ProgressiveWriter.Write(file, format, new Frames(frames), audio);
         return path;
     }
 
@@ -146,6 +147,56 @@ public class Mp4TrimTests : IDisposable
     }
 
     [Fact]
+    public void Missing_requested_track_never_becomes_another_track_or_a_silent_clip()
+    {
+        string source = Source();
+        string single = Path.Combine(_dir, "single.mp4");
+        string silent = Path.Combine(_dir, "mute.mp4");
+        string output = Path.Combine(_dir, "missing.mp4");
+        Mp4Trim.Cut(source, single, 0, 3, 0);
+        Mp4Trim.Cut(source, silent, 0, 3, -2);
+        Assert.Throws<InvalidDataException>(() => Mp4Trim.Cut(single, output, 0, 1, 1));
+        Assert.Throws<InvalidDataException>(() => Mp4Trim.Cut(silent, output, 0, 1, 0));
+        Assert.Throws<InvalidDataException>(() => Mp4Trim.Cut(source, output, 0, 1, 7));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Mp4Trim.Cut(source, output, 0, 1, -3));
+        Assert.False(File.Exists(output));
+    }
+
+    [Fact]
+    public void Mixer_uses_original_track_numbers_when_the_first_track_starts_after_the_cut()
+    {
+        string source = Source(delayedFirst: true);
+        string output = Path.Combine(_dir, "mix.mp4");
+        int ordinal = -1;
+        Mp4Trim.Cut(source, output, 0, .25, audioTrack: -1, mix: clips =>
+        {
+            var earlyTrack = Assert.Single(clips);
+            ordinal = earlyTrack.SourceTrackIndex;
+            return earlyTrack;
+        });
+        Assert.Equal(1, ordinal);
+        Assert.Single(Open(output).Tracks, t => t.Audio);
+    }
+
+    [Fact]
+    public void Concat_releases_malformed_and_earlier_parts_immediately_on_open_failure()
+    {
+        string valid = Source();
+        string missingMoov = Path.Combine(_dir, "missing-moov.mp4");
+        string output = Path.Combine(_dir, "not-created.mp4");
+        File.WriteAllBytes(missingMoov, [0, 0, 0, 8, 0x66, 0x72, 0x65, 0x65]);
+        for (int attempt = 0; attempt < 100; attempt++)
+        {
+            string[] parts = attempt % 2 == 0 ? [missingMoov, valid] : [valid, missingMoov];
+            Assert.Throws<NotSupportedException>(() => Mp4Trim.Concat(parts, [1, 1], output));
+            Assert.False(File.Exists(output));
+            // Первое же эксклюзивное открытие должно пройти без GC и ожидания финализаторов.
+            using var broken = File.Open(missingMoov, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            using var previous = File.Open(valid, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        }
+    }
+
+    [Fact]
     public void Concat_keeps_every_cut_and_uses_multiple_edits()
     {
         string source = Source();
@@ -153,18 +204,73 @@ public class Mp4TrimTests : IDisposable
         Mp4Trim.Cut(source, first, 0.5, 1.5, 0);
         Mp4Trim.Cut(source, second, 2.5, 3.5, 0);
         string output = Path.Combine(_dir, "joined.mp4");
-        Mp4Trim.Concat([first, second], [1.0, 1.0], output);
+        // Эта синтетика не содержит декодируемого звука. Подставляем результат
+        // кодера на 2 секунды, проверяя переданные ему границы и запись индекса.
+        Assert.Throws<NotSupportedException>(() => Mp4Trim.Concat([first, second], [1.0, 1.0], output));
+        Assert.False(File.Exists(output));
+        Mp4Trim.Concat([first, second], [1.0, 1.0], output, joinAudio: parts =>
+        {
+            var clips = parts.ToArray();
+            Assert.Equal(new double[] { 1, 2 }, clips.Select(c => c.EndSeconds));
+            Assert.All(clips, c => Assert.InRange(c.Clip!.StartSeconds, -0.53, -0.49));
+            return clips[0].Clip! with { StartSeconds = 0, Frames = Enumerable.Repeat<byte[]>([1, 2], 94).ToArray() };
+        });
 
         var (_, moov, tracks) = Open(output);
         var video = tracks.Single(t => !t.Audio);
         Assert.Equal(180, video.Sizes.Length);
         Assert.Single(tracks, t => t.Audio);
+        var audio = tracks.Single(t => t.Audio);
+        Assert.Equal(96_000, audio.Dts[^1] + audio.LastDuration);
+        Assert.Equal(94, audio.Sizes.Length);
         Assert.True(video.Sizes.Length > 0);
         Assert.Contains("elst", System.Text.Encoding.ASCII.GetString(moov));
 
         string recut = Path.Combine(_dir, "recut.mp4");
         Assert.Throws<NotSupportedException>(() => Mp4Trim.Cut(output, recut, 0.75, 1.25, 0));
+        Assert.Throws<NotSupportedException>(() => Mp4Trim.ReadAudio(output));
+        Assert.Throws<NotSupportedException>(() => Mp4Trim.MixAudio(output, recut, a => a[0]));
+        Assert.Throws<NotSupportedException>(() => Mp4Trim.Remux(output, recut, [0], a => a[0], null, default));
+        Assert.Empty(Mp4Trim.ReadTrackTimings(output));
         Assert.False(File.Exists(recut));
+    }
+
+    [Fact]
+    public void Auto_export_does_not_copy_a_hidden_GOP_from_a_previous_edit()
+    {
+        string source = Source(), cut = Path.Combine(_dir, "hidden.mp4");
+        Mp4Trim.Cut(source, cut, 0.5, 1.5, 0);
+        string output = Path.Combine(_dir, "published.mp4");
+        Assert.Throws<NotSupportedException>(() =>
+            Mp4Trim.CutForExport(cut, output, 0, 1, 0, null, default, null, allowHidden: false));
+        Assert.False(File.Exists(output));
+        Mp4Trim.CutForExport(cut, output, 0, 1, 0, null, default, null, allowHidden: true);
+        Assert.True(File.Exists(output));
+    }
+
+    [Fact]
+    public void Packet_aligned_audio_is_copied_without_an_encoder()
+    {
+        string source = Source(), cut = Path.Combine(_dir, "aligned.mp4");
+        Mp4Trim.Cut(source, cut, 0, 1.024, 0);
+        string output = Path.Combine(_dir, "joined.mp4");
+        Mp4Trim.Concat([cut, cut], [1.024, 1.024], output);
+        var (file, _, tracks) = Open(output);
+        var audio = tracks.Single(t => t.Audio);
+        Assert.Equal(96, audio.Sizes.Length);
+        Assert.Equal(98_304, audio.Dts[^1] + audio.LastDuration);
+        for (int i = 0; i < 48; i++) Assert.Equal(Sample(file, audio, i), Sample(file, audio, i + 48));
+    }
+
+    [Fact]
+    public void Short_audio_from_joiner_is_rejected_before_publication()
+    {
+        string source = Source(), cut = Path.Combine(_dir, "cut.mp4");
+        Mp4Trim.Cut(source, cut, 0, 1, 0);
+        string output = Path.Combine(_dir, "joined.mp4");
+        Assert.Throws<InvalidDataException>(() =>
+            Mp4Trim.Concat([cut, cut], [1, 1], output, joinAudio: parts => parts.First().Clip!));
+        Assert.False(File.Exists(output));
     }
 
     [Theory]

@@ -6,12 +6,15 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 35
 
     steps:
       - uses: actions/checkout@v4
@@ -26,12 +29,48 @@ jobs:
       - name: Тесты
         run: dotnet test tests/InstantReplay.Tests/InstantReplay.Tests.csproj -c Release --nologo
 
+      - name: Проверка сценария релиза на подставных Git и GitHub CLI
+        run: ./tests/packaging/release_safety_test.ps1
+
+      - name: Восстановление кэша Zig и проверка синтетической поставки установщика
+        shell: pwsh
+        run: |
+          ./tests/packaging/zig_cache_test.ps1
+          powershell.exe -NoProfile -NonInteractive -File ./tests/packaging/zig_cache_test.ps1
+          if ($LASTEXITCODE) { throw 'Windows PowerShell Zig cache test failed' }
+          ./tests/packaging/installer_payload_test.ps1
+
       # artifacts/ в .gitignore, поэтому на чистом checkout нативных DLL ещё нет.
       # Таргеты Aura.csproj собирают хук и Aura.Media64.dll/Zig ДО PrepareResources
       # (см. комментарий у BuildVerifiedGameCaptureHook): без этого порядок целей
       # MSBuild встраивал бы отсутствующий/прошлый Aura.GameCaptureHook64.sha256.
       - name: Сборка приложения
         run: dotnet build src/Aura/Aura.csproj -c Release -r win-x64 --nologo
+
+      - name: Проверка нативного кода NVENC и OpenGL без оборудования
+        run: ./tests/native/run_media_tests.ps1
+
+      - name: Сборка проверки окна Keyframe без запуска графического сеанса
+        run: dotnet build tests/OverlayCheck/OverlayCheck.csproj -c Release -p:Platform=x64 --nologo
+
+      - name: Жизненный цикл, аудио, настройки и плагины без захвата экрана
+        shell: pwsh
+        run: |
+          foreach ($check in 'Lifecycle', 'AudioMixdown', 'SettingsRecovery', 'Plugins', 'VideoEncoder') {
+            $env:AURA_DATA_DIR = Join-Path $env:RUNNER_TEMP ("Aura-CI-" + [guid]::NewGuid().ToString("N"))
+            $env:AURA_LOG_DIR = "$env:AURA_DATA_DIR-logs"
+            $options = @()
+            if ($check -in 'Lifecycle', 'Plugins') { $options = @('--', '--ci') }
+            if ($check -eq 'VideoEncoder') { $options = @('--', '--synthetic') }
+            dotnet run --project "tests/$check.SelfCheck" -c Release -p:Platform=x64 @options
+            if ($LASTEXITCODE -ne 0) { throw "$check failed ($LASTEXITCODE)" }
+          }
+          foreach ($case in '--nvenc-shutdown', '--dda-held', '--dda-lifetime', '--desktop-session') {
+            $env:AURA_DATA_DIR = Join-Path $env:RUNNER_TEMP ("Aura-Lifecycle-" + [guid]::NewGuid().ToString("N"))
+            $env:AURA_LOG_DIR = "$env:AURA_DATA_DIR-logs"
+            dotnet run --project tests/Lifecycle.SelfCheck -c Release -p:Platform=x64 --no-build -- $case
+            if ($LASTEXITCODE -ne 0) { throw "Lifecycle $case failed ($LASTEXITCODE)" }
+          }
 
       # Проверяем, что версия в csproj и правда поднята одинаково во всех трёх
       # полях: расхождение ломает автообновление молча — установленная копия
@@ -46,3 +85,27 @@ jobs:
           Write-Host "AssemblyVersion=$assembly FileVersion=$file Version=$version"
           if ($assembly -ne $file) { throw "AssemblyVersion ($assembly) != FileVersion ($file)" }
           if ($assembly -ne "$version.0") { throw "AssemblyVersion ($assembly) не равна Version.0 ($version.0)" }
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Полная сборка FFmpeg для независимого декодирования
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg.exe -ErrorAction SilentlyContinue) -or !(Get-Command ffprobe.exe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE) { throw 'Cannot install FFmpeg' }
+          }
+          ffmpeg -version
+          ffprobe -version
+
+      - name: Проверка кадров, звуковых меток, смены форматов и восстановления MP4
+        run: python -B tests/ReplaySoak.SelfCheck/ci.py
+
+      - name: Контроль удалённых участков и границ монтажа без физического GPU
+        shell: pwsh
+        run: |
+          $env:AURA_DATA_DIR = Join-Path $env:RUNNER_TEMP ("Aura-Editor-" + [guid]::NewGuid().ToString("N"))
+          $env:AURA_LOG_DIR = "$env:AURA_DATA_DIR-logs"
+          dotnet run --project tests/VideoAssembly.SelfCheck -c Release -p:Platform=x64 -- --editor-integrity-cpu "$((Get-Command ffmpeg.exe).Source)"

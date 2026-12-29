@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using Aura.Core.Logging;
 
@@ -75,11 +76,17 @@ internal static class StallDump
             Directory.CreateDirectory(dir);
             CleanupOldDumps(dir);
 
-            string stamp = DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss");
+            string stamp = DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss-fffffff", CultureInfo.InvariantCulture);
             string path = Path.Combine(dir, $"stall-{stamp}.dmp");
             if (!string.IsNullOrWhiteSpace(context))
             {
-                try { File.WriteAllText(Path.ChangeExtension(path, ".txt"), $"причина: {reason}\n{context}"); }
+                try
+                {
+                    using var output = new StreamWriter(new FileStream(Path.ChangeExtension(path, ".txt"),
+                        FileMode.CreateNew, FileAccess.Write, FileShare.Read));
+                    output.WriteLine($"причина: {reason}");
+                    output.Write(context);
+                }
                 catch (Exception ex) { Log.Warn("Engine", $"Контекст дампа не записан: {ex.Message}"); }
             }
 
@@ -111,15 +118,26 @@ internal static class StallDump
     {
         try
         {
-            var old = new DirectoryInfo(dir)
-                .GetFiles("stall-*")
+            // Один дамп может иметь парный текстовый отчёт. Считаем группы,
+            // а не отдельные файлы. Другие файлы пользователя даже с префиксом stall- не трогаем.
+            var old = new DirectoryInfo(dir).EnumerateFiles("stall-*.dmp")
+                .Where(f => string.Equals(f.Extension, ".dmp", StringComparison.OrdinalIgnoreCase) &&
+                    DateTime.TryParseExact(Path.GetFileNameWithoutExtension(f.Name).AsSpan("stall-".Length),
+                        ["yyyy-MM-dd_HH-mm-ss", "yyyy-MM-dd_HH-mm-ss-fffffff"], CultureInfo.InvariantCulture,
+                        DateTimeStyles.None, out _))
                 .OrderByDescending(f => f.LastWriteTimeUtc)
-                .Skip((KeepFiles - 1) * 2)
-                .ToList();
+                .Skip(KeepFiles - 1).ToArray();
             foreach (var file in old)
-                try { file.Delete(); } catch { }
+            {
+                try
+                {
+                    file.Delete();
+                    File.Delete(Path.ChangeExtension(file.FullName, ".txt"));
+                }
+                catch (Exception ex) { Log.Warn("Engine", $"Удаление старого дампа {file.Name}: {ex.Message}"); }
+            }
         }
-        catch { }
+        catch (Exception ex) { Log.Warn("Engine", $"Список старых дампов недоступен: {ex.Message}"); }
     }
 
     private static void AwaitHelper(Process helper, string path, string reason)
@@ -131,7 +149,8 @@ internal static class StallDump
             if (!exited)
             {
                 code = -1;
-                try { helper.Kill(); } catch { }
+                try { if (!helper.HasExited) helper.Kill(); }
+                catch (Exception ex) { Log.Warn("Engine", $"Остановка помощника дампа: {ex.Message}"); }
                 Log.Warn("Engine", $"Помощник дампа не завершился за {HelperTimeout.TotalSeconds:F0} с по причине «{reason}»");
             }
             else
@@ -140,13 +159,13 @@ internal static class StallDump
             }
 
             var file = new FileInfo(path);
-            bool written = file.Exists && file.Length > 0;
+            bool written = code == ExitOk && file.Exists && file.Length > 0;
             if (written)
                 Log.Warn("Engine", $"Дамп потоков записан (причина: {reason}, код помощника {code}, " +
                                    $"{file.Length / (1024 * 1024)} МБ): {path}");
             else
                 Log.Error("Engine", $"Дамп потоков НЕ записан (причина: {reason}, код помощника {code}, фаза: " +
-                                    $"{(exited ? "помощник вышел" : "помощник убит")}): {path}");
+                                    $"{(exited ? "помощник вышел" : "тайм-аут")}): {path}");
         }
         catch (Exception ex)
         {
@@ -178,7 +197,7 @@ internal static class StallDump
 
             using Process target = Process.GetProcessById(processId);
             if (target.HasExited) return ExitTargetGone;
-            using var file = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+            using var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
             // MiniDumpWithUnloadedModules (0x20) + MiniDumpWithProcessThreadData (0x100)
             // + MiniDumpWithThreadInfo (0x1000). Полный дамп (0x2) не пишем: он
             // занимает гигабайты, а для стека зависшего потока не нужен.
@@ -197,7 +216,8 @@ internal static class StallDump
         {
             if (owned)
             {
-                try { dbgHelpGate.ReleaseMutex(); } catch { }
+                try { dbgHelpGate.ReleaseMutex(); }
+                catch (ApplicationException ex) { Log.Warn("Engine", $"Освобождение мьютекса дампа: {ex.Message}"); }
             }
         }
     }

@@ -20,14 +20,22 @@ internal static class ClipRecovery
         {
             try
             {
-                var info = new FileInfo(path);
-                if (!ownFolder && !Mp4Defragment.HasRecordingStub(path)) continue;
-                using var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
-                if (file.Length > 0) result.Add(new(path, file.Length, info.LastWriteTimeUtc));
+                if (Inspect(path, ownFolder) is { } candidate) result.Add(candidate);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Logging.Log.Info("Recovery", "Пропущен занятый или недоступный файл: " + ex.Message);
+            }
         }
         return result;
+    }
+
+    internal static Candidate? Inspect(string path, bool explicitlySelected = true)
+    {
+        if (!path.EndsWith(".mp4.part", StringComparison.OrdinalIgnoreCase)) return null;
+        using var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
+        if (file.Length <= 0 || !explicitlySelected && !Mp4Defragment.LooksLikeRecording(file)) return null;
+        return new Candidate(file.Name, file.Length, File.GetLastWriteTimeUtc(file.Name));
     }
 
     internal static T AsUser<T>(Func<T> action)
@@ -37,11 +45,6 @@ internal static class ClipRecovery
         return value;
     }
 
-    internal static string? Restore(Candidate item)
-    {
-        var info = new FileInfo(item.Path);
-        if (info.Length != item.Bytes || info.LastWriteTimeUtc != item.Updated)
-            throw new IOException("Файл изменился. Проверьте незавершённые записи ещё раз.");
-        return Mp4Defragment.RecoverPart(item.Path);
-    }
+    internal static string? Restore(Candidate item) =>
+        Mp4Defragment.RecoverCopy(item.Path, item.Bytes, item.Updated);
 }

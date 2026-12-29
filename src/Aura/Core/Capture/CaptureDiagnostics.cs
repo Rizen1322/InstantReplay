@@ -49,7 +49,7 @@ internal readonly record struct CaptureDiagnosticsSnapshot(
 {
     public static CaptureDiagnosticsSnapshot Empty => default;
 
-    public bool HasData => Source.Length > 0 && Phase != DdaCapturePhase.None;
+    public bool HasData => !string.IsNullOrEmpty(Source) && Phase != DdaCapturePhase.None;
 
     public static double Seconds(long ticks, long qpcFrequency) =>
         qpcFrequency <= 0 ? 0 : ticks / (double)qpcFrequency;

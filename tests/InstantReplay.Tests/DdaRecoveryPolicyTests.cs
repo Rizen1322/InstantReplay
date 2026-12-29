@@ -144,6 +144,10 @@ public sealed class DdaRecoveryPolicyTests
             Assert.True(HeldCaptureOutputs.IsHeld(@"\\?\DISPLAY#MONITOR", out held));
             Assert.Equal(7, held.Generation);
             Assert.Contains("не уложилась", held.Reason);
+            HeldCaptureOutputs.ReleaseAfterStop(held.MonitorDeviceId, generation: 8);
+            Assert.True(HeldCaptureOutputs.IsHeld(held.MonitorDeviceId));
+            HeldCaptureOutputs.ReleaseAfterStop(held.MonitorDeviceId, generation: 7);
+            Assert.False(HeldCaptureOutputs.IsHeld(held.MonitorDeviceId));
         }
         finally
         {

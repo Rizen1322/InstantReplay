@@ -17,6 +17,8 @@ namespace Aura.Core.Saving.Mp4;
 /// </summary>
 public static class Mp4Keyframes
 {
+    internal const int MaxMoovBytes = 256 << 20;
+
     /// <summary>Времена ключевых кадров первой видеодорожки по возрастанию; пусто, если прочитать не вышло.</summary>
     public static IReadOnlyList<double> Read(string path)
     {
@@ -26,8 +28,9 @@ public static class Mp4Keyframes
             byte[]? moov = ReadTopLevel(file, "moov");
             return moov is null ? [] : FromMoov(moov);
         }
-        catch
+        catch (Exception ex)
         {
+            Logging.Log.Info("Editor", $"Не прочитаны ключевые кадры {Path.GetFileName(path)}: {ex.Message}");
             return [];
         }
     }
@@ -75,37 +78,30 @@ public static class Mp4Keyframes
             var stbl = FindPath(moov, m, "minf", "stbl");
             if (stbl is not { } st) return [];
 
-            var deltas = Runs(moov, Find(moov, st.Body, st.End, "stts"), signed: false);
-            var offsets = Runs(moov, Find(moov, st.Body, st.End, "ctts"), signed: true);
-            HashSet<int>? sync = null;
-            if (Find(moov, st.Body, st.End, "stss") is { } stss)
-            {
-                int n = (int)BinaryPrimitives.ReadUInt32BigEndian(moov.AsSpan(stss.Body + 4));
-                sync = new HashSet<int>(n);
-                for (int i = 0; i < n; i++)
-                    sync.Add((int)BinaryPrimitives.ReadUInt32BigEndian(moov.AsSpan(stss.Body + 8 + i * 4)));
-            }
-
+            var deltas = EnumerateRuns(moov, Find(moov, st.Body, st.End, "stts"), signed: false);
+            var ctts = Find(moov, st.Body, st.End, "ctts");
+            using var offsets = ctts is { } c ? new TimingCursor(moov, c, signed: moov[c.Body] == 1) : null;
+            var sync = new SyncCursor(moov, Find(moov, st.Body, st.End, "stss"));
+            int? total = Find(moov, st.Body, st.End, "stsz") is { } sizes ? SampleSizes(moov, sizes).Count : null;
             var result = new List<double>();
             long dts = 0;
-            int sample = 0, offsetRun = 0, offsetLeft = offsets.Count > 0 ? (int)offsets[0].Count : 0;
+            int sample = 0;
             foreach (var (count, delta) in deltas)
             {
+                if (count > (total ?? int.MaxValue) - sample)
+                    throw new InvalidDataException("Слишком много сэмплов в stts.");
                 for (uint i = 0; i < count; i++)
                 {
                     sample++;
-                    long cts = 0;
-                    if (offsets.Count > 0 && offsetRun < offsets.Count)
-                    {
-                        cts = offsets[offsetRun].Value;
-                        if (--offsetLeft == 0 && ++offsetRun < offsets.Count)
-                            offsetLeft = (int)offsets[offsetRun].Count;
-                    }
-                    if (sync is null || sync.Contains(sample))
-                        result.Add((double)emptyMovie / movieTimescale + (double)(dts + cts - mediaStart) / timescale);
-                    dts += delta;
+                    long cts = offsets?.Next() ?? 0;
+                    if (sync.IsKey(sample))
+                        result.Add((double)emptyMovie / movieTimescale + (double)checked(dts + cts - mediaStart) / timescale);
+                    dts = checked(dts + delta);
                 }
             }
+            offsets?.RequireEnd();
+            sync.RequireEnd();
+            if (total.HasValue && sample != total.Value) throw new InvalidDataException("Неполная таблица stts.");
             result.Sort();
             return result;
         }
@@ -119,17 +115,38 @@ public static class Mp4Keyframes
             EditList(moov, track, requireSimple: true);
     }
 
-    internal static (long EmptyMovie, long MediaStart) EditList(byte[] moov, BoxRef trak, bool requireSimple = false)
+    internal static (long EmptyMovie, long MediaStart) EditList(byte[] moov, BoxRef trak, bool requireSimple = false) =>
+        EditList(moov, trak, out _, requireSimple);
+
+    internal static (long EmptyMovie, long MediaStart) EditList(byte[] moov, BoxRef trak, out long? editEnd,
+        bool requireSimple = false)
+    {
+        editEnd = null;
+        var edits = ReadEdits(moov, trak);
+        long empty = 0;
+        for (int i = 0; i < edits.Count; i++)
+        {
+            var (duration, mediaTime) = edits[i];
+            if (mediaTime == -1) { empty = checked(empty + duration); continue; }
+            if (requireSimple && i + 1 < edits.Count)
+                throw new NotSupportedException("Сложный список правок MP4 требует перекодирования.");
+            if (i + 1 == edits.Count && duration > 0) editEnd = checked(empty + duration);
+            return (empty, mediaTime);
+        }
+        return (empty, 0);
+    }
+
+    internal static IReadOnlyList<(long Duration, long MediaTime)> ReadEdits(byte[] moov, BoxRef trak)
     {
         var edts = Find(moov, trak.Body, trak.End, "edts");
-        if (edts is not { } e || Find(moov, e.Body, e.End, "elst") is not { } elst) return (0, 0);
+        if (edts is not { } e || Find(moov, e.Body, e.End, "elst") is not { } elst) return [];
         if (elst.End - elst.Body < 8) throw new InvalidDataException("Неполный список правок MP4.");
         int version = moov[elst.Body];
         int count = (int)BinaryPrimitives.ReadUInt32BigEndian(moov.AsSpan(elst.Body + 4));
         int pos = elst.Body + 8;
         if (version > 1 || count < 0 || count > (elst.End - pos) / (version == 1 ? 20 : 12))
             throw new InvalidDataException("Повреждённый список правок MP4.");
-        long empty = 0;
+        var edits = new (long, long)[count];
         for (int i = 0; i < count; i++)
         {
             long duration, mediaTime;
@@ -145,20 +162,83 @@ public static class Mp4Keyframes
                 mediaTime = BinaryPrimitives.ReadInt32BigEndian(moov.AsSpan(pos + 4));
                 pos += 12;
             }
-            if (mediaTime == -1) { empty += duration; continue; }
-            // shortcut: stream copy handles only one media interval, decode complex edits before cutting.
-            if (requireSimple && i + 1 < count)
-                throw new NotSupportedException("Сложный список правок MP4 требует перекодирования.");
-            return (empty, mediaTime);
+            if (duration < 0 || mediaTime < -1) throw new InvalidDataException("Неверное время правки MP4.");
+            if (BinaryPrimitives.ReadInt32BigEndian(moov.AsSpan(pos - 4)) != 0x00010000)
+                throw new NotSupportedException("Изменение скорости в списке правок MP4 не поддерживается.");
+            edits[i] = (duration, mediaTime);
         }
-        return (empty, 0);
+        return edits;
     }
 
-    internal static List<(uint Count, long Value)> Runs(byte[] moov, BoxRef? box, bool signed)
+    internal static int Rows(byte[] moov, BoxRef box, int rowSize)
     {
-        var runs = new List<(uint, long)>();
-        if (box is not { } b) return runs;
-        int n = (int)BinaryPrimitives.ReadUInt32BigEndian(moov.AsSpan(b.Body + 4));
+        if (box.End - box.Body < 8) throw new InvalidDataException($"Обрезана таблица {box.Type}.");
+        int n = BinaryPrimitives.ReadInt32BigEndian(moov.AsSpan(box.Body + 4));
+        if (n < 0 || n > (box.End - box.Body - 8) / rowSize)
+            throw new InvalidDataException($"Неверная длина таблицы {box.Type}.");
+        return n;
+    }
+
+    internal static (int FixedSize, int Count) SampleSizes(byte[] moov, BoxRef box)
+    {
+        if (box.End - box.Body < 12) throw new InvalidDataException("Обрезана таблица stsz.");
+        int size = BinaryPrimitives.ReadInt32BigEndian(moov.AsSpan(box.Body + 4));
+        int count = BinaryPrimitives.ReadInt32BigEndian(moov.AsSpan(box.Body + 8));
+        if (count < 0 || size < 0 || (size == 0 && count > (box.End - box.Body - 12) / 4))
+            throw new InvalidDataException("Неверное число сэмплов в stsz.");
+        return (size, count);
+    }
+
+    internal sealed class SyncCursor(byte[] moov, BoxRef? box)
+    {
+        private readonly int _keys = box is { } table ? Rows(moov, table, 4) : 0;
+        private int _next;
+
+        internal bool IsKey(int oneBased)
+        {
+            if (box is not { } ss) return true;
+            if (_next == _keys) return false;
+            int key = BinaryPrimitives.ReadInt32BigEndian(moov.AsSpan(ss.Body + 8 + _next * 4));
+            if (key < oneBased) throw new InvalidDataException("Нарушена нумерация ключевых кадров в stss.");
+            if (key != oneBased) return false;
+            _next++;
+            return true;
+        }
+
+        internal void RequireEnd()
+        {
+            if (_next != _keys) throw new InvalidDataException("Неверные номера ключевых кадров в stss.");
+        }
+    }
+
+    internal sealed class TimingCursor(byte[] moov, BoxRef box, bool signed) : IDisposable
+    {
+        private readonly IEnumerator<(uint Count, long Value)> _runs = Mp4Keyframes.EnumerateRuns(moov, box, signed).GetEnumerator();
+        private uint _remaining;
+
+        internal long Next()
+        {
+            if (_remaining == 0)
+            {
+                if (!_runs.MoveNext()) throw new InvalidDataException($"{box.Type} короче stsz.");
+                _remaining = _runs.Current.Count;
+            }
+            _remaining--;
+            return _runs.Current.Value;
+        }
+
+        internal void RequireEnd()
+        {
+            if (_remaining != 0 || _runs.MoveNext()) throw new InvalidDataException($"{box.Type} длиннее stsz.");
+        }
+
+        public void Dispose() => _runs.Dispose();
+    }
+
+    internal static IEnumerable<(uint Count, long Value)> EnumerateRuns(byte[] moov, BoxRef? box, bool signed)
+    {
+        if (box is not { } b) yield break;
+        int n = Rows(moov, b, 8);
         for (int i = 0; i < n; i++)
         {
             int at = b.Body + 8 + i * 8;
@@ -166,9 +246,8 @@ public static class Mp4Keyframes
             long value = signed
                 ? BinaryPrimitives.ReadInt32BigEndian(moov.AsSpan(at + 4))
                 : BinaryPrimitives.ReadUInt32BigEndian(moov.AsSpan(at + 4));
-            runs.Add((count, value));
+            if (count > 0) yield return (count, value);
         }
-        return runs;
     }
 
     internal readonly record struct BoxRef(string Type, int Start, int Body, int End);
@@ -210,12 +289,15 @@ public static class Mp4Keyframes
         return current;
     }
 
-    internal static byte[]? ReadTopLevel(Stream file, string type)
+    internal static byte[]? ReadTopLevel(Stream file, string type) => ReadBox(file, type, default);
+
+    internal static byte[]? ReadBox(Stream file, string type, CancellationToken ct)
     {
         var header = new byte[16];
         long pos = 0;
         while (pos + 8 <= file.Length)
         {
+            ct.ThrowIfCancellationRequested();
             file.Position = pos;
             if (file.Read(header, 0, 8) < 8) return null;
             long size = BinaryPrimitives.ReadUInt32BigEndian(header);
@@ -227,13 +309,17 @@ public static class Mp4Keyframes
                 headerSize = 16;
             }
             else if (size == 0) size = file.Length - pos;
-            if (size < headerSize) return null;
+            if (size < headerSize || size > file.Length - pos) return null;
             if (TextEncoding.ASCII.GetString(header, 4, 4) == type)
             {
-                if (size > 256L * 1024 * 1024) return null;
+                if (size > MaxMoovBytes) return null;
                 var box = new byte[size];
                 file.Position = pos;
-                file.ReadExactly(box);
+                for (int offset = 0; offset < box.Length; offset += 1 << 20)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    file.ReadExactly(box, offset, Math.Min(box.Length - offset, 1 << 20));
+                }
                 return box;
             }
             pos += size;

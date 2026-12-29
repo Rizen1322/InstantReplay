@@ -40,6 +40,9 @@ internal sealed unsafe class MftTrackedSamples : IDisposable
 
     /// <summary>MFT отпустил входной кадр с этой текстурой: её слот можно переписывать.</summary>
     public event Action<ID3D11Texture2D>? Released;
+    internal event Action<Exception>? CallbackFailed;
+    private Exception? _callbackError;
+    internal Exception? CallbackError => Volatile.Read(ref _callbackError);
 
     /// <summary>Сколько раз MFT вернул образец (для лога при закрытии).</summary>
     public long ReleasedCount => Interlocked.Read(ref _releasedCount);
@@ -59,17 +62,24 @@ internal sealed unsafe class MftTrackedSamples : IDisposable
     private readonly object _sync = new();
     private readonly Dictionary<IntPtr, Entry> _byTexture = [];
     private readonly Dictionary<IntPtr, Entry> _byIdentity = [];
-    private readonly IntPtr _callback;
-    private GCHandle _self;
+    private IntPtr _callback;
     private bool _disposed;
 
     public MftTrackedSamples()
     {
-        _self = GCHandle.Alloc(this, GCHandleType.Weak);
-        _callback = Marshal.AllocHGlobal(sizeof(CallbackObject));
-        var obj = (CallbackObject*)_callback;
-        obj->Vtable = CallbackVtable;
-        obj->Owner = GCHandle.ToIntPtr(_self);
+        var obj = (CallbackObject*)NativeMemory.Alloc((nuint)sizeof(CallbackObject));
+        try
+        {
+            obj->Vtable = CallbackVtable;
+            obj->References = 1;   // ссылка до Dispose, остальные принадлежат Media Foundation
+            obj->Owner = GCHandle.ToIntPtr(GCHandle.Alloc(this, GCHandleType.Weak));
+            _callback = (IntPtr)obj;
+        }
+        catch
+        {
+            NativeMemory.Free(obj);
+            throw;
+        }
     }
 
     /// <summary>
@@ -79,36 +89,54 @@ internal sealed unsafe class MftTrackedSamples : IDisposable
     /// </summary>
     public IMFSample Prepare(ID3D11Texture2D texture, long time, long duration)
     {
-        Entry entry;
         lock (_sync)
         {
-            if (!_byTexture.TryGetValue(texture.NativePointer, out entry!))
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_byTexture.TryGetValue(texture.NativePointer, out var entry))
             {
                 entry = Create(texture);
                 _byTexture[texture.NativePointer] = entry;
                 _byIdentity[entry.Identity] = entry;
             }
             if (entry.InFlight) throw new InvalidOperationException("образец слота ещё в энкодере");
+
+            // Сохраняем обе наши ссылки (sample и callback) до успешного SetAllocator.
+            // Ошибка не переводит слот в полёт, Dispose не может обогнать регистрацию.
+            var wrapper = ArmSample(entry.Sample, _callback, time, duration);
             entry.InFlight = true;
+            entry.Sample = IntPtr.Zero;
+            return wrapper;
         }
-        IntPtr sample = entry.Sample;
+    }
+
+    private static IMFSample ArmSample(IntPtr sample, IntPtr callback, long time, long duration)
+    {
         Check(Call<long>(sample, VtSetSampleTime, time));
         Check(Call<long>(sample, VtSetSampleDuration, duration));
 
         IntPtr tracked;
         Guid iid = IidTrackedSample;
         Check(QueryInterface(sample, &iid, &tracked));
-        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, int>)Vtable(tracked)[VtSetAllocator])(tracked, _callback, IntPtr.Zero);
-        Marshal.Release(tracked);
-        Check(hr);
-
-        // Обёртка для ProcessInput держит свою ссылку; нашу отдаём: дальше образец
-        // принадлежит MFT и вернётся к нам через обработчик
-        Marshal.AddRef(sample);
-        var wrapper = new IMFSample(sample);
-        lock (_sync) entry.Sample = IntPtr.Zero;
-        Marshal.Release(sample);
-        return wrapper;
+        try
+        {
+            // Обёртка получает собственную ссылку до регистрации: после неё не
+            // должно оставаться выделений памяти, способных сорвать передачу.
+            var wrapper = new IMFSample(sample);
+            Marshal.AddRef(sample);
+            try
+            {
+                Check(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, int>)Vtable(tracked)[VtSetAllocator])
+                    (tracked, callback, IntPtr.Zero));
+            }
+            catch
+            {
+                wrapper.Dispose();
+                throw;
+            }
+            Marshal.Release(sample);
+            return wrapper;
+        }
+        finally { Marshal.Release(tracked); }
     }
 
     private static Entry Create(ID3D11Texture2D texture)
@@ -116,65 +144,95 @@ internal sealed unsafe class MftTrackedSamples : IDisposable
         Check(MFCreateTrackedSample(out IntPtr tracked));
         IntPtr sample, identity;
         Guid iid = IidSample, unknown = IidUnknown;
-        Check(QueryInterface(tracked, &iid, &sample));
-        Marshal.Release(tracked);
-        Check(QueryInterface(sample, &unknown, &identity));
-        Marshal.Release(identity);   // только как ключ: объект жив, пока жив образец
+        try { Check(QueryInterface(tracked, &iid, &sample)); }
+        finally { Marshal.Release(tracked); }
 
-        using var buffer = MediaFactory.MFCreateDXGISurfaceBuffer(typeof(ID3D11Texture2D).GUID, texture, 0, false);
-        Check(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)Vtable(sample)[VtAddBuffer])(sample, buffer.NativePointer));
-        return new Entry(sample, identity, texture);
+        try
+        {
+            Check(QueryInterface(sample, &unknown, &identity));
+            Marshal.Release(identity); // Только как ключ. Объект жив, пока жив образец.
+            using var buffer = MediaFactory.MFCreateDXGISurfaceBuffer(typeof(ID3D11Texture2D).GUID, texture, 0, false);
+            Check(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)Vtable(sample)[VtAddBuffer])(sample, buffer.NativePointer));
+            return new Entry(sample, identity, texture);
+        }
+        catch
+        {
+            Marshal.Release(sample);
+            throw;
+        }
     }
 
     /// <summary>Образец вернулся от MFT (обработчик владельца).</summary>
     private void OnInvoke(IntPtr asyncResult)
     {
+        if (Volatile.Read(ref _disposed)) return;
         IntPtr obj;
-        if (((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Vtable(asyncResult)[VtResultGetObject])(asyncResult, &obj) < 0 ||
-            obj == IntPtr.Zero)
-            return;
-        IntPtr identity;
-        Guid unknown = IidUnknown;
-        QueryInterface(obj, &unknown, &identity);
-        if (identity != IntPtr.Zero) Marshal.Release(identity);
-
-        Entry? entry;
-        IntPtr keep = IntPtr.Zero;
-        lock (_sync)
+        Check(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Vtable(asyncResult)[VtResultGetObject])(asyncResult, &obj));
+        if (obj == IntPtr.Zero) throw new InvalidOperationException("MFT вернул пустой объект входного образца");
+        Entry entry;
+        try
         {
-            if (!_byIdentity.TryGetValue(identity, out entry))
+            IntPtr identity;
+            Guid unknown = IidUnknown;
+            Check(QueryInterface(obj, &unknown, &identity));
+            Marshal.Release(identity);
+            lock (_sync)
             {
-                Marshal.Release(obj);
-                return;
-            }
-            entry.InFlight = false;
-            if (_disposed) Marshal.Release(obj);            // пул закрыт: образцу пора умереть
-            else
-            {
-                // Ссылка из GetObject становится нашей: образец ждёт следующий кадр слота
+                if (_disposed) return;
+                if (!_byIdentity.TryGetValue(identity, out entry!) || !entry.InFlight)
+                    throw new InvalidOperationException("MFT вернул неизвестный или уже освобождённый образец");
+
+                // Возвращаем слот только вместе с действительной ссылкой на IMFSample.
+                IntPtr keep;
                 Guid iid = IidSample;
-                QueryInterface(obj, &iid, &keep);
-                Marshal.Release(obj);
+                Check(QueryInterface(obj, &iid, &keep));
+                if (keep == IntPtr.Zero) throw new InvalidOperationException("MFT не вернул IMFSample");
                 entry.Sample = keep;
+                entry.InFlight = false;
             }
         }
+        finally { Marshal.Release(obj); }
         Interlocked.Increment(ref _releasedCount);
-        Released?.Invoke(entry.Texture);
+        if (!Volatile.Read(ref _disposed)) Released?.Invoke(entry.Texture);
     }
 
     public void Dispose()
     {
+        DisposeCore();
+        GC.SuppressFinalize(this);
+    }
+
+    ~MftTrackedSamples()
+    {
+        if (_callback != IntPtr.Zero) DisposeCore();
+    }
+
+    private void DisposeCore()
+    {
         lock (_sync)
         {
             if (_disposed) return;
-            _disposed = true;
-            // Свободные образцы отпускаем; те, что ещё в MFT, отпустятся при его
-            // уничтожении и через обработчик (он видит _disposed)
-            foreach (var entry in _byTexture.Values)
-                if (entry.Sample != IntPtr.Zero) { Marshal.Release(entry.Sample); entry.Sample = IntPtr.Zero; }
+            Volatile.Write(ref _disposed, true);
+            Released = null;
+            CallbackFailed = null;
         }
-        // Обработчик и его память живут до конца процесса: MFT, брошенный с
-        // висящим потоком, может отпустить образец когда угодно позже
+        // Новые Prepare и возвраты больше не меняют словари. Освобождаем без
+        // блокировки: последняя ссылка на образец может инициировать Invoke.
+        try
+        {
+            foreach (var entry in _byTexture.Values)
+                if (entry.Sample != IntPtr.Zero) Marshal.Release(entry.Sample);
+            lock (_sync)
+            {
+                _byTexture.Clear();
+                _byIdentity.Clear();
+            }
+        }
+        finally
+        {
+            IntPtr callback = Interlocked.Exchange(ref _callback, IntPtr.Zero);
+            if (callback != IntPtr.Zero) ReleaseCallback(callback);
+        }
     }
 
     // ---------------- обработчик IMFAsyncCallback ----------------
@@ -184,6 +242,7 @@ internal sealed unsafe class MftTrackedSamples : IDisposable
     {
         public IntPtr* Vtable;
         public IntPtr Owner;   // GCHandle (Weak) на MftTrackedSamples
+        public int References;
     }
 
     private static readonly IntPtr* CallbackVtable = CreateVtable();
@@ -202,17 +261,40 @@ internal sealed unsafe class MftTrackedSamples : IDisposable
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static int CbQueryInterface(IntPtr self, Guid* iid, IntPtr* result)
     {
-        if (*iid == IidUnknown || *iid == IidAsyncCallback) { *result = self; return 0; }
+        if (result == null) return unchecked((int)0x80004003); // E_POINTER
         *result = IntPtr.Zero;
+        if (iid == null) return unchecked((int)0x80004003);
+        if (*iid == IidUnknown || *iid == IidAsyncCallback)
+        {
+            RetainCallback(self);
+            *result = self;
+            return 0;
+        }
         return unchecked((int)0x80004002);   // E_NOINTERFACE
     }
 
-    // Объект обработчика живёт до конца процесса: счёт ссылок не нужен
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static uint CbAddRef(IntPtr self) => 2;
+    // У позднего Invoke держателем ссылки остаётся MF. Слабый GCHandle не
+    // удерживает сессию, но сам дескриптор нужен до последнего COM Release.
+    private static uint RetainCallback(IntPtr self) =>
+        (uint)Interlocked.Increment(ref ((CallbackObject*)self)->References);
+
+    private static uint ReleaseCallback(IntPtr self)
+    {
+        var obj = (CallbackObject*)self;
+        int remaining = Interlocked.Decrement(ref obj->References);
+        if (remaining == 0)
+        {
+            GCHandle.FromIntPtr(obj->Owner).Free();
+            NativeMemory.Free(obj);
+        }
+        return (uint)remaining;
+    }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static uint CbRelease(IntPtr self) => 1;
+    private static uint CbAddRef(IntPtr self) => RetainCallback(self);
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static uint CbRelease(IntPtr self) => ReleaseCallback(self);
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static int CbGetParameters(IntPtr self, uint* flags, uint* queue) => unchecked((int)0x80004001); // E_NOTIMPL
@@ -220,12 +302,23 @@ internal sealed unsafe class MftTrackedSamples : IDisposable
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static int CbInvoke(IntPtr self, IntPtr asyncResult)
     {
+        MftTrackedSamples? owner = null;
         try
         {
             var handle = GCHandle.FromIntPtr(((CallbackObject*)self)->Owner);
-            if (handle.Target is MftTrackedSamples owner) owner.OnInvoke(asyncResult);
+            owner = handle.Target as MftTrackedSamples;
+            owner?.OnInvoke(asyncResult);
         }
-        catch { /* исключение не должно уйти в код Media Foundation */ }
+        catch (Exception ex)
+        {
+            // Исключения нельзя пропускать через границу IMFAsyncCallback.
+            // Ошибку возврата образца передаём конвейеру один раз.
+            if (owner is not null && Interlocked.CompareExchange(ref owner._callbackError, ex, null) is null)
+            {
+                try { owner.CallbackFailed?.Invoke(ex); }
+                catch (Exception handlerError) { Volatile.Write(ref owner._callbackError, handlerError); }
+            }
+        }
         return 0;
     }
 

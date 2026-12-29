@@ -75,8 +75,7 @@ public static class HardwareEncoders
             {
                 if (activates.Length == 0) continue;
                 codecs.Add(codec);
-                foreach (var a in activates)
-                    try { names.Add(a.GetString(TransformAttributeKeys.MftFriendlyNameAttribute)); } catch { }
+                foreach (var a in activates) names.Add(FriendlyName(a));
             }
             finally { foreach (var a in activates) a.Dispose(); }
         }
@@ -109,8 +108,13 @@ public static class HardwareEncoders
     /// копирование через системную память на каждый кадр. Энкодер обязан быть с
     /// той же видеокарты, что и кадры.
     /// </summary>
-    public static (IMFTransform Transform, string Name)? Find(Guid outputSubtype, long? adapterLuid = null)
+    public static (IMFTransform Transform, string Name)? Find(Guid outputSubtype, long? adapterLuid = null) =>
+        Find(outputSubtype, adapterLuid, out _);
+
+    internal static (IMFTransform Transform, string Name)? Find(Guid outputSubtype, long? adapterLuid,
+                                                              out long? selectedLuid)
     {
+        selectedLuid = null;
         if (adapterLuid is long luid)
         {
             IMFActivate[] onAdapter;
@@ -122,7 +126,7 @@ public static class HardwareEncoders
             }
             if (onAdapter.Length > 0)
             {
-                var found = Activate(onAdapter);
+                var found = Activate(onAdapter, luid, out selectedLuid);
                 if (found is not null) return found;
             }
             else foreach (var a in onAdapter) a.Dispose();
@@ -131,23 +135,36 @@ public static class HardwareEncoders
                                 "беру энкодер другой видеокарты, кадры пойдут между адаптерами");
         }
 
-        return Activate(Enumerate(outputSubtype));
+        return Activate(Enumerate(outputSubtype), null, out selectedLuid);
     }
 
-    private static (IMFTransform Transform, string Name)? Activate(IMFActivate[] activates)
+    private static string FriendlyName(IMFActivate activate)
     {
+        try { return activate.GetString(TransformAttributeKeys.MftFriendlyNameAttribute); }
+        catch (Exception ex)
+        {
+            Log.Info("Encoder", $"MFT не сообщил имя: {ex.Message}");
+            return "?";
+        }
+    }
+
+    private static (IMFTransform Transform, string Name)? Activate(IMFActivate[] activates,
+                                                                  long? filteredLuid, out long? selectedLuid)
+    {
+        selectedLuid = null;
         try
         {
             // На гибридных системах (iGPU + dGPU) активация MFT одного из вендоров
             // может падать (например, AMD AMF с E_OUTOFMEMORY) — пробуем всех по очереди.
             foreach (var activate in activates)
             {
-                string name = "?";
-                try { name = activate.GetString(TransformAttributeKeys.MftFriendlyNameAttribute); } catch { }
+                string name = FriendlyName(activate);
                 try
                 {
                     var transform = activate.ActivateObject<IMFTransform>();
-                    Log.Info("Encoder", $"Выбран MFT: {name}");
+                    selectedLuid = filteredLuid ?? ActivationLuid(activate);
+                    string card = selectedLuid is long id ? $"LUID 0x{id:X16}" : "видеокарта не подтверждена";
+                    Log.Info("Encoder", $"Выбран MFT: {name}, {card}");
                     return (transform, name);
                 }
                 catch (Exception ex)
@@ -166,6 +183,21 @@ public static class HardwareEncoders
         finally
         {
             foreach (var a in activates) a.Dispose();
+        }
+    }
+
+    private static long? ActivationLuid(IMFActivate activate)
+    {
+        // У общего списка нет гарантии привязки к устройству захвата.
+        try
+        {
+            var bytes = activate.GetBlob(MftEnumAdapterLuid);
+            return bytes is { Length: sizeof(long) } ? BitConverter.ToInt64(bytes) : null;
+        }
+        catch (Exception ex)
+        {
+            Log.Info("Encoder", $"В общем списке MFT не указан LUID адаптера: {ex.Message}");
+            return null;
         }
     }
 

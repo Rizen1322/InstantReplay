@@ -24,10 +24,15 @@
          именно InstantReplaySetup.exe и по нему обновляются. -->
     <AssemblyName>InstantReplaySetup</AssemblyName>
     <Version>1.0.0</Version>
+    <PayloadArchive Condition="'$(PayloadArchive)' == ''">$(MSBuildProjectDirectory)\..\..\dist\payload.zip</PayloadArchive>
   </PropertyGroup>
 
   <ItemGroup>
     <Compile Include="../Aura/Core/Tools/ExecutableTrust.cs" Link="ExecutableTrust.cs" />
+    <Compile Include="../Aura/Core/System/InstallShutdown.cs" Link="InstallShutdown.cs" />
+    <Compile Include="../Aura/Core/System/InstallLocation.cs" Link="InstallLocation.cs" />
+    <Compile Include="../Aura/Core/System/StartupTaskPolicy.cs" Link="StartupTaskPolicy.cs" />
+    <Compile Include="../Aura/Core/System/WindowsStartupTask.cs" Link="WindowsStartupTask.cs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -48,9 +53,35 @@
     <PackageReference Include="NAudio.WinMM" Version="2.3.0" />
     <PackageReference Include="NLayer.NAudioSupport" Version="2.0.1" />
 
+    <EmbeddedResource Include="LegacyPackageFiles.txt" LogicalName="InstantReplaySetup.LegacyPackageFiles.txt" />
     <!-- Полезная нагрузка (bin приложения) кладётся скриптом build_setup.ps1 в dist\payload.zip -->
-    <EmbeddedResource Include="..\..\dist\payload.zip" Link="payload.zip" Condition="Exists('..\..\dist\payload.zip')" />
+    <EmbeddedResource Include="$(PayloadArchive)" LogicalName="InstantReplaySetup.payload.zip"
+                      Link="payload.zip" Condition="Exists('$(PayloadArchive)')" />
     <!-- Компактная музыка всегда входит в установщик и воспроизводится тихо. -->
     <EmbeddedResource Include="Assets\setup_music.mp3" Link="setup_music.mp3" />
   </ItemGroup>
+
+  <!-- Версия установщика остаётся 1.0.0. Версия поставки берётся из того же
+       проекта Aura, что и при выпуске, даже для автономной сборки установщика. -->
+  <Target Name="ReadAuraVersion" BeforeTargets="GetAssemblyAttributes">
+    <XmlPeek XmlInputPath="$(MSBuildProjectDirectory)\..\Aura\Aura.csproj"
+             Query="/Project/PropertyGroup/AssemblyVersion/text()">
+      <Output TaskParameter="Result" PropertyName="_AuraExpectedVersion" />
+    </XmlPeek>
+    <Error Condition="'$(_AuraExpectedVersion)' == ''" Text="Не определена версия Aura." />
+    <ItemGroup>
+      <AssemblyMetadata Include="AuraPayloadVersion" Value="$(_AuraExpectedVersion)" />
+    </ItemGroup>
+  </Target>
+
+  <!-- Обычный build оставляет доступной проверку вёрстки без payload.
+       Обе ветви publish проходят здесь после build, до записи в каталог публикации. -->
+  <Target Name="VerifyAuraPayload" BeforeTargets="PrepareForPublish" DependsOnTargets="ReadAuraVersion">
+    <Error Condition="!Exists('$(PayloadArchive)')"
+           Text="Отсутствует payload.zip. Соберите установщик через build_setup.ps1." />
+    <GetFileHash Files="$(PayloadArchive)" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="_PayloadHash" />
+    </GetFileHash>
+    <Exec Command="dotnet exec &quot;$(TargetPath)&quot; --verify-payload &quot;$(_AuraExpectedVersion)&quot; &quot;$(IntermediateOutputPath)verify-payload.json&quot; &quot;$(_PayloadHash)&quot;" />
+  </Target>
 </Project>

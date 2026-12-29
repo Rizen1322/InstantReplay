@@ -22,6 +22,22 @@ public sealed class ClipQueryTests
         ClipQuery.Apply(items, filter, static x => x, Today);
 
     [Fact]
+    public void Resolution_filter_accepts_height_and_common_dimension_separators()
+    {
+        var clips = new[]
+        {
+            Video("Game", "match", 3, Today, resolution: "1920×1080"),
+            Video("Game", "other", 3, Today, resolution: "1080×1920")
+        };
+        foreach (string query in new[] { "1080p", "1080P", "1920x1080", "1920 X 1080", "1920×1080", "1920х1080" })
+        {
+            Assert.True(ClipQuery.MayMatchResolution(query));
+            Assert.Equal("match", Assert.Single(Apply(clips, new(Query: query))).Title);
+        }
+        Assert.False(ClipQuery.MayMatchResolution("Game 2"));
+    }
+
+    [Fact]
     public void Filters_by_date_ranges()
     {
         var items = new[]

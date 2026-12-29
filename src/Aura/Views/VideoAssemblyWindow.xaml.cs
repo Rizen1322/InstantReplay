@@ -20,7 +20,7 @@ public partial class VideoAssemblyWindow : Window
     {
         InitializeComponent();
         Segments.ItemsSource = _segments;
-        _segments.CollectionChanged += (_, _) => UpdateSummary();
+        _segments.CollectionChanged += (_, _) => { if (!_restoringAssembly) UpdateSummary(); };
         _ffmpeg = Ffmpeg.Find(Services.Settings.Current.FfmpegPath, Services.Settings.Current.LosslessCutPath);
         VideoFileDrop.Attach(this, paths => _ = AddFilesAsync(paths));
         InitializeAssemblyPreview();
@@ -67,7 +67,7 @@ public partial class VideoAssemblyWindow : Window
             if (Segments.SelectedIndex < 0) Segments.SelectedIndex = 0;
             Status.Text = Loc.Text("Исходные файлы сохраняются.", "Original files stay intact.");
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { return; }
         catch (Exception ex) { Status.Text = ex.Message; Log.Error("Editor", ex); }
         finally { _adding = false; UpdateSummary(); }
     }
@@ -169,7 +169,8 @@ public partial class VideoAssemblyWindow : Window
             return;
         }
         var removed = _segments[Segments.SelectedIndex];
-        var keepAudio = removed.AudioEvents.Where(a => !a.Removed && a.Position is not null && (!removed.AudioLinked || a.SourcePath is not null && a.SourcePath != removed.Path)).ToArray();
+        var keepAudio = removed.AudioEvents.Where(a => !a.Removed && a.Position is not null &&
+            (!removed.AudioLinked || !AssemblyAudio.BelongsTo(removed, a))).ToArray();
         if (_segments.Count == 1 && keepAudio.Length > 0)
         { Status.Text = Loc.Text("Оставьте хотя бы один видеофрагмент. Отдельный звук можно удалить на его дорожке.", "Keep at least one video segment. You can remove individual audio segments on their tracks."); return; }
         RememberAssembly();
@@ -182,7 +183,7 @@ public partial class VideoAssemblyWindow : Window
             _segments[owner] = _segments[owner] with { AudioEvents = _segments[owner].AudioEvents.Concat(keepAudio).ToArray() };
         }
         Segments.SelectedIndex = Math.Min(index, _segments.Count - 1);
-        if (_segments.Count == 0) { _previewIndex = -1; _assemblyPlayer?.Stop(); _ = StopPreviewAudioAsync(); TrimPanel.IsEnabled = false; }
+        if (_segments.Count == 0) ResetEmptyPreview();
     }
 
     private async void Save_Click(object sender, RoutedEventArgs e)
@@ -211,6 +212,8 @@ public partial class VideoAssemblyWindow : Window
         Status.Text = Loc.Text("Собираю ролик…", "Assembling video…");
         try
         {
+            using var saving = App.Installation.TryBeginWrite();
+            if (saving is null) return;
             string output = await VideoAssembly.RenderAsync(parts, picker.FileName, _ffmpeg,
                 progress: new Progress<double>(p => { if (_export is not null) { Progress.Value = p; Status.Text = (Loc.English ? $"Saving video… {p:P0}" : $"Сохраняю ролик… {p:P0}"); } }), ct: cancellation.Token);
             ClipCommands.RegisterSavedVideo(output);

@@ -17,21 +17,17 @@ namespace Aura.Core.Audio;
 /// </summary>
 public sealed class WasapiSource : IDisposable
 {
-    private readonly MMDevice? _device;
-    private readonly AudioClient _client;
-    private readonly AudioCaptureClient _capture;
-    private readonly WaveFormat _format;
+    // Объекты WASAPI принадлежат только потоку захвата. Остальные потоки
+    // видят идентичность устройства, статистику и сигнал остановки.
+    private sealed record Input(WaveFormat Format, float[] Matrix);
     private readonly AudioTimeline _timeline;
     private readonly EventWaitHandle _packetReady = new(false, EventResetMode.AutoReset);
     private readonly Thread _thread;
-    private readonly string _name;
+    private string _name;
     private readonly bool _loopback;
     private volatile bool _running = true;
     private volatile bool _hasFailed;
 
-    // Матрица приведения каналов устройства к каналам шкалы
-    private readonly float[] _matrix;   // [выходной канал * входных каналов + входной]
-    private readonly int _inChannels;
     private float[] _converted = new float[4096];
     private readonly WasapiTimestampGuard _timestampGuard = new();
     private readonly LoopbackSilenceWatchdog _silenceWatchdog = new();
@@ -51,7 +47,7 @@ public sealed class WasapiSource : IDisposable
     public int? ProcessId { get; }
 
     /// <summary>Идентификатор конечного устройства WASAPI; null — захват процесса.</summary>
-    public string? DeviceId { get; }
+    public string? DeviceId { get; private set; }
 
     public event Action<Exception>? Failed;
 
@@ -60,163 +56,173 @@ public sealed class WasapiSource : IDisposable
     /// <summary>Устройство воспроизводит звук, но loopback отдаёт тишину.</summary>
     public event Action<float>? SilentLoopbackDetected;
 
-    public WasapiSource(bool loopback, string? deviceId, AudioTimeline timeline)
+    public WasapiSource(bool loopback, string? deviceId, AudioTimeline timeline, int monoChannel = 0)
+        : this(loopback, deviceId, timeline, monoChannel, null, loopback ? "loopback" : "mic") { }
+
+    public WasapiSource(int processId, string processName, AudioTimeline timeline)
+        : this(true, null, timeline, 0, processId, $"loopback процесса {processName} ({processId})") { }
+
+    private WasapiSource(bool loopback, string? deviceId, AudioTimeline timeline, int monoChannel,
+        int? processId, string name)
     {
+        _timeline = timeline;
+        _loopback = loopback;
+        _name = name;
+        ProcessId = processId;
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _thread = new Thread(() => Run(deviceId, monoChannel, ready))
+        {
+            IsBackground = true,
+            Name = processId != null ? "Audio.Process" : loopback ? "Audio.Loopback" : "Audio.Mic",
+            Priority = ThreadPriority.Highest
+        };
         try
         {
-            _loopback = loopback;
-            _timeline = timeline;
-            using var enumerator = new MMDeviceEnumerator();
-            var flow = loopback ? DataFlow.Render : DataFlow.Capture;
-            // Keep an explicit selection unavailable until that device returns.
-            _device = deviceId is not null ? enumerator.GetDevice(deviceId) :
-                enumerator.GetDefaultAudioEndpoint(flow, Role.Multimedia);
-            DeviceId = _device.ID;
-            _name = $"{(loopback ? "loopback" : "mic")} {_device.FriendlyName}";
-
-            _client = _device.AudioClient;
-            _format = _client.MixFormat;
-            _inChannels = _format.Channels;
-            _matrix = BuildMatrix(_inChannels, timeline.Channels);
-
-            var flags = AudioClientStreamFlags.EventCallback;
-            if (loopback) flags |= AudioClientStreamFlags.Loopback;
-            // 100 мс буфера устройства: пакеты забираем по событию, но под нагрузкой
-            // игры поток может проснуться с опозданием — запас не даёт потерять звук.
-            _client.Initialize(AudioClientShareMode.Shared, flags, 1_000_000, 0, _format, Guid.Empty);
-            _client.SetEventHandle(_packetReady.SafeWaitHandle.DangerousGetHandle());
-            _capture = _client.AudioCaptureClient;
-
-            _thread = new Thread(Loop)
-            {
-                IsBackground = true,
-                Name = loopback ? "Audio.Loopback" : "Audio.Mic",
-                Priority = ThreadPriority.Highest
-            };
-            _client.Start();
+            _thread.SetApartmentState(ApartmentState.MTA);
             _thread.Start();
-
-            Log.Info("Audio", $"Источник запущен: {_name} ({_format.SampleRate} Гц, {_format.Channels} кан., " +
-                              $"{Describe(_format)})");
         }
         catch
         {
-            ReleaseFailedInitialization();
+            _packetReady.Dispose();
+            throw;
+        }
+        try { ready.Task.WaitAsync(TimeSpan.FromSeconds(12)).GetAwaiter().GetResult(); }
+        catch
+        {
+            Dispose();
             throw;
         }
     }
 
-    /// <summary>
-    /// Звук одной программы и её дочерних процессов (loopback процесса). Формат
-    /// задаём сами: у такого клиента нет собственного формата микшера, а система
-    /// сама приводит звук программы к нему.
-    /// </summary>
-    public WasapiSource(int processId, string processName, AudioTimeline timeline)
+    private void Run(string? deviceId, int monoChannel, TaskCompletionSource ready)
     {
+        MMDevice? device = null;
+        AudioClient? client = null;
+        AudioCaptureClient? capture = null;
+        bool started = false;
         try
         {
-            _loopback = true;
-            _timeline = timeline;
-            ProcessId = processId;
-            _name = $"loopback процесса {processName} ({processId})";
-            // float32, а не 16 бит: система всё равно сводит звук во float, и перевод
-            // в 16 бит только добавлял шум квантования на тихих местах.
-            var floatFormat = WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
-            _inChannels = 2;
-            _matrix = BuildMatrix(_inChannels, timeline.Channels);
-
-            // Клиент loopback процесса живёт в многопоточном апартаменте COM, и для
-            // него нет прокси. Из потока интерфейса (STA) приведение к IAudioClient
-            // падало с «Unable to cast COM object», и Aura молча писала весь звук.
-            // Поэтому всё общение с клиентом идёт в MTA: пул потоков и наш поток захвата.
-            var flags = AudioClientStreamFlags.EventCallback | AudioClientStreamFlags.Loopback |
-                        AudioClientStreamFlags.AutoConvertPcm | AudioClientStreamFlags.SrcDefaultQuality;
-            (_client, _capture, _format) = InMta(() =>
+            WaveFormat format;
+            if (ProcessId is int pid)
+                (client, format) = OpenProcess(pid);
+            else
             {
-                // float32 не принят (на старых сборках бывает): тот же клиент заново
-                // не инициализировать, поэтому новый и 16 бит, как раньше
-                try { return Open(floatFormat); }
-                catch (Exception ex) when (ex is COMException or ArgumentException)
-                {
-                    Log.Warn("Audio", $"Loopback процесса не принял float32 ({ex.Message}), беру 16 бит");
-                    return Open(new WaveFormat(48000, 16, 2));
-                }
-            });
-
-            (AudioClient, AudioCaptureClient, WaveFormat) Open(WaveFormat format)
-            {
-                var client = ProcessLoopback.Activate(processId, TimeSpan.FromSeconds(5));
-                try
-                {
-                    client.Initialize(AudioClientShareMode.Shared, flags, 1_000_000, 0, format, Guid.Empty);
-                    client.SetEventHandle(_packetReady.SafeWaitHandle.DangerousGetHandle());
-                    return (client, client.AudioCaptureClient, format);
-                }
-                catch
-                {
-                    client.Dispose();
-                    throw;
-                }
+                using var enumerator = new MMDeviceEnumerator();
+                var flow = _loopback ? DataFlow.Render : DataFlow.Capture;
+                device = deviceId is not null ? enumerator.GetDevice(deviceId) :
+                    enumerator.GetDefaultAudioEndpoint(flow, Role.Multimedia);
+                DeviceId = device.ID;
+                _name += " " + device.FriendlyName;
+                client = device.AudioClient;
+                format = client.MixFormat;
+                Initialize(client, format);
             }
 
-            _thread = new Thread(Loop) { IsBackground = true, Name = "Audio.Process", Priority = ThreadPriority.Highest };
-            _thread.SetApartmentState(ApartmentState.MTA);
-            InMta(() => { _client.Start(); return 0; });
-            _thread.Start();
-            Log.Info("Audio", $"Источник запущен: {_name} (48000 Гц, 2 кан., {Describe(_format)})");
-        }
-        catch
-        {
-            InMta(() => { ReleaseFailedInitialization(); return 0; });
-            throw;
-        }
-    }
-
-    private void ReleaseFailedInitialization()
-    {
-        _running = false;
-        try { _client?.Stop(); } catch { }
-        _capture?.Dispose();
-        _client?.Dispose();
-        _device?.Dispose();
-        _packetReady.Dispose();
-    }
-
-    /// <summary>Выполнить в MTA: уже в нём — сразу, иначе в пуле потоков.</summary>
-    private static T InMta<T>(Func<T> action) =>
-        Thread.CurrentThread.GetApartmentState() == ApartmentState.MTA
-            ? action()
-            : Task.Run(action).GetAwaiter().GetResult();
-
-    private void Loop()
-    {
-        using var mmcss = Interop.Mmcss.Join(Interop.Mmcss.ProAudio, _name);
-        try
-        {
+            var input = DescribeInput(format, monoChannel);
+            // IAudioCaptureClient получают, используют и освобождают в одном MTA-потоке.
+            capture = client.AudioCaptureClient;
+            if (!_running) return;
+            client.Start();
+            started = true;
+            using var mmcss = Interop.Mmcss.Join(Interop.Mmcss.ProAudio, _name);
+            Log.Info("Audio", $"Источник запущен: {_name} ({format.SampleRate} Гц, {format.Channels} кан., {Describe(format)})");
+            ready.TrySetResult();
             while (_running)
             {
-                // Loopback при полной тишине пакетов не присылает вовсе — это норма,
-                // шкала сама даёт тишину там, где звука нет.
-                _packetReady.WaitOne(10); // и опрос раз в 10 мс: на части драйверов событие loopback приходит не всегда
+                // На части драйверов событие loopback приходит не всегда.
+                _packetReady.WaitOne(10);
                 if (!_running) break;
-                Drain();
-                CheckLoopbackHealth();
+                Drain(capture, input);
+                CheckLoopbackHealth(device);
             }
         }
         catch (Exception ex)
         {
             if (!_running) return;
             _hasFailed = true;
+            if (ready.TrySetException(ex)) return;
             Log.Error("Audio", $"Источник {_name} остановился: {ex.Message}");
-            Failed?.Invoke(ex);
+            try { Failed?.Invoke(ex); }
+            catch (Exception failed) { Log.Error("Audio", failed); }
+        }
+        finally
+        {
+            if (started)
+            {
+                try { client!.Stop(); }
+                catch (Exception ex) { Log.Warn("Audio", $"Остановка {_name}: {ex.Message}"); }
+            }
+            Release(capture);
+            Release(client);
+            Release(device);
+            lock (_packetReady)
+            {
+                _running = false;
+                _packetReady.Dispose();
+            }
+            ready.TrySetCanceled();
         }
     }
 
-    private void Drain()
+    private void Release(IDisposable? item)
     {
-        while (_running && _capture.GetNextPacketSize() > 0)
+        try { item?.Dispose(); }
+        catch (Exception ex) { Log.Warn("Audio", $"Освобождение {item?.GetType().Name} для {_name}: {ex.Message}"); }
+    }
+
+    private Input DescribeInput(WaveFormat format, int channel)
+    {
+        int count = format.Channels;
+        if (count < 1 || format.BitsPerSample is not (16 or 24 or 32) ||
+            format.BlockAlign != format.BitsPerSample / 8 * count ||
+            (IsFloat(format) && format.BitsPerSample != 32))
+            throw new NotSupportedException($"Неподдерживаемый формат WASAPI: {format}");
+        uint mask = AudioFormat.ChannelMask(format);
+        if (mask == 0 && count > 2)
+            Log.Warn("Audio", $"У {_name} нет достоверной маски каналов, использую порядок по умолчанию");
+        return new Input(format, BuildMatrix(count, _timeline.Channels, mask, channel));
+    }
+
+    private void Initialize(AudioClient client, WaveFormat format)
+    {
+        var flags = AudioClientStreamFlags.EventCallback;
+        if (_loopback) flags |= AudioClientStreamFlags.Loopback;
+        if (ProcessId.HasValue)
+            flags |= AudioClientStreamFlags.AutoConvertPcm | AudioClientStreamFlags.SrcDefaultQuality;
+        client.Initialize(AudioClientShareMode.Shared, flags, 1_000_000, 0, format, Guid.Empty);
+        client.SetEventHandle(_packetReady.SafeWaitHandle.DangerousGetHandle());
+    }
+
+    private (AudioClient, WaveFormat) OpenProcess(int processId)
+    {
+        try { return Open(WaveFormat.CreateIeeeFloatWaveFormat(48000, 2)); }
+        catch (Exception ex) when (ex is COMException or ArgumentException)
         {
-            IntPtr data = _capture.GetBuffer(out int frames, out AudioClientBufferFlags flags,
+            Log.Warn("Audio", $"Loopback процесса не принял float32 ({ex.Message}), беру 16 бит");
+            return Open(new WaveFormat(48000, 16, 2));
+        }
+
+        (AudioClient, WaveFormat) Open(WaveFormat format)
+        {
+            var client = ProcessLoopback.Activate(processId, TimeSpan.FromSeconds(5));
+            try
+            {
+                Initialize(client, format);
+                return (client, format);
+            }
+            catch
+            {
+                Release(client);
+                throw;
+            }
+        }
+    }
+
+    private void Drain(AudioCaptureClient capture, Input input)
+    {
+        while (_running && capture.GetNextPacketSize() > 0)
+        {
+            IntPtr data = capture.GetBuffer(out int frames, out AudioClientBufferFlags flags,
                                              out _, out long qpc);
             try
             {
@@ -224,13 +230,13 @@ public sealed class WasapiSource : IDisposable
                 bool silent = (flags & AudioClientBufferFlags.Silent) != 0;
                 bool discontinuity = (flags & AudioClientBufferFlags.DataDiscontinuity) != 0;
                 bool badTime = (flags & AudioClientBufferFlags.TimestampError) != 0;
-                long durationTicks = frames * 10_000_000L / Math.Max(1, _format.SampleRate);
+                long durationTicks = frames * 10_000_000L / Math.Max(1, input.Format.SampleRate);
                 long now = NowTicks();
                 var resolved = _timestampGuard.Resolve(qpc, badTime, discontinuity, durationTicks, now);
                 if (resolved.Rebased)
                     Log.Warn("Audio", $"Источник {_name}: метка времени QPC сдвинулась на {resolved.DeltaMs:+0;-0;0} мс — выровнял по системным часам");
 
-                float packetPeak = Convert(data, frames, silent);
+                float packetPeak = Convert(input, data, frames, silent);
                 if (packetPeak > _healthWindowPeak) _healthWindowPeak = packetPeak;
 
                 lock (_statsSync)
@@ -244,18 +250,18 @@ public sealed class WasapiSource : IDisposable
                     if (packetPeak > _minutePeak) _minutePeak = packetPeak;
                 }
 
-                _timeline.Push(_converted, frames, _format.SampleRate, resolved.QpcTicks, resolved.Discontinuity);
+                _timeline.Push(_converted, frames, input.Format.SampleRate, resolved.QpcTicks, resolved.Discontinuity);
             }
             finally
             {
-                _capture.ReleaseBuffer(frames);
+                capture.ReleaseBuffer(frames);
             }
         }
     }
 
-    private void CheckLoopbackHealth()
+    private void CheckLoopbackHealth(MMDevice? device)
     {
-        if (!_loopback || ProcessId is not null || _device is null || _meterUnavailable) return;
+        if (!_loopback || ProcessId is not null || device is null || _meterUnavailable) return;
         long nowMs = Environment.TickCount64;
         if (nowMs - _lastHealthCheckMs < 1000) return;
 
@@ -267,11 +273,12 @@ public sealed class WasapiSource : IDisposable
         bool muted;
         try
         {
-            endpointPeak = _device.AudioMeterInformation.MasterPeakValue;
-            muted = _device.AudioEndpointVolume.Mute;
+            endpointPeak = device.AudioMeterInformation.MasterPeakValue;
+            muted = device.AudioEndpointVolume.Mute;
         }
-        catch
+        catch (Exception ex)
         {
+            Log.Warn("Audio", $"Измерение уровня {_name} недоступно: {ex.Message}");
             _meterUnavailable = true;
             return;
         }
@@ -303,25 +310,25 @@ public sealed class WasapiSource : IDisposable
         (long)(System.Diagnostics.Stopwatch.GetTimestamp() * (10_000_000.0 / System.Diagnostics.Stopwatch.Frequency));
 
     /// <summary>Байты устройства → float в каналах шкалы. Возвращает пик пакета.</summary>
-    private unsafe float Convert(IntPtr data, int frames, bool silent)
+    private unsafe float Convert(Input input, IntPtr data, int frames, bool silent)
     {
         int outChannels = _timeline.Channels;
         if (_converted.Length < frames * outChannels) _converted = new float[frames * outChannels * 2];
         var dest = _converted.AsSpan(0, frames * outChannels);
         if (silent) { dest.Clear(); return 0f; }
 
-        int bits = _format.BitsPerSample;
-        bool isFloat = IsFloat(_format);
-        int blockAlign = _format.BlockAlign;
-        int bytesPerSample = blockAlign / _inChannels;
+        int bits = input.Format.BitsPerSample;
+        bool isFloat = IsFloat(input.Format);
+        int blockAlign = input.Format.BlockAlign;
+        int bytesPerSample = blockAlign / input.Format.Channels;
         byte* src = (byte*)data;
-        Span<float> frame = stackalloc float[Math.Max(1, _inChannels)];
+        Span<float> frame = stackalloc float[Math.Max(1, input.Format.Channels)];
         float peak = 0f;
 
         for (int f = 0; f < frames; f++)
         {
             byte* p = src + f * blockAlign;
-            for (int c = 0; c < _inChannels; c++)
+            for (int c = 0; c < input.Format.Channels; c++)
             {
                 byte* s = p + c * bytesPerSample;
                 frame[c] = isFloat && bits == 32 ? *(float*)s
@@ -333,8 +340,8 @@ public sealed class WasapiSource : IDisposable
             for (int o = 0; o < outChannels; o++)
             {
                 float sum = 0;
-                int row = o * _inChannels;
-                for (int c = 0; c < _inChannels; c++) sum += frame[c] * _matrix[row + c];
+                int row = o * input.Format.Channels;
+                for (int c = 0; c < input.Format.Channels; c++) sum += frame[c] * input.Matrix[row + c];
                 dest[f * outChannels + o] = sum;
                 float a = MathF.Abs(sum);
                 if (a > peak) peak = a;
@@ -357,19 +364,13 @@ public sealed class WasapiSource : IDisposable
     /// <summary>
     /// Как свести каналы устройства в каналы шкалы. Для стерео — та же раскладка,
     /// что и прежде (<see cref="AudioFormat"/>): фронт по сторонам, центр поровну,
-    /// LFE мимо. Для моно (микрофон) — среднее фронтальных каналов.
+    /// LFE мимо. Для моно — выбранный вход или среднее каналов без LFE.
     /// </summary>
-    internal static float[] BuildMatrix(int inChannels, int outChannels)
+    internal static float[] BuildMatrix(int inChannels, int outChannels, uint mask = 0, int monoChannel = 0)
     {
+        if (outChannels == 1) return AudioFormat.MonoMatrix(inChannels, mask, monoChannel);
         var m = new float[outChannels * inChannels];
-        if (outChannels == 1)
-        {
-            int used = Math.Min(2, inChannels);
-            for (int c = 0; c < used; c++) m[c] = 1f / used;
-            return m;
-        }
-
-        var (left, right) = AudioFormat.StereoMatrix(inChannels);
+        var (left, right) = AudioFormat.StereoMatrix(inChannels, mask);
         for (int c = 0; c < inChannels; c++)
         {
             m[c] = left[c];
@@ -380,24 +381,15 @@ public sealed class WasapiSource : IDisposable
 
     public void Dispose()
     {
-        _running = false;
-        _packetReady.Set();
-        if (!_thread.Join(1000))
+        lock (_packetReady)
         {
-            // Поток всё ещё в GetBuffer (драйвер завис) — освободить клиента под ним
-            // значит уронить процесс. Устройство бросаем, остальное сделает сборщик.
-            Log.Warn("Audio", $"Поток захвата {_name} не завершился — источник оставлен");
-            return;
+            if (_running)
+            {
+                _running = false;
+                _packetReady.Set();
+            }
         }
-        void Release()
-        {
-            try { _client.Stop(); } catch { }
-            _capture.Dispose();
-            _client.Dispose();
-            _device?.Dispose();
-        }
-        if (ProcessId is null) Release();
-        else InMta(() => { Release(); return 0; });   // клиент процесса живёт только в MTA
-        _packetReady.Dispose();
+        if (_thread != Thread.CurrentThread && !_thread.Join(1000))
+            Log.Warn("Audio", $"Поток захвата {_name} не завершился за секунду, освободит WASAPI при выходе");
     }
 }

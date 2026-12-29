@@ -5,10 +5,9 @@ using Xunit;
 namespace InstantReplay.Tests;
 
 /// <summary>
-/// Кольцевой буфер Aura: кадры лежат не в отдельных массивах, а вплотную в арене
-/// из блоков по 64 МБ. Отсюда три места, где легко испортить данные и которые
-/// проверяются здесь: переход кадра через границу блока, обход арены по кругу
-/// и снимок, после которого буфер продолжает писать уже в новые блоки.
+/// Кадры лежат вплотную в арене с размером блока <see cref="ArenaStorage.ChunkBytes"/>.
+/// Проверяем стык блоков, переход через конец кольца и сохранность снимка,
+/// пока буфер принимает следующие кадры.
 /// </summary>
 public class AuraArenaBufferTests
 {
@@ -38,7 +37,7 @@ public class AuraArenaBufferTests
     }
 
     [Fact]
-    public void Published_short_clip_resets_entire_replay_but_failed_save_keeps_it()
+    public void Published_and_failed_short_clips_both_preserve_replay_history()
     {
         var buffer = Make(10, Megabit);
         buffer.Add(Frame(Second, true, 100, 1));
@@ -50,13 +49,37 @@ public class AuraArenaBufferTests
         using var saved = buffer.PinReplay(Second, long.MaxValue, out long b);
         Assert.Equal(2, saved.Count);
         buffer.CommitReplay(b);
-        Assert.Equal(0, buffer.BufferedDurationTicks);
-        Assert.Null(buffer.LatestDts);
+        Assert.Equal(3 * Second, buffer.BufferedDurationTicks);
+        Assert.Equal(4 * Second, buffer.LatestDts);
         buffer.ReleaseSnapshot(b);
-        Assert.Equal(0, buffer.TotalBytes);
+        Assert.Equal(300, buffer.TotalBytes);
         buffer.Add(Frame(5 * Second, false, 100, 4));
-        Assert.Null(buffer.LatestDts);
+        Assert.Equal(5 * Second, buffer.LatestDts);
         buffer.Release();
+    }
+
+    [Fact]
+    public void Quick_save_uses_end_of_last_frame_and_preserves_a_second_longer_save()
+    {
+        var buffer = Make(10, Megabit);
+        try
+        {
+            for (int i = 0; i < 480; i++)
+                buffer.Add(Frame(i * Second / 60, i % 60 == 0, 100, (byte)i));
+            var timeline = buffer.Timeline;
+            using var shortClip = buffer.PinReplay(2 * Second, long.MaxValue, out long first);
+            Assert.Equal(120, shortClip.Count);
+            Assert.Equal(6 * Second, shortClip[0].PtsTicks);
+            buffer.CommitReplay(first);
+            Assert.Equal(timeline, buffer.Timeline);
+            using var whole = buffer.PinReplay(8 * Second, long.MaxValue, out long second);
+            Assert.Equal(480, whole.Count);
+            buffer.ReleaseSnapshot(second);
+            buffer.Clear();
+            Assert.NotEqual(timeline.Generation, buffer.Timeline.Generation);
+            Assert.Equal(long.MinValue, buffer.Timeline.LatestDts);
+        }
+        finally { buffer.Release(); }
     }
 
     [Fact]
@@ -71,16 +94,17 @@ public class AuraArenaBufferTests
         buffer.Add(Frame(4 * Second, false, 100, 4));
         buffer.CommitReplay(a);
         buffer.ReleaseSnapshot(a);
-        Assert.Equal(Second, buffer.BufferedDurationTicks);
+        Assert.Equal(3 * Second, buffer.BufferedDurationTicks);
         using var next = buffer.PinReplay(10 * Second, long.MaxValue, out long c);
-        Assert.Equal(2, next.Count);
-        AssertPattern(next[0], 3);
+        Assert.Equal(4, next.Count);
+        AssertPattern(next[0], 1);
+        AssertPattern(next[2], 3);
         AssertPattern(queued[0], 1);
         buffer.Add(Frame(5 * Second, true, 100, 5));
         buffer.CommitReplay(b);
         buffer.ReleaseSnapshot(b);
         buffer.ReleaseSnapshot(c);
-        Assert.Equal(100, buffer.TotalBytes);
+        Assert.Equal(500, buffer.TotalBytes);
         Assert.Equal(5 * Second, buffer.LatestDts);
         buffer.Release();
     }
@@ -148,29 +172,50 @@ public class AuraArenaBufferTests
         }
     }
 
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void Frame_start_before_on_or_after_the_actual_chunk_boundary(int delta)
+    {
+        var buffer = Make(10, Megabit);
+        try
+        {
+            int half = ArenaStorage.ChunkBytes / 2;
+            buffer.Add(Frame(0, true, half, 1));
+            buffer.Add(Frame(Second, false, half + delta, 2));
+            buffer.Add(Frame(Second * 2, false, 1024, 3));
+            using var snapshot = buffer.PinReplay(long.MaxValue, long.MaxValue, out long token);
+            Assert.Equal(3, snapshot.Count);
+            Assert.Equal(ArenaStorage.ChunkBytes + delta, snapshot[2].Data - snapshot[0].Data);
+            Assert.Equal((byte)(2 + snapshot[1].Length - 1), snapshot[1].Span[^1]);
+            AssertPattern(snapshot[2], 3);
+            buffer.ReleaseSnapshot(token);
+        }
+        finally { buffer.Release(); }
+    }
+
     [Fact]
     public void Frames_survive_block_boundaries_and_wraparound()
     {
-        // Арена на 256 МБ (50 Мбит/с × 16 с × 2 на пиковый битрейт ≈ 191 МБ
-        // плюс 64 МБ запаса под сохранение, округлённые до блоков по 16 МБ), а
-        // пишем 300 МБ: это и переходы через границы блоков, и оборот по кругу. Вытеснение
-        // по времени намеренно отключено (час), чтобы работал только механизм
-        // освобождения места.
+        // Пишем больше полной ёмкости. Отключаем вытеснение по времени,
+        // чтобы проверить только границы блоков и оборот кольца.
         var buffer = new ReplayVideoBuffer();
         buffer.Allocate(50 * Megabit, seconds: 1);
         buffer.MaxDurationTicks = 3600 * Second;
-        Assert.Equal(256L * 1024 * 1024, buffer.CapacityBytes);
+        Assert.Equal(0, buffer.CapacityBytes % ArenaStorage.ChunkBytes);
 
         const int frameSize = 200 * 1024;
-        for (int i = 0; i < 1500; i++)
+        int frames = checked((int)(buffer.CapacityBytes / frameSize) + 180);
+        for (int i = 0; i < frames; i++)
             buffer.Add(Frame(i * (Second / 60), keyframe: i % 120 == 0, frameSize, (byte)i));
 
-        var snapshot = buffer.TakeSnapshot(long.MaxValue, out _);
-
+        using var snapshot = buffer.TakeSnapshot(long.MaxValue, out _);
+        buffer.Release();
         Assert.NotEmpty(snapshot);
         // Кадры в снимке идут подряд и каждый обязан совпасть со своим узором:
         // если бы кадр лёг на стык блоков или затёр соседа, узор бы разъехался.
-        int first = 1500 - snapshot.Count;
+        int first = frames - snapshot.Count;
         for (int i = 0; i < snapshot.Count; i++)
         {
             Assert.Equal(frameSize, snapshot[i].Length);

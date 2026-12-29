@@ -17,7 +17,9 @@ public sealed class NvencLoadAdapterTests
                            double pendingAgeMs = 20, int queueGrowth = 0)
         {
             _now += NvencLoadAdapter.WindowMs; _encoded += encoded; _submitted += submitted; _dropped += dropped;
-            return adapter.Tick(_now, _encoded, _submitted, _dropped, p99, pendingAgeMs, queueGrowth, out _);
+            int? level = adapter.Tick(_now, _encoded, _submitted, _dropped, p99, pendingAgeMs, queueGrowth, out _);
+            if (level is int applied) adapter.Confirm(applied);
+            return level;
         }
         public void Calm(int windows) { for (int i = 0; i < windows; i++) Window(PerWindow, 2); }
     }
@@ -116,6 +118,8 @@ public sealed class NvencLoadAdapterTests
     {
         var adapter = new NvencLoadAdapter(Fps, 0, true);
         Assert.Equal(1, adapter.Tick(5000, 200, 300, 0, 40, 20, 0, out _));
+        Assert.Equal(0, adapter.Level);
+        adapter.Confirm(1);
         for (int i = 1; i <= 12; i++)
             Assert.Null(adapter.Tick(5000 + i * 10000, 200 + i * 300, 300 + i * 300,
                 0, 2, 20, 0, out _));
@@ -192,10 +196,46 @@ public sealed class NvencLoadAdapterTests
         Assert.Equal(1, minute.Over250);
         Assert.Equal(1, minute.PipelineFreezes);
         Assert.Equal(300, minute.LongestMs);
-        Assert.Equal("конвейер", minute.LongestCause);
+        Assert.Equal("отказ при постановке в очередь", minute.LongestCause);
         Assert.Equal(4, minute.RealFrames);
         Assert.Equal(1, minute.Duplicates);
         Assert.Equal(0, f.TakeAndReset().Frames);
+    }
+
+    [Theory]
+    [InlineData(15)]
+    [InlineData(20)]
+    [InlineData(30)]
+    [InlineData(60)]
+    [InlineData(144)]
+    [InlineData(240)]
+    public void Nominal_fps_has_no_false_gaps_but_a_200_ms_gap_is_detected(int fps)
+    {
+        var stats = new FreezeStats();
+        double period = 1000.0 / fps;
+        for (int i = 0; i <= 2 * fps; i++)
+            stats.Add(i * 10_000_000L / fps, false, 0, period);
+        Assert.Equal(0, stats.Over50);
+        Assert.Equal(0, stats.FrozenMs);
+        Assert.False(FreezeStats.OutputSlow(fps, fps));
+        Assert.True(FreezeStats.OutputSlow(fps / 4.0, fps));
+        stats.Add(22_000_000, false, 0, period, skippedBeforeConvert: 11);
+        Assert.Equal(1, stats.PipelineFreezes);
+        Assert.Equal("очередь занята до преобразования", stats.LongestCause);
+        Assert.Equal(200 - period, stats.FrozenMs, 6);
+    }
+
+    [Fact]
+    public void Distinct_deferred_frames_signal_pressure_and_no_data_does_not_accuse_capture()
+    {
+        var adapter = new NvencLoadAdapter(60, 2, true);
+        Assert.Null(adapter.Tick(5000, 150, 150, 0, 2, 0, 0, out _, deferred: 1));
+        Assert.Equal(1, adapter.Tick(10000, 300, 300, 0, 2, 0, 0, out _, deferred: 151));
+        Assert.Equal((2, true), adapter.Current);
+        var stats = new FreezeStats();
+        stats.Add(0, false, 0, 1000.0 / 60);
+        Assert.Contains("не установлена", stats.Add(2_000_000, false, 0, 1000.0 / 60).Cause);
+        Assert.Contains("опоздание", stats.Add(4_000_000, false, 0, 1000.0 / 60, late: 1).Cause);
     }
 
     [Fact]

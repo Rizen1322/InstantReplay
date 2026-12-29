@@ -79,6 +79,31 @@ public sealed class CaptureSlotGateTests
 
     /// <summary>Без ограничения по частоте (fps = 0) берём всё: сетки нет.</summary>
     [Fact]
+    public void New_desktop_image_replaces_cursor_only_update_in_its_slot()
+    {
+        var gate = new CaptureSlotGate(60, perSlot: 1);
+        Assert.True(gate.AdmitDesktopUpdate(0, hasImage: true));
+        Assert.True(gate.AdmitDesktopUpdate(140_000, hasImage: false));
+        Assert.False(gate.AdmitDesktopUpdate(150_000, hasImage: false));
+        Assert.True(gate.AdmitDesktopUpdate(220_000, hasImage: true));
+        Assert.False(gate.AdmitDesktopUpdate(230_000, hasImage: true));
+    }
+
+    [Fact]
+    public void Continuous_mouse_movement_does_not_consume_game_slots()
+    {
+        var gate = new CaptureSlotGate(60, perSlot: 1);
+        Assert.True(gate.AdmitDesktopUpdate(0, hasImage: true));
+        for (int i = 1; i < 180; i++)
+        {
+            long image = PullCfrPolicy.SlotPts(i, 0, 60);
+            Assert.True(gate.AdmitDesktopUpdate(image - 20_000, hasImage: false));
+            Assert.True(gate.AdmitDesktopUpdate(image, hasImage: true));
+            Assert.False(gate.AdmitDesktopUpdate(image + 10_000, hasImage: false));
+        }
+    }
+
+    [Fact]
     public void Without_a_target_rate_everything_is_admitted()
     {
         var gate = new CaptureSlotGate(fps: 0);
