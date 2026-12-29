@@ -109,12 +109,14 @@ public sealed partial class ReplayEngine
         long candidates = Interlocked.Exchange(ref enc.PullCandidatesWindow, 0);
         long fresh = Interlocked.Exchange(ref enc.PullFreshWindow, 0);
         long repeats = Interlocked.Exchange(ref enc.PullRepeatWindow, 0);
+        long recovered = Interlocked.Exchange(ref enc.PullRecoveredWindow, 0);
+        long catchUp = Interlocked.Exchange(ref enc.PullCatchUpRepeatWindow, 0);
         long skipped = Interlocked.Exchange(ref enc.PullSkippedWindow, 0);
         long streak = Interlocked.Exchange(ref enc.PullMaxRepeatStreak, 0);
         long age = Interlocked.Exchange(ref enc.PullMaxSlotAgeTicks, 0);
         return $"; pull: кандидатов {candidates}, свежих {fresh}, перекрыто {Math.Max(0, candidates - fresh)}, " +
                $"повторов {repeats}, пропущено слотов {skipped}, повторов подряд до {streak}, " +
-               $"возраст кадра до {age / 10_000.0:F0} мс";
+               $"возраст кадра до {age / 10_000.0:F0} мс, получено при повторной выборке {recovered}, повторов при отставании {catchUp}";
     }
 
     private void DumpStats(string label, PipelineSession? expected = null)

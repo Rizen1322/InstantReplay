@@ -26,6 +26,11 @@ public static class Changelog
 {
     public static ChangelogEntry[] Entries =>
     [
+        new("3.2.6", Loc.Text("Меньше повторов кадров", "Fewer repeated frames"),
+        [
+            Loc.Text("Если новый кадр немного задержался, Aura успевает проверить его ещё раз до следующего кадра записи. Это уменьшает рывки при движении.",
+                     "When a frame arrives slightly late, Aura checks again before the next recording interval. This reduces stutter during motion."),
+        ]),
         new("3.2.5", Loc.Text("Плавная запись и сброс повтора", "Smoother recording and replay reset"),
         [
             Loc.Text("Когда вы сохраняете клип кнопкой или горячей клавишей, следующий повтор начинается с новых кадров. Если сохранение не удалось, можно попробовать ещё раз.",

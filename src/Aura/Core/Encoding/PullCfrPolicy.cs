@@ -40,9 +40,21 @@ internal static class PullCfrPolicy
     public static bool ShouldPrepareFrame(long now, long lastClosedSlot, long lastPreparedSlot, long baseTicks, int fps) =>
         fps > 0 && (baseTicks < 0 || SlotIndex(now, baseTicks, fps) > Math.Max(lastClosedSlot, lastPreparedSlot));
 
-    /// <summary>Keep polling bounded, but do not sleep past a slot after synchronous conversion.</summary>
-    public static long PacerWaitTicks(long now, long lastClosedSlot, long baseTicks, int fps, long maxPollTicks)
+    // A missed sample may still arrive inside this slot. Leave timer/conversion
+    // headroom before the next deadline. Never wait for expired slots or startup.
+    internal static long RetryDeadline(long now, long lastClosedSlot, long baseTicks, int fps)
     {
+        if (lastClosedSlot < 0 || baseTicks < 0 || fps <= 0 ||
+            SlotIndex(now, baseTicks, fps) != lastClosedSlot + 1) return 0;
+        long end = SlotPts(lastClosedSlot + 2, baseTicks, fps);
+        long deadline = end - Math.Min(TimeSpan.TicksPerMillisecond, TicksPerSecond / fps / 4);
+        return deadline > now ? deadline : 0;
+    }
+
+    /// <summary>Keep polling bounded, but do not sleep past a slot after synchronous conversion.</summary>
+    public static long PacerWaitTicks(long now, long lastClosedSlot, long baseTicks, int fps, long maxPollTicks, long retryDeadline = 0)
+    {
+        if (retryDeadline > 0) return Math.Clamp(retryDeadline - now, 0, maxPollTicks);
         if (baseTicks < 0 || fps <= 0) return maxPollTicks;
         long remaining = SlotPts(lastClosedSlot + 1, baseTicks, fps) - now;
         return remaining > 0 ? Math.Min(maxPollTicks, remaining) : maxPollTicks;

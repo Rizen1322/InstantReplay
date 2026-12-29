@@ -89,9 +89,58 @@ public sealed class FrameConversionPacingTests
         Assert.True(PullCfrPolicy.ShouldPrepareFrame(Start + 3_200_000, prepared, prepared, Start, 60));
     }
 
+    [Fact]
+    public void Delayed_publication_at_108_Hz_recovers_before_slot_expires()
+    {
+        var immediate = RunOutput(108, 60, false, irregular: true, retry: false);
+        var bounded = RunOutput(108, 60, false, irregular: true);
+        Assert.True(immediate.RepeatsAfterWarmup > 0);
+        Assert.Equal(0, bounded.RepeatsAfterWarmup);
+        Assert.Equal(480, bounded.Display.Skip(60).Take(480).Distinct().Count());
+    }
+
+    [Fact]
+    public void Wgc_arrival_gap_can_recover_without_moving_the_repeat_to_the_next_slot()
+    {
+        // Recorded publication times relative to the empty tick (100 ns).
+        long[] arrivals = [-185131, 146727, 230878, 318561, 397807];
+        long due = PullCfrPolicy.SlotPts(2, Start, 60);
+        long now = due, previous = due + arrivals[0];
+        for (long slot = 2; slot <= 4; slot++)
+        {
+            long candidate = due + arrivals.Last(t => due + t <= now);
+            while (candidate == previous)
+            {
+                long deadline = PullCfrPolicy.RetryDeadline(now, slot - 1, Start, 60);
+                Assert.True(deadline > now);
+                now += PullCfrPolicy.PacerWaitTicks(now, slot - 1, Start, 60, 40_000, deadline);
+                candidate = due + arrivals.Last(t => due + t <= now);
+            }
+            var plan = PullCfrScheduler.Plan(now, slot - 1, Start, 60, 4, true, candidate, previous);
+            Assert.Equal(new PullSlotPlan(1, true), plan);
+            previous = candidate;
+            now = PullCfrPolicy.SlotPts(slot + 1, Start, 60);
+        }
+    }
+
+    [Fact]
+    public void Missing_source_cannot_extend_deadline_or_defer_backlog()
+    {
+        long due = PullCfrPolicy.SlotPts(1, Start, 60);
+        long end = PullCfrPolicy.SlotPts(2, Start, 60);
+        long until = PullCfrPolicy.RetryDeadline(due, 0, Start, 60);
+        Assert.InRange(until, due + 147_000, end - 1);
+        Assert.Equal(until, PullCfrPolicy.RetryDeadline(due + 80_000, 0, Start, 60));
+        Assert.Equal(0, PullCfrPolicy.RetryDeadline(until, 0, Start, 60));
+        Assert.Equal(0, PullCfrPolicy.RetryDeadline(end, 0, Start, 60));
+        Assert.Equal(0, PullCfrPolicy.RetryDeadline(Start, -1, Start, 60));
+        Assert.Equal(1, PullCfrPolicy.PacerWaitTicks(until - 1, 0, Start, 60, 40_000, until));
+    }
+
     private sealed record OutputResult(List<long> Samples, List<long> Display, int RepeatsAfterWarmup, bool LatestWasSelected);
 
-    private static OutputResult RunOutput(int captureFps, int outputFps, bool stall, long longConversion = 60_000, long lead = 0)
+    private static OutputResult RunOutput(int captureFps, int outputFps, bool stall, long longConversion = 60_000, long lead = 0,
+        bool irregular = false, bool retry = true)
     {
         using var broker = new CaptureFrameBroker<Slot>(() => new Slot(), _ => { });
         broker.Reset(1);
@@ -107,6 +156,8 @@ public sealed class FrameConversionPacingTests
         {
             while (Start + (long)input * Second / captureFps <= wall)
             {
+                // Once per 140 output slots, the next publication is 1.85 ms late.
+                if (irregular && input % 252 == 10) { input++; continue; }
                 long arrival = Start + (long)input++ * Second / captureFps;
                 long captured = WgcFrameTime.ForCapture(arrival + lead, arrival);
                 Assert.True(broker.Publish(1, captured, s => s.Timestamp = captured));
@@ -132,6 +183,15 @@ public sealed class FrameConversionPacingTests
                             candidate = lastConverted = lease.Timestamp;
                         }
                     }
+                if (retry && candidate == lastContent)
+                {
+                    long until = PullCfrPolicy.RetryDeadline(now, lastClosed, Start, outputFps);
+                    if (until > 0)
+                    {
+                        now += PullCfrPolicy.PacerWaitTicks(now, lastClosed, Start, outputFps, 40_000, until);
+                        continue;
+                    }
+                }
                 lastPrepared = PullCfrPolicy.SlotIndex(now, Start, outputFps);
             }
             PullSlotPlan plan = PullCfrScheduler.Plan(now, lastClosed, Start, outputFps, 4,

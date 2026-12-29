@@ -191,6 +191,9 @@ public sealed class VideoEncoder : IDisposable
     private long _pullLastClosedSlot = -1;
     private long _pullLastContentTicks = long.MinValue;
     private long _pullLastPreparedSlot = -1;
+    private long _pullRetryDeadline;
+    public long PullRecoveredWindow;
+    public long PullCatchUpRepeatWindow;
 
     /// <summary>Prepare latest capture on the output tick, before this tick selects its candidate.</summary>
     internal Action? PreparePullFrame { get; set; }
@@ -1999,15 +2002,18 @@ public sealed class VideoEncoder : IDisposable
     /// <summary>Один тик пейсера в pull-модели: закрыть созревшие слоты.</summary>
     private void PullTick()
     {
+        // Use the same clock reading for both decisions when no conversion ran.
+        // Otherwise a slot can become due between the check and the close.
+        long now = NowQpcTicks();
         long preparedAt = -1;
         if (PreparePullFrame is { } prepare && PullCfrPolicy.ShouldPrepareFrame(
-                NowQpcTicks(), _pullLastClosedSlot, _pullLastPreparedSlot, _cfrBase, Fps))
+                now, _pullLastClosedSlot, _pullLastPreparedSlot, _cfrBase, Fps))
         {
             // Outside _cfrLock: the engine's frame gate owns conversion and shutdown draining.
             prepare();
-            preparedAt = NowQpcTicks();
+            preparedAt = now = NowQpcTicks();
         }
-        CloseDuePullSlots(NowQpcTicks(), preparedAt);
+        CloseDuePullSlots(now, preparedAt);
     }
 
     internal void CloseDuePullSlots(long now, long preparedAt = -1)
@@ -2024,12 +2030,27 @@ public sealed class VideoEncoder : IDisposable
                 _cfrBase = candidate.CaptureTicks;
             }
 
+            // No texture was produced. Retry from the normal timer loop, outside
+            // both locks. A successful conversion is never performed twice.
+            if (preparedAt >= 0 && !candidate.HasTexture && _pullRepeatStreak == 0 &&
+                !InputQueueSaturated)
+            {
+                long deadline = PullCfrPolicy.RetryDeadline(now, _pullLastClosedSlot, _cfrBase, Fps);
+                if (deadline > 0)
+                {
+                    _pullRetryDeadline = deadline;
+                    return;
+                }
+            }
+
             if (preparedAt >= 0)
                 _pullLastPreparedSlot = PullCfrPolicy.SlotIndex(preparedAt, _cfrBase, Fps);
 
             PullSlotPlan plan = PullCfrScheduler.Plan(now, _pullLastClosedSlot, _cfrBase, Fps,
                 PullMaxBurstPerTick, candidate.HasTexture, candidate.CaptureTicks, _pullLastContentTicks);
             if (plan.CloseCount == 0) return;
+            bool retried = _pullRetryDeadline != 0;
+            _pullRetryDeadline = 0;
 
             // Сколько слотов пришлось бы закрыть без потолка — для телеметрии.
             long wanted = PullCfrPolicy.DueCount(now, _pullLastClosedSlot, _cfrBase, Fps, int.MaxValue);
@@ -2047,6 +2068,7 @@ public sealed class VideoEncoder : IDisposable
                 {
                     if (PutCandidateIntoFrame(candidate, pts))
                     {
+                        if (retried && plan.CloseCount == 1) Interlocked.Increment(ref PullRecoveredWindow);
                         Interlocked.Increment(ref PullFreshWindow);
                         _pullRepeatStreak = 0;
                     }
@@ -2064,6 +2086,7 @@ public sealed class VideoEncoder : IDisposable
                     if (TryQueueRepeat(pts))
                     {
                         Interlocked.Increment(ref PullRepeated);
+                        if (!last || wanted > plan.CloseCount) Interlocked.Increment(ref PullCatchUpRepeatWindow);
                         Interlocked.Increment(ref PullRepeatWindow);
                     }
                     else Interlocked.Increment(ref PullSkippedWindow);
@@ -2228,7 +2251,7 @@ public sealed class VideoEncoder : IDisposable
         while (_running)
         {
             long wait = _pullPacing && PreparePullFrame is not null
-                ? PullCfrPolicy.PacerWaitTicks(NowQpcTicks(), _pullLastClosedSlot, _cfrBase, Fps, 40_000)
+                ? PullCfrPolicy.PacerWaitTicks(NowQpcTicks(), _pullLastClosedSlot, _cfrBase, Fps, 40_000, _pullRetryDeadline)
                 : 40_000;
             timer.Wait(wait); // До 4 мс; конвертация не должна отнимать время следующего слота.
             if (!_running) break;
