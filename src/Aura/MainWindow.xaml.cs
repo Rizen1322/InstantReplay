@@ -64,6 +64,8 @@ public partial class MainWindow : Window
         _statusTick.Tick += (_, _) => SyncMaster();
         IsVisibleChanged += (_, _) => SyncActivity();
         Closed += (_, _) => SetActivity(false);
+        Activated += (_, _) => SnowLayer.SetActive(ContentActive);
+        Deactivated += (_, _) => SnowLayer.SetActive(false);
         Loaded += (_, _) =>
         {
             if (!IsCompact) Side.Width = WantedSideWidth;
@@ -86,6 +88,7 @@ public partial class MainWindow : Window
             Services.Settings.Changed += OnSettingsChanged;
             Services.Settings.PersistenceChanged += OnPersistenceChanged;
             _statusTick.Start();
+            SnowToggle.IsChecked = Services.Settings.Current.SnowEnabled;
             ApplyUiScale(Services.Settings.Current.UiScale);
             SyncMaster();
             ShowDisk(Services.Storage.GetStats());
@@ -101,6 +104,7 @@ public partial class MainWindow : Window
             Services.Settings.Changed -= OnSettingsChanged;
             Services.Settings.PersistenceChanged -= OnPersistenceChanged;
         }
+        SnowLayer.SetActive(active && IsActive);
         _current?.SetActive(active);
     }
 
@@ -113,6 +117,8 @@ public partial class MainWindow : Window
         Dispatcher.BeginInvoke(() => { if (ContentActive) ShowDisk(stats); });
     private void OnSettingsChanged(string group)
     {
+        if (group is "" or "snow")
+            Services.Ui.Enqueue(() => { if (ContentActive) SnowToggle.IsChecked = Services.Settings.Current.SnowEnabled; });
         if (group is "" or "scale")
             Services.Ui.Enqueue(() => { if (ContentActive) ApplyUiScale(Services.Settings.Current.UiScale); });
     }
@@ -144,6 +150,12 @@ public partial class MainWindow : Window
     {
         if (e.ClickCount == 2) { Maximize_Click(sender, e); return; }
         if (e.ButtonState == MouseButtonState.Pressed) DragMove();
+    }
+
+    private void SnowToggle_Click(object sender, RoutedEventArgs e)
+    {
+        bool enabled = SnowToggle.IsChecked == true;
+        Services.Settings.Update(settings => settings.SnowEnabled = enabled, "snow");
     }
 
     private void Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;

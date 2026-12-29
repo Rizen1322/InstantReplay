@@ -271,6 +271,7 @@ public sealed class AppSettings
     /// <summary>Ширина боковой колонки в пикселях; тянется за правый край.</summary>
     public double SidebarWidth { get; set; } = 236;
     public AppTheme Theme { get; set; } = AppTheme.Dark;
+    public bool SnowEnabled { get; set; } = true;
     public AppLanguage Language { get; set; } = AppLanguage.System;
     /// <summary>
     /// Масштаб интерфейса: 0 — подобрать по монитору (на 2K и 4K крупнее),

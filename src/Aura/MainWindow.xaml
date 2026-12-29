@@ -47,7 +47,7 @@
     </Window.Resources>
 
     <!-- Корень масштабируется целиком: «Размер интерфейса» в настройках -->
-    <Grid x:Name="Root">
+    <Grid x:Name="Root" c:SnowOverlay.SnowEnabled="{Binding IsChecked, ElementName=SnowToggle}">
         <Grid.LayoutTransform>
             <ScaleTransform x:Name="UiScale" ScaleX="1" ScaleY="1"/>
         </Grid.LayoutTransform>
@@ -66,71 +66,107 @@
         <Border x:Name="Toolbar" Grid.ColumnSpan="2" Background="{DynamicResource CanvasBrush}"
                 BorderBrush="{DynamicResource SepBrush}" BorderThickness="0,0,0,1"
                 MouseLeftButtonDown="Toolbar_Drag">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
+            <!-- При крупном масштабе ужимаем только переполненную шапку.
+                 При обычной ширине свободное место остаётся у центральной колонки. -->
+            <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Left">
+                <Grid MinWidth="{Binding ActualWidth, ElementName=Toolbar}" Height="43">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
 
-                <StackPanel x:Name="Brand" Orientation="Horizontal" Margin="16,0,0,0" VerticalAlignment="Center">
-                    <Image Source="pack://siteoforigin:,,,/Assets/logo.png" Width="26" Height="26"
-                           RenderOptions.BitmapScalingMode="HighQuality"/>
-                    <TextBlock Text="Aura" FontFamily="{DynamicResource DispFont}" FontSize="15" FontWeight="Bold"
-                               VerticalAlignment="Center" Margin="9,0,0,1"/>
-                </StackPanel>
-
-                <!-- Состояние повтора. Нажатие включает и выключает повтор. Красная
-                     точка — единственный «живой» индикатор в интерфейсе. -->
-                <Button x:Name="StatusChip" Grid.Column="1" Margin="36,0,0,0" Height="30" Padding="11,0,12,0"
-                        Click="Master_Click" ToolTip="{l:Tr 'Включить или выключить мгновенный повтор', 'Toggle instant replay'}"
-                        Background="{DynamicResource HoverBrush}" BorderBrush="{DynamicResource SepBrush}">
-                    <StackPanel Orientation="Horizontal">
-                        <Grid Width="8" Height="8" VerticalAlignment="Center">
-                            <Ellipse x:Name="StatusHalo" Fill="{DynamicResource RecSoftBrush}" Margin="-3"/>
-                            <Ellipse x:Name="StatusDot" Fill="{DynamicResource RecBrush}"/>
-                        </Grid>
-                        <TextBlock x:Name="StatusText" Text="{l:Tr 'Повтор', 'Replay'}" FontSize="12" FontWeight="SemiBold"
-                                   Margin="9,0,0,0" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="StatusTime" Text="0:00" FontSize="12" FontWeight="SemiBold"
-                                   FontFamily="{DynamicResource DispFont}" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                    <StackPanel x:Name="Brand" Orientation="Horizontal" Margin="16,0,0,0" VerticalAlignment="Center">
+                        <Image Source="pack://siteoforigin:,,,/Assets/logo.png" Width="26" Height="26"
+                               RenderOptions.BitmapScalingMode="HighQuality"/>
+                        <TextBlock Text="Aura" FontFamily="{DynamicResource DispFont}" FontSize="15" FontWeight="Bold"
+                                   VerticalAlignment="Center" Margin="9,0,0,1"/>
                     </StackPanel>
-                </Button>
 
-                <!-- Идёт запись в файл: отдельная красная плашка со временем записи -->
-                <Border x:Name="RecChip" Grid.Column="2" HorizontalAlignment="Left" Margin="8,0,0,0" Height="30"
-                        CornerRadius="8" Background="{DynamicResource RecBrush}" Padding="11,0,12,0"
-                        Visibility="Collapsed" ToolTip="{l:Tr 'Идёт запись в файл', 'Recording to file'}">
-                    <StackPanel Orientation="Horizontal">
-                        <Ellipse Width="8" Height="8" Fill="White" VerticalAlignment="Center"/>
-                        <TextBlock Text="{l:Tr 'Запись', 'Recording'}" FontSize="12" FontWeight="SemiBold" Foreground="White"
-                                   Margin="8,0,0,0" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="RecTime" Text="0:00" FontSize="12" FontWeight="SemiBold" Foreground="White"
-                                   FontFamily="{DynamicResource DispFont}" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                    <!-- Состояние повтора. Нажатие включает и выключает повтор. Красная
+                         точка — единственный «живой» индикатор в интерфейсе. -->
+                    <Button x:Name="StatusChip" Grid.Column="1" Margin="36,0,0,0" Height="30" Padding="11,0,12,0"
+                            Click="Master_Click" ToolTip="{l:Tr 'Включить или выключить мгновенный повтор', 'Toggle instant replay'}"
+                            Background="{DynamicResource HoverBrush}" BorderBrush="{DynamicResource SepBrush}">
+                        <StackPanel Orientation="Horizontal">
+                            <Grid Width="8" Height="8" VerticalAlignment="Center">
+                                <Ellipse x:Name="StatusHalo" Fill="{DynamicResource RecSoftBrush}" Margin="-3"/>
+                                <Ellipse x:Name="StatusDot" Fill="{DynamicResource RecBrush}"/>
+                            </Grid>
+                            <TextBlock x:Name="StatusText" Text="{l:Tr 'Повтор', 'Replay'}" FontSize="12" FontWeight="SemiBold"
+                                       Margin="9,0,0,0" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="StatusTime" Text="0:00" FontSize="12" FontWeight="SemiBold"
+                                       FontFamily="{DynamicResource DispFont}" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Button>
+
+                    <!-- Идёт запись в файл: отдельная красная плашка со временем записи -->
+                    <Border x:Name="RecChip" Grid.Column="2" HorizontalAlignment="Left" Margin="8,0,0,0" Height="30"
+                            CornerRadius="8" Background="{DynamicResource RecBrush}" Padding="11,0,12,0"
+                            Visibility="Collapsed" ToolTip="{l:Tr 'Идёт запись в файл', 'Recording to file'}">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse Width="8" Height="8" Fill="White" VerticalAlignment="Center"/>
+                            <TextBlock Text="{l:Tr 'Запись', 'Recording'}" FontSize="12" FontWeight="SemiBold" Foreground="White"
+                                       Margin="8,0,0,0" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="RecTime" Text="0:00" FontSize="12" FontWeight="SemiBold" Foreground="White"
+                                       FontFamily="{DynamicResource DispFont}" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Border>
+
+                    <TextBlock x:Name="ToolTitle" Grid.Column="2" Margin="18,0,0,0" VerticalAlignment="Center"
+                               FontFamily="{DynamicResource DispFont}" FontSize="13.5" FontWeight="SemiBold"
+                               Foreground="{DynamicResource Tx2Brush}" Opacity="0"/>
+
+                    <StackPanel x:Name="ToolActions" Grid.Column="3" Orientation="Horizontal"
+                                VerticalAlignment="Center" Margin="0,0,6,0"/>
+
+                    <StackPanel Grid.Column="4" Orientation="Horizontal">
+                        <ToggleButton x:Name="SnowToggle" Width="34" Height="30" Margin="0,0,4,0"
+                                      VerticalAlignment="Center" Cursor="Hand" Click="SnowToggle_Click"
+                                      ToolTip="{l:Tr 'Включить или выключить снег', 'Toggle snowfall'}"
+                                      AutomationProperties.Name="{l:Tr 'Снег', 'Snowfall'}">
+                            <ToggleButton.Template>
+                                <ControlTemplate TargetType="ToggleButton">
+                                    <Border x:Name="B" Background="{DynamicResource CardBrush}"
+                                            BorderBrush="{DynamicResource SepBrush}" BorderThickness="1" CornerRadius="7">
+                                        <Viewbox Width="14" Height="14" IsHitTestVisible="False">
+                                            <Canvas Width="24" Height="24">
+                                                <Path x:Name="Icon" Stroke="{DynamicResource Tx3Brush}" StrokeThickness="1.9"
+                                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                      Data="M12,2 L12,22 M3.34,7 L20.66,17 M20.66,7 L3.34,17 M12,5.5 L9.8,3.6 M12,5.5 L14.2,3.6 M12,18.5 L9.8,20.4 M12,18.5 L14.2,20.4 M6.4,8.7 L5.8,6.1 M6.4,8.7 L3.9,9.6 M17.6,15.3 L18.2,17.9 M17.6,15.3 L20.1,14.4 M17.6,8.7 L18.2,6.1 M17.6,8.7 L20.1,9.6 M6.4,15.3 L5.8,17.9 M6.4,15.3 L3.9,14.4"/>
+                                            </Canvas>
+                                        </Viewbox>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsChecked" Value="True">
+                                            <Setter TargetName="Icon" Property="Stroke" Value="{DynamicResource TxBrush}"/>
+                                            <Setter TargetName="B" Property="Background" Value="{DynamicResource HoverBrush}"/>
+                                            <Setter TargetName="B" Property="BorderBrush" Value="{DynamicResource HairBrush}"/>
+                                        </Trigger>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="B" Property="Background" Value="{DynamicResource PressBrush}"/>
+                                        </Trigger>
+                                        <Trigger Property="IsPressed" Value="True">
+                                            <Setter TargetName="B" Property="Opacity" Value="0.75"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </ToggleButton.Template>
+                        </ToggleButton>
+                        <Button Style="{StaticResource WindowButton}" Click="Minimize_Click" ToolTip="{l:Tr 'Свернуть', 'Minimize'}">
+                            <c:Icon Data="{DynamicResource Ico.Min}" Size="11" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                        </Button>
+                        <Button Style="{StaticResource WindowButton}" Click="Maximize_Click" ToolTip="{l:Tr 'Развернуть', 'Maximize'}">
+                            <c:Icon Data="{DynamicResource Ico.Max}" Size="11" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                        </Button>
+                        <Button Style="{StaticResource WindowCloseButton}" Click="Close_Click" ToolTip="{l:Tr 'Свернуть в трей', 'Minimize to tray'}">
+                            <c:Icon Data="{DynamicResource Ico.X}" Size="11" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                        </Button>
                     </StackPanel>
-                </Border>
-
-                <TextBlock x:Name="ToolTitle" Grid.Column="2" Margin="18,0,0,0" VerticalAlignment="Center"
-                           FontFamily="{DynamicResource DispFont}" FontSize="13.5" FontWeight="SemiBold"
-                           Foreground="{DynamicResource Tx2Brush}" Opacity="0"/>
-
-                <StackPanel x:Name="ToolActions" Grid.Column="3" Orientation="Horizontal"
-                            VerticalAlignment="Center" Margin="0,0,10,0"/>
-
-                <StackPanel Grid.Column="4" Orientation="Horizontal">
-                    <Button Style="{StaticResource WindowButton}" Click="Minimize_Click" ToolTip="{l:Tr 'Свернуть', 'Minimize'}">
-                        <c:Icon Data="{DynamicResource Ico.Min}" Size="11" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
-                    </Button>
-                    <Button Style="{StaticResource WindowButton}" Click="Maximize_Click" ToolTip="{l:Tr 'Развернуть', 'Maximize'}">
-                        <c:Icon Data="{DynamicResource Ico.Max}" Size="11" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
-                    </Button>
-                    <Button Style="{StaticResource WindowCloseButton}" Click="Close_Click" ToolTip="{l:Tr 'Свернуть в трей', 'Minimize to tray'}">
-                        <c:Icon Data="{DynamicResource Ico.X}" Size="11" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
-                    </Button>
-                </StackPanel>
-            </Grid>
+                </Grid>
+            </Viewbox>
         </Border>
 
         <!-- ==================== БОКОВАЯ КОЛОНКА ====================
@@ -292,5 +328,7 @@
                 </StackPanel>
             </Border>
         </Grid>
+        <c:SnowOverlay x:Name="SnowLayer" Grid.Row="1" Grid.ColumnSpan="2" Panel.ZIndex="10"
+                       CanvasColor="{DynamicResource CanvasColor}" IsHitTestVisible="False"/>
     </Grid>
 </Window>

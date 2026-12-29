@@ -64,6 +64,7 @@ internal static partial class Program
     private static void TestHeadless()
     {
         LoadTheme();
+        TestWinterTheme();
         TestPageActivity();
         TestSettingsRouting();
         TestDriverPage();

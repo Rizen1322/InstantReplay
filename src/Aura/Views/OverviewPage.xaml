@@ -194,7 +194,7 @@
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition/><ColumnDefinition Width="8"/><ColumnDefinition/>
                             </Grid.ColumnDefinitions>
-                            <Button x:Name="Save30" Height="38" Padding="4,0" HorizontalAlignment="Stretch" Click="Save30_Click"
+                            <Button x:Name="Save30" c:SnowButtonBorder.Snow="Left" Height="38" Padding="4,0" HorizontalAlignment="Stretch" Click="Save30_Click"
                                     ToolTip="{l:Tr 'Около 30 секунд от предыдущего ключевого кадра. Буфер сохранится.', 'About 30 seconds starting at the preceding keyframe. The buffer remains available.'}">
                                 <Viewbox StretchDirection="DownOnly">
                                     <StackPanel Orientation="Horizontal">
@@ -204,7 +204,7 @@
                                     </StackPanel>
                                 </Viewbox>
                             </Button>
-                            <Button x:Name="RecordButton" Grid.Column="2" Height="38" HorizontalAlignment="Stretch" Click="Record_Click"
+                            <Button x:Name="RecordButton" c:SnowButtonBorder.Snow="Right" Grid.Column="2" Height="38" HorizontalAlignment="Stretch" Click="Record_Click"
                                     ToolTip="{l:Tr 'Запись до остановки или исчерпания свободного места', 'Record until stopped or storage runs out'}">
                                 <StackPanel Orientation="Horizontal">
                                     <Ellipse x:Name="RecordDot" Width="8" Height="8" Fill="{DynamicResource RecBrush}" VerticalAlignment="Center"/>
