@@ -381,15 +381,16 @@ internal sealed class WgcCaptureSession : IScreenCapture
                 TryRecoverBorderAfterStart())
                 return;
 
+            long arrivalTicks = (long)(System.Diagnostics.Stopwatch.GetTimestamp() *
+                                       (TimeSpan.TicksPerSecond / (double)System.Diagnostics.Stopwatch.Frequency));
             long ticks = frame.SystemRelativeTime.Ticks;
             Interlocked.Increment(ref _framesReceived);
-            RecordArrivalLag(ticks);
+            RecordArrivalLag(arrivalTicks - ticks);
             if (Encoding.PullPacing.Enabled)
             {
-                // Как у OBS: кадр выбирает тик видеопотока (последний пришедший), а не
-                // метка времени. Под тяжёлой игрой метки сбиваются в кучи, и отбор по слоту
-                // выбрасывал до 40% настоящих кадров (получено 93/с, принято 55/с, Outlast).
-                // Частоту ограничивает MinUpdateInterval.
+                // Сохраняем измеренный лаг выше, а для выбора кадра ограничиваем
+                // метку до публикации в брокер, пока известен момент получения.
+                ticks = WgcFrameTime.ForCapture(ticks, arrivalTicks);
             }
             else if (_slotGate is { } slotGate)
             {
@@ -483,11 +484,8 @@ internal sealed class WgcCaptureSession : IScreenCapture
     // метка отражает это позднее время, видео в записи отстаёт от звука.
     private long _lagSum, _lagMax, _lagCount;
 
-    private void RecordArrivalLag(long ticks)
+    private void RecordArrivalLag(long lag)
     {
-        long now = (long)(System.Diagnostics.Stopwatch.GetTimestamp() *
-                          (10_000_000.0 / System.Diagnostics.Stopwatch.Frequency));
-        long lag = now - ticks;
         _lagSum += lag; _lagCount++;
         if (lag > _lagMax) _lagMax = lag;
         if (_lagCount >= 3600)

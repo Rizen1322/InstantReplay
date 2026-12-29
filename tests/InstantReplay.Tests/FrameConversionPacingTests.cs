@@ -10,6 +10,28 @@ public sealed class FrameConversionPacingTests
     private const long Second = 10_000_000;
 
     [Theory]
+    [InlineData(-700000, -700000)]
+    [InlineData(0, 0)]
+    [InlineData(1, 0)]
+    [InlineData(39000, 0)]
+    public void Wgc_only_limits_timestamps_ahead_of_arrival(long offset, long expected)
+    {
+        Assert.Equal(Start + expected, WgcFrameTime.ForCapture(Start + offset, Start));
+    }
+
+    [Theory]
+    [InlineData(104, 28000)]
+    [InlineData(105, 38000)]
+    [InlineData(106, 39000)]
+    [InlineData(120, 40000)]
+    public void Early_Wgc_delivery_keeps_all_60_motion_frames(int hz, long lead)
+    {
+        var result = RunOutput(hz, 60, false, longConversion: 2000, lead: lead);
+        Assert.Equal(0, result.RepeatsAfterWarmup);
+        Assert.Equal(480, result.Display.Skip(60).Take(480).Distinct().Count());
+    }
+
+    [Theory]
     [InlineData(96, 60)]
     [InlineData(144, 60)]
     [InlineData(240, 60)]
@@ -69,7 +91,7 @@ public sealed class FrameConversionPacingTests
 
     private sealed record OutputResult(List<long> Samples, List<long> Display, int RepeatsAfterWarmup, bool LatestWasSelected);
 
-    private static OutputResult RunOutput(int captureFps, int outputFps, bool stall, long longConversion = 60_000)
+    private static OutputResult RunOutput(int captureFps, int outputFps, bool stall, long longConversion = 60_000, long lead = 0)
     {
         using var broker = new CaptureFrameBroker<Slot>(() => new Slot(), _ => { });
         broker.Reset(1);
@@ -85,7 +107,8 @@ public sealed class FrameConversionPacingTests
         {
             while (Start + (long)input * Second / captureFps <= wall)
             {
-                long captured = Start + (long)input++ * Second / captureFps;
+                long arrival = Start + (long)input++ * Second / captureFps;
+                long captured = WgcFrameTime.ForCapture(arrival + lead, arrival);
                 Assert.True(broker.Publish(1, captured, s => s.Timestamp = captured));
                 newest = captured;
             }
