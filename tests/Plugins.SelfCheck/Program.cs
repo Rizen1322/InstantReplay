@@ -8,6 +8,7 @@ using Aura;
 using Aura.Core.Capture;
 using Aura.Core.Interop;
 using System.Windows.Interop;
+using System.Windows.Input;
 using System.Windows.Media;
 using Aura.Core.Plugins;
 using Aura.Core.Settings;
@@ -37,6 +38,7 @@ internal static class Program
             TestVideoSettings();
             TestLanguageChoice();
             TestOverlayEditor();
+            TestSharedEditor();
             TestScreenOverlay();
             TestExport();
         }
@@ -158,7 +160,7 @@ internal static class Program
         var small = OverlayPlacement.Bounds(session.Layer!, 1280, 720, layout);
         var big = OverlayPlacement.Bounds(session.Layer!, 2560, 1440, layout);
         Check(small.X * 2 == big.X && small.Height * 2 == big.Height, "Placement drift across resolutions");
-        var window = new OverlayEditorWindow(session);
+        var window = new OverlayEditorWindow([session]);
         var root = (Grid)window.Content;
         var size = new Size(1280, 720);
         root.Measure(size);
@@ -193,6 +195,95 @@ internal static class Program
         if (root is T match) yield return match;
         for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
             foreach (var item in Descendants<T>(VisualTreeHelper.GetChild(root, i))) yield return item;
+    }
+
+    private static void TestSharedEditor()
+    {
+        byte[] source = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "PluginTemplate", "Keyframe.cs"));
+        int updates = 0;
+        Action refresh = () => updates++;
+        PluginSession Start(string id, string options)
+        {
+            var session = new PluginSession(id, refresh);
+            Directory.CreateDirectory(session.DataDirectory);
+            File.WriteAllText(Path.Combine(session.DataDirectory, "keyframe.json"), options);
+            session.Start(PluginCompiler.Compile(id, source, default));
+            return session;
+        }
+
+        using var keyboard = Start("Keyboard.cs", """{"ShowMouse":false}""");
+        using var mouse = Start("Mouse.cs", """{"ShowKeys":false}""");
+        Check(keyboard.Name == mouse.Name && keyboard.Layer!.Width > mouse.Layer!.Width, "Expected two separate Keyframe overlays");
+        var window = new OverlayEditorWindow([keyboard, mouse], keyboard);
+        var root = (Grid)window.Content;
+        var size = new Size(1280, 720);
+        root.Measure(size);
+        root.Arrange(new Rect(size));
+        root.UpdateLayout();
+        var picker = (ComboBox)window.FindName("LayerPicker");
+        var stage = (Canvas)window.FindName("Stage");
+        var box = (Grid)window.FindName("Box");
+        Check(picker.Items.Count == 2 && picker.SelectedIndex == 0 && stage.Children.OfType<Image>().Count() == 2,
+            "Shared editor should show both overlays and select the requested card");
+        window.Move(364, 310, 1.55);
+        double right = Canvas.GetLeft(box) + box.Width;
+        double bottom = Canvas.GetTop(box) + box.Height;
+        picker.SelectedIndex = 1;
+        double height = mouse.Layer!.Height * 2.4 * 720 / 1080;
+        window.Move(right + 3, bottom - height - 2, 2.4, snap: true);
+        Check(Math.Abs(Canvas.GetLeft(box) - right) < .01 && Math.Abs(Canvas.GetTop(box) + box.Height - bottom) < .01,
+            "Mouse did not snap to the right and bottom edges of the keyboard");
+        Check(mouse.Layer.Placement == null && keyboard.Layer!.Placement == null, "Draft leaked to the encoder");
+        root.UpdateLayout();
+        if (Environment.GetEnvironmentVariable("AURA_EDITOR_TEST_PNG") is { } file)
+        {
+            var bitmap = new RenderTargetBitmap(1280, 720, 96, 96, PixelFormats.Pbgra32);
+            bitmap.Render(root);
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(bitmap));
+            using var stream = File.Create(Path.ChangeExtension(file, "shared.png"));
+            encoder.Save(stream);
+        }
+        window.Close();
+        Check(keyboard.Layer!.Placement == null && mouse.Layer.Placement == null, "Cancelling changed the layout");
+
+        // Exercise the real WPF save handler without moving or capturing the user's desktop.
+        var dialog = new OverlayEditorWindow([keyboard, mouse], mouse)
+        {
+            Width = 1280, Height = 720, Left = -30000, Top = -30000, ShowActivated = false, Topmost = false
+        };
+        dialog.Loaded += (_, _) =>
+        {
+            var selection = (ComboBox)dialog.FindName("LayerPicker");
+            Check(selection.SelectedIndex == 1, "Mouse card was not preselected");
+            dialog.Move(800, 230, 1.2);
+            dialog.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(dialog)!,
+                Environment.TickCount, Key.Tab) { RoutedEvent = Keyboard.PreviewKeyDownEvent });
+            Check(selection.SelectedIndex == 0, "Tab did not cycle overlapping layers");
+            dialog.Move(160, 220, 1.6);
+            int before = updates;
+            ((Button)dialog.FindName("ApplyLayout")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(updates == before + 1, "Recorder must receive the complete layout in one update");
+        };
+        Check(dialog.ShowDialog() == true, "Shared edit failed");
+        var a = keyboard.Layer.Placement;
+        var b = mouse.Layer.Placement;
+        Check(a?.Scale == 1.6 && b?.Scale == 1.2 && a.X < b.X, "Saving overwrote another plugin's draft");
+        string PathFor(PluginSession s) => Path.Combine(s.DataDirectory, "aura-placement.json");
+        Check(OverlayPlacement.Read(PathFor(keyboard)) == a && OverlayPlacement.Read(PathFor(mouse)) == b,
+            "Missing saved placements");
+        using (File.Open(PathFor(mouse), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            try
+            {
+                PluginSession.SavePlacements([(keyboard, null), (mouse, null)]);
+                throw new Exception("Saved through a locked placement file");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        Check(OverlayPlacement.Read(PathFor(keyboard)) == a && keyboard.Layer.Placement == a && mouse.Layer.Placement == b,
+            "Failed save should preserve the last good layout");
+        Console.WriteLine("OK: split Keyframe, shared editor, selection, snapping, cancel, batch save and rollback");
     }
 
     private static void TestScreenOverlay()

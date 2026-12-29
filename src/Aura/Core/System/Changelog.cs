@@ -26,6 +26,15 @@ public static class Changelog
 {
     public static ChangelogEntry[] Entries =>
     [
+        new("3.2.1", Loc.Text("Общий редактор оверлеев", "Shared overlay editor"),
+        [
+            Loc.Text("В разделе «Плагины» откройте «Редактор оверлеев», чтобы видеть и перемещать все активные оверлеи на одном экране.",
+                     "Open the overlay editor in Plugins to see and move all active overlays on one screen."),
+            Loc.Text("Поставьте мышь рядом с клавиатурой. Направляющие помогут выровнять края и центры. Удерживайте Alt для свободного перемещения.",
+                     "Place your mouse overlay next to the keyboard. Guides help align edges and centers. Hold Alt to move freely."),
+            Loc.Text("Если оверлеи перекрываются, выберите нужный по миниатюре или нажмите Tab. «Готово» сохраняет всю раскладку, Esc отменяет изменения.",
+                     "If overlays overlap, select one by its thumbnail or press Tab. Choose Done to save the entire layout or press Esc to cancel."),
+        ]),
         new("3.2.0", Loc.Text("Плагины и клавиши в видео", "Plugins and input overlays"),
         [
             Loc.Text("Добавьте файл .cs в папку плагинов. Aura сама его соберёт. На вкладке «Плагины» есть готовый промпт для ИИ.",

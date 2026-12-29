@@ -50,6 +50,9 @@
                     c:Deco.Icon="{DynamicResource Ico.Copy}" Margin="0,0,8,6"/>
             <Button Content="{l:Tr 'Папка плагинов', 'Plugins folder'}" Style="{StaticResource Btn}" Click="Folder_Click"
                     c:Deco.Icon="{DynamicResource Ico.FolderOpen}" Margin="0,0,8,6"/>
+            <Button x:Name="EditOverlays" Content="{l:Tr 'Редактор оверлеев', 'Overlay editor'}" Style="{StaticResource Btn}"
+                    Click="Place_Click" c:Deco.Icon="{DynamicResource Ico.Monitor}" Margin="0,0,8,6"
+                    ToolTip="{l:Tr 'Разместить все включённые оверлеи на одном экране', 'Arrange all active overlays together'}"/>
             <Button Content="{l:Tr 'Обновить список', 'Refresh list'}" Style="{StaticResource BtnPlain}" Click="Refresh_Click"
                     c:Deco.Icon="{DynamicResource Ico.Refresh}" Margin="0,0,0,6"/>
         </WrapPanel>

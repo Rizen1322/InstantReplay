@@ -5,7 +5,7 @@
         xmlns:c="clr-namespace:Aura.Controls"
         WindowStyle="None" ResizeMode="NoResize" ShowInTaskbar="False" Topmost="True"
         WindowStartupLocation="Manual" AllowsTransparency="True" Background="#66030911"
-        Title="{l:Tr 'Размещение оверлея', 'Overlay placement'}" PreviewKeyDown="KeyPressed" PreviewMouseWheel="Wheel">
+        Title="{l:Tr 'Редактор оверлеев', 'Overlay editor'}" PreviewKeyDown="KeyPressed" PreviewMouseWheel="Wheel">
     <Window.Resources>
         <Style x:Key="Handle" TargetType="Border">
             <Setter Property="Width" Value="16"/>
@@ -32,12 +32,11 @@
                 </DrawingBrush.Drawing>
             </DrawingBrush>
         </Grid.Background>
-        <Border x:Name="VerticalGuide" HorizontalAlignment="Center" Width="1" Background="#9046EE94" Visibility="Hidden"/>
-        <Border x:Name="HorizontalGuide" VerticalAlignment="Center" Height="1" Background="#9046EE94" Visibility="Hidden"/>
+        <Border x:Name="VerticalGuide" HorizontalAlignment="Left" Width="1" Background="#9046EE94" Visibility="Hidden"/>
+        <Border x:Name="HorizontalGuide" VerticalAlignment="Top" Height="1" Background="#9046EE94" Visibility="Hidden"/>
         <Canvas x:Name="Stage">
-            <Grid x:Name="Box" Background="Transparent" Cursor="SizeAll"
+            <Grid x:Name="Box" Panel.ZIndex="2" Background="Transparent" Cursor="SizeAll"
                   MouseLeftButtonDown="BeginDrag" MouseMove="Drag" MouseLeftButtonUp="EndDrag">
-                <Image Source="{Binding Preview}" Stretch="Fill" RenderOptions.BitmapScalingMode="HighQuality"/>
                 <Border BorderBrush="#FF44EB87" BorderThickness="1.5" CornerRadius="3"/>
                 <Border Style="{StaticResource Handle}" Tag="LT" HorizontalAlignment="Left" VerticalAlignment="Top" Cursor="SizeNWSE"/>
                 <Border Style="{StaticResource Handle}" Tag="RT" HorizontalAlignment="Right" VerticalAlignment="Top" Cursor="SizeNESW"/>
@@ -50,9 +49,21 @@
                     BorderThickness="1" CornerRadius="16" Padding="16,12">
                 <StackPanel>
                     <DockPanel Margin="2,0,2,12">
-                        <TextBlock x:Name="PluginName" Style="{StaticResource RowLabel}" DockPanel.Dock="Left"
-                                   TextTrimming="CharacterEllipsis" MaxWidth="258" TextWrapping="NoWrap"/>
-                        <TextBlock x:Name="Info" Style="{StaticResource RowSub}" HorizontalAlignment="Right" Margin="24,0,0,0"/>
+                        <ComboBox x:Name="LayerPicker" Width="290" DockPanel.Dock="Left" SelectionChanged="LayerChanged"
+                                  ToolTip="{l:Tr 'Выбрать оверлей · Tab', 'Select overlay · Tab'}"
+                                  AutomationProperties.Name="{l:Tr 'Выбранный оверлей', 'Selected overlay'}">
+                            <ComboBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Orientation="Horizontal">
+                                        <Image Source="{Binding Session.Preview}" Width="32" Height="20" Stretch="Uniform" Margin="0,0,8,0"/>
+                                        <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" MaxWidth="205"
+                                                   TextWrapping="NoWrap" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ComboBox.ItemTemplate>
+                        </ComboBox>
+                        <TextBlock x:Name="Info" Style="{StaticResource RowSub}" HorizontalAlignment="Right"
+                                   VerticalAlignment="Center" Margin="16,0,0,0"/>
                     </DockPanel>
                     <StackPanel Orientation="Horizontal">
                         <Button Content="−" Width="36" Padding="0" FontSize="18" Style="{StaticResource Btn}"
@@ -61,14 +72,16 @@
                                 Margin="12,0" VerticalAlignment="Center" ValueChanged="ZoomChanged"/>
                         <Button x:Name="Grow" Content="+" Width="36" Padding="0" FontSize="18" Style="{StaticResource Btn}"
                                 Click="Larger" ToolTip="{l:Tr 'Увеличить', 'Zoom in'}"/>
-                        <Button Content="{l:Tr 'Сбросить', 'Reset'}" Style="{StaticResource BtnPlain}" c:Deco.Icon="{DynamicResource Ico.Undo}"
+                        <Button x:Name="ResetSelected" Content="{l:Tr 'Сбросить', 'Reset'}" Style="{StaticResource BtnPlain}" c:Deco.Icon="{DynamicResource Ico.Undo}"
                                 Margin="8,0,22,0" Click="Reset"/>
                         <Button Content="{l:Tr 'Отмена', 'Cancel'}" Style="{StaticResource Btn}" IsCancel="True" Margin="0,0,8,0"/>
-                        <Button Content="{l:Tr 'Готово', 'Done'}" Style="{StaticResource BtnPri}" c:Deco.Icon="{DynamicResource Ico.Check}"
+                        <Button x:Name="ApplyLayout" Content="{l:Tr 'Готово', 'Done'}" Style="{StaticResource BtnPri}" c:Deco.Icon="{DynamicResource Ico.Check}"
                                 Click="Save" IsDefault="True"/>
                     </StackPanel>
                     <TextBlock Style="{StaticResource RowSub}" HorizontalAlignment="Center" Margin="0,10,0,0"
-                               Text="{l:Tr 'Перетащите оверлей мышью  ·  Размер — за угол или колёсиком  ·  Стрелки — точная настройка', 'Drag to move  ·  Resize with corners or wheel  ·  Arrow keys for fine adjustments'}"/>
+                               Text="{l:Tr 'Tab — выбор  ·  Колесо — размер  ·  Стрелки — сдвиг  ·  Alt — без привязки', 'Tab to select  ·  Wheel to resize  ·  Arrows to move  ·  Hold Alt to disable snapping'}"/>
+                    <TextBlock x:Name="Error" Style="{StaticResource RowSub}" Foreground="{DynamicResource RecBrush}"
+                               Visibility="Collapsed" Margin="0,8,0,0" MaxWidth="550" TextWrapping="Wrap"/>
                 </StackPanel>
             </Border>
         </Viewbox>

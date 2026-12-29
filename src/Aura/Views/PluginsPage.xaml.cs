@@ -226,8 +226,16 @@ public partial class PluginsPage : PageBase
 
     private void Place_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { DataContext: PluginSession session }) return;
-        try { OverlayEditorWindow.Edit(Window.GetWindow(this), session); }
+        var sessions = Host.Entries.Select(p => p.Session).OfType<PluginSession>().Where(p => p.CanPlace).ToArray();
+        if (sessions.Length == 0)
+        {
+            Feedback.Text = Loc.Text("Включите плагин с оверлеем, чтобы настроить размещение.",
+                                     "Enable a plugin with an overlay to arrange it.");
+            return;
+        }
+        Feedback.Text = "";
+        var selected = (sender as Button)?.DataContext as PluginSession;
+        try { OverlayEditorWindow.Edit(Window.GetWindow(this), sessions, selected); }
         catch (Exception ex) { Dialogs.Say(Title, ex.Message); }
     }
 

@@ -15,9 +15,11 @@ internal sealed record OverlayImage(int Width, int Height, byte[] Pixels, Corner
 
 internal sealed class PluginSession(string id, Action refreshLayers) : IAuraContext, IDisposable, INotifyPropertyChanged
 {
+    private readonly Action _refreshLayers = refreshLayers;
     private readonly CancellationTokenSource _stop = new();
     private PluginPackage.Loader? _loader;
     private IAuraPlugin? _plugin;
+    internal string Id => id;
     internal string Name { get; private set; } = "";
     internal string Description { get; private set; } = "";
     internal FrameworkElement? Panel { get; private set; }
@@ -86,14 +88,48 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
         }
     }
 
-    internal void SavePlacement(OverlayPlacement? placement)
+    internal void SavePlacement(OverlayPlacement? placement) => SavePlacements([(this, placement)]);
+
+    // Keep recording the previous layout until every changed file has been written.
+    internal static void SavePlacements(IEnumerable<(PluginSession Session, OverlayPlacement? Placement)> edits)
     {
-        if (_stop.IsCancellationRequested) return;
-        File.WriteAllText(PlacementFile, JsonSerializer.Serialize(placement));
-        _placement = placement;
-        if (Layer != null) Layer = Layer with { Placement = placement };
-        refreshLayers();
-        SyncScreen();
+        var changes = edits.Where(e => !e.Session._stop.IsCancellationRequested && e.Session._placement != e.Placement).ToArray();
+        var written = new Stack<PluginSession>();
+        try
+        {
+            foreach (var (session, placement) in changes)
+            {
+                session.WritePlacement(placement);
+                written.Push(session);
+            }
+        }
+        catch
+        {
+            foreach (var session in written)
+            {
+                try { session.WritePlacement(session._placement); }
+                catch (Exception ex) { session.Log(ex.Message); }
+            }
+            throw;
+        }
+        foreach (var (session, placement) in changes)
+        {
+            session._placement = placement;
+            if (session.Layer != null) session.Layer = session.Layer with { Placement = placement };
+        }
+        foreach (var update in changes.Select(e => e.Session._refreshLayers).Distinct()) update();
+        foreach (var (session, _) in changes) session.SyncScreen();
+    }
+
+    private void WritePlacement(OverlayPlacement? placement)
+    {
+        string temp = PlacementFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temp, JsonSerializer.Serialize(placement));
+            File.Move(temp, PlacementFile, overwrite: true);
+        }
+        finally { File.Delete(temp); }
     }
 
     public string DataDirectory { get; } = Path.Combine(SettingsManager.Dir, "PluginData", id);
@@ -226,7 +262,7 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
         }
         bool previouslyVisible = CanPlace;
         Preview = image;
-        refreshLayers();
+        _refreshLayers();
         SyncScreen();
         PropertyChanged?.Invoke(this, new(nameof(Preview)));
         if (previouslyVisible != CanPlace) PropertyChanged?.Invoke(this, new(nameof(CanPlace)));
