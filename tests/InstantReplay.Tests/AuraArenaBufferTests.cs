@@ -37,6 +37,41 @@ public class AuraArenaBufferTests
     }
 
     [Fact]
+    public void User_save_discards_history_but_keeps_queued_readers_and_new_keyframes()
+    {
+        var buffer = Make(10, Megabit);
+        try
+        {
+            buffer.Add(Frame(Second, true, 100, 1));
+            buffer.Add(Frame(2 * Second, true, 100, 2));
+            using var queued = buffer.PinReplay(long.MaxValue, long.MaxValue, out long reader);
+            long generation = buffer.Timeline.Generation;
+            buffer.Add(Frame(3 * Second, false, 100, 3));
+            buffer.Add(Frame(4 * Second, true, 100, 4));
+            buffer.Add(Frame(5 * Second, false, 100, 5));
+            buffer.DiscardThrough(2 * Second);
+            buffer.DiscardThrough(Second);
+            Assert.Equal(generation + 1, buffer.Timeline.Generation);
+            Assert.Equal(Second, buffer.BufferedDurationTicks);
+            using var next = buffer.PinReplay(long.MaxValue, long.MaxValue, out long newer);
+            Assert.Equal(2, next.Count);
+            AssertPattern(next[0], 4);
+            AssertPattern(queued[0], 1);
+            buffer.ReleaseSnapshot(reader);
+            Assert.Equal(200, buffer.TotalBytes);
+            buffer.ReleaseSnapshot(newer);
+            buffer.DiscardThrough(5 * Second);
+            Assert.Null(buffer.LatestDts);
+            Assert.Equal(0, buffer.TotalBytes);
+            buffer.Add(Frame(6 * Second, false, 100, 6));
+            Assert.Null(buffer.LatestDts);
+            buffer.Add(Frame(7 * Second, true, 100, 7));
+            Assert.Equal(7 * Second, buffer.LatestDts);
+        }
+        finally { buffer.Release(); }
+    }
+
+    [Fact]
     public void Published_and_failed_short_clips_both_preserve_replay_history()
     {
         var buffer = Make(10, Megabit);

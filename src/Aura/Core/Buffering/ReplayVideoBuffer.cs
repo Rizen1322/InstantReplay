@@ -66,6 +66,14 @@ public sealed class VideoSnapshot : IReadOnlyList<BufferedFrame>, IDisposable
         return new VideoSnapshot(_storage, _frames[first..end]);
     }
 
+    internal VideoSnapshot After(long dts)
+    {
+        for (int i = 0; i < Count; i++)
+            if (_frames[i].DtsTicks > dts && _frames[i].IsKeyframe)
+                return new VideoSnapshot(_storage, _frames[i..]);
+        return Empty;
+    }
+
     public void Dispose()
     {
         var storage = Interlocked.Exchange(ref _storage, null);
@@ -182,6 +190,7 @@ public sealed class ReplayVideoBuffer
     private readonly Dictionary<long, (long First, long Last)> _sharedTokens = [];
     private long _firstPinnedDts = long.MaxValue;
     private long _generation;
+    private long _discardThrough = long.MinValue;
     private long _latestDts = long.MinValue;
     public long? LatestDts
     {
@@ -199,7 +208,8 @@ public sealed class ReplayVideoBuffer
 
     private void PublishEnd()
     {
-        Volatile.Write(ref _latestDts, _ringCount == 0 ? long.MinValue : At(_ringCount - 1).DtsTicks);
+        long latest = _ringCount == 0 ? long.MinValue : At(_ringCount - 1).DtsTicks;
+        Volatile.Write(ref _latestDts, latest <= _discardThrough ? long.MinValue : latest);
     }
     private long _nextToken = 1;
 
@@ -320,7 +330,7 @@ public sealed class ReplayVideoBuffer
     private int FirstKeyframeIndex()
     {
         for (int i = 0; i < _ringCount; i++)
-            if (At(i).IsKeyframe) return i;
+            if (At(i).IsKeyframe && At(i).DtsTicks > _discardThrough) return i;
         return -1;
     }
 
@@ -455,7 +465,12 @@ public sealed class ReplayVideoBuffer
             try { applied = TransferHistory(source, candidate, bitrateBps); }
             finally
             {
-                lock (_sync) _migrating = null;
+                lock (_sync)
+                {
+                    _migrating = null;
+                    TrimPublished();
+                    PublishEnd();
+                }
                 if (source is NativeArenaStorage ram) ram.Unpin(0, source.ChunkCount, source.ChunkCount);
                 source.Release();
             }
@@ -905,7 +920,7 @@ public sealed class ReplayVideoBuffer
             // Последний keyframe с dts <= from
             int start = -1;
             for (int i = 0; i < end; i++)
-                if (At(i).IsKeyframe && At(i).PtsTicks <= from) start = i;
+                if (At(i).IsKeyframe && At(i).DtsTicks > _discardThrough && At(i).PtsTicks <= from) start = i;
 
             // Такого нет — берём САМЫЙ РАННИЙ keyframe, даже если клип выйдет короче.
             // Начинать с P-кадра нельзя: он ссылается на уже выброшенный ключевой.
@@ -960,6 +975,30 @@ public sealed class ReplayVideoBuffer
     /// </summary>
     public void CommitReplay(long token) => ReleaseSnapshot(token);
 
+    // Срез по времени нажатия, а не окончания записи файла. Очередь может
+    // ещё читать старые байты, но следующий снимок уже не должен их видеть.
+    internal void DiscardThrough(long dts)
+    {
+        lock (_sync)
+        {
+            if (_ringCount == 0 || At(0).DtsTicks > dts || dts <= _discardThrough) return;
+            _discardThrough = dts;
+            _generation++;
+            TrimPublished();
+            PublishEnd();
+            _lastHeadChunk = -1;
+            ReleaseUnusedChunks();
+        }
+    }
+
+    private void TrimPublished()
+    {
+        if (_discardThrough == long.MinValue || _migrating != null) return;
+        while (_ringCount > 0 && At(0).DtsTicks < _firstPinnedDts &&
+               (At(0).DtsTicks <= _discardThrough || !At(0).IsKeyframe))
+            EvictFirst();
+    }
+
     /// <summary>
     /// Вернуть буферу место, занятое снимком: файл записан, кадры больше не нужны.
     /// Чужой или повторный токен игнорируется.
@@ -981,6 +1020,7 @@ public sealed class ReplayVideoBuffer
             _reserved = 0;
             _reservedStart = 0;
             _reservedToken = 0;
+            TrimPublished();
             if (_ringCount > 0) EvictByTime(At(_ringCount - 1).DtsTicks);
             PublishEnd();
             _lastHeadChunk = -1;
@@ -1114,6 +1154,7 @@ public sealed class ReplayVideoBuffer
         _lastHeadChunk = -1;
         _lastTailChunk = -1;
         _awaitKeyframe = _lossInProgress = false;
+        _discardThrough = long.MinValue;
         _generation++;
         PublishEnd();
         _lastKeyframeOrRequestDts = 0;

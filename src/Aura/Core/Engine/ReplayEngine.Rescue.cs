@@ -29,7 +29,14 @@ public sealed partial class ReplayEngine
         internal RescuedPart? Intersect(long from, long throughDts)
         {
             if (from >= EndTicks || Video.Count == 0 || Video[0].DtsTicks > throughDts) return null;
-            var video = Video.Slice(from + 1, throughDts);
+            return Select(Video.Slice(from + 1, throughDts));
+        }
+
+        internal RescuedPart? After(long dts) => Select(Video.After(dts));
+
+        private RescuedPart? Select(VideoSnapshot video)
+        {
+            if (video.Count == 0) return null;
             try
             {
                 long first = video[0].PtsTicks;
@@ -182,6 +189,24 @@ public sealed partial class ReplayEngine
             return published;
         }
         finally { ReleaseFilePath(reserved); }
+    }
+
+    private void DiscardPublishedReplay(long dts)
+    {
+        lock (_rescueSync)
+        {
+            _videoBuffer.DiscardThrough(dts);
+            for (int i = _rescued.Count - 1; i >= 0; i--)
+            {
+                var old = _rescued[i];
+                if (old.Video[0].DtsTicks > dts) continue;
+                var keep = old.After(dts);
+                if (keep == null) _rescued.RemoveAt(i);
+                else _rescued[i] = keep;
+                old.Dispose();
+            }
+            _hasRescuedParts = _rescued.Count != 0;
+        }
     }
 
     private void ExpireRescued(bool force)

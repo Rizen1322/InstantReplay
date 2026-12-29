@@ -26,6 +26,13 @@ public static class Changelog
 {
     public static ChangelogEntry[] Entries =>
     [
+        new("3.2.5", Loc.Text("Плавная запись и сброс повтора", "Smoother recording and replay reset"),
+        [
+            Loc.Text("Когда вы сохраняете клип кнопкой или горячей клавишей, следующий повтор начинается с новых кадров. Если сохранение не удалось, можно попробовать ещё раз.",
+                     "After you save a clip with a button or hotkey, the next replay starts with new frames. If saving fails, you can retry."),
+            Loc.Text("Исправлены повторы кадров, из-за которых запись при 60 FPS могла выглядеть как 30 FPS.",
+                     "Fixed repeated frames that could make 60 FPS recordings look like 30 FPS."),
+        ]),
         new("3.2.1", Loc.Text("Общий редактор оверлеев", "Shared overlay editor"),
         [
             Loc.Text("В разделе «Плагины» откройте «Редактор оверлеев», чтобы видеть и перемещать все активные оверлеи на одном экране.",

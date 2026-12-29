@@ -864,10 +864,10 @@ public partial class App : Application
     private readonly ShutdownCoordinator _shutdown = new();
     internal static bool EngineCommandPending => _engineCommandGate.CurrentCount == 0;
 
-    internal static void SaveReplay(int? seconds = null)
+    internal static void SaveReplay(int? seconds = null, bool resetAfterSave = true)
     {
         using var saving = Installation.TryBeginWrite();
-        if (saving is not null) Services.Engine.SaveReplay(seconds);
+        if (saving is not null) Services.Engine.SaveReplay(Services.Engine.CaptureSaveRequest(resetAfterSave), seconds);
     }
 
     private static async Task RunEngineCommandAsync(Action command, bool waitForPending = false)

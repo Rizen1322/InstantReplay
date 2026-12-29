@@ -66,7 +66,7 @@ internal static class ReplayHistoryCheck
             string blocked = Path.Combine(root, "blocked");
             File.WriteAllText(blocked, "fixture");
             s.SaveRootPath = blocked;
-            engine.SaveReplay(30);
+            engine.SaveReplay(engine.CaptureSaveRequest(resetAfterSave: true), 30);
             await Get<Task>("_saveTask").WaitAsync(TimeSpan.FromSeconds(20));
             if (success != 0 || failures != 3 || File.ReadAllText(blocked) != "fixture")
                 throw new InvalidDataException($"I/O failure expected for three segments: {failures} errors, {success} saved");
@@ -87,7 +87,7 @@ internal static class ReplayHistoryCheck
             try
             {
                 if (!entered.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException("Lifecycle was not locked");
-                var request = engine.CaptureSaveRequest();
+                var request = engine.CaptureSaveRequest(resetAfterSave: true);
                 engine.SaveReplay(request, 30);
                 if (Get<int>("_deferredSaves") != 1) throw new Exception("Save did not enter the restart queue");
                 Feed("third", VideoCodec.HEVC, 960, 540, 5, split: false, append: true);
@@ -105,6 +105,13 @@ internal static class ReplayHistoryCheck
             await Get<Task>("_saveTask").WaitAsync(TimeSpan.FromSeconds(20));
             if (success != 3 || failures != 3 || Directory.GetFiles(output, "*.mp4").Length != 3)
                 throw new InvalidDataException($"Retry expected three segments: {failures} errors, {success} saved");
+            using var remaining = video.PinReplay(long.MaxValue, long.MaxValue, out long token);
+            try
+            {
+                if (remaining.Count != 300 || !remaining[0].IsKeyframe || Get<bool>("_hasRescuedParts"))
+                    throw new InvalidDataException("Replay reset must retain only the five new seconds");
+            }
+            finally { video.ReleaseSnapshot(token); }
             Console.WriteLine("PASS: failed all destinations, retried all three segments with 5 s of newer frames behind the lifecycle lock");
         }
         finally

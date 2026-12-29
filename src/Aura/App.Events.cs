@@ -83,7 +83,7 @@ public partial class App
             if (saving is null) return;
             try
             {
-                var request = engine.CaptureSaveRequest();
+                var request = engine.CaptureSaveRequest(resetAfterSave: true);
                 engine.SaveReplay(request, action == HotkeyAction.SaveLast30 ? 30 : null);
             }
             catch (Exception ex) { ShowEngineCommandFailure(Loc.Text("Не удалось сохранить повтор", "Could not save replay"), ex); }

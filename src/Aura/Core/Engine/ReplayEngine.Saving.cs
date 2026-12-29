@@ -98,10 +98,11 @@ public sealed partial class ReplayEngine
 
     public readonly record struct SaveRequest(DateTime CapturedAt, long ThroughDts)
     {
+        internal bool ResetAfterSave { get; init; }
         internal long PressedTicks { get; init; }
     }
 
-    public SaveRequest CaptureSaveRequest() => new(DateTime.Now, _videoBuffer.LatestDts ?? long.MinValue) { PressedTicks = NowTicks() };
+    public SaveRequest CaptureSaveRequest(bool resetAfterSave = false) => new(DateTime.Now, _videoBuffer.LatestDts ?? long.MinValue) { PressedTicks = NowTicks(), ResetAfterSave = resetAfterSave };
 
     public void SaveReplay(int? secondsOverride = null) => SaveReplay(CaptureSaveRequest(), secondsOverride);
 
@@ -226,7 +227,7 @@ public sealed partial class ReplayEngine
                     Log.Info("Saver", $"До публикации {clock.ElapsedMilliseconds} мс, файл {path}");
                     return (path, lease.Seconds);
                 };
-            }, lease, parts);
+            }, lease, parts, request.ResetAfterSave ? request.ThroughDts : null);
         }
         catch (Exception ex)
         {
@@ -293,12 +294,13 @@ public sealed partial class ReplayEngine
         long through = request.ThroughDts == long.MinValue ? at : request.ThroughDts;
         var parts = ClaimRescued(window, at, through);
         if (parts.Length == 0) return false;
-        QueueSave(parts.Sum(p => p.Seconds), null, parts: parts);
+        QueueSave(parts.Sum(p => p.Seconds), null, parts: parts, resetThrough: request.ResetAfterSave ? through : null);
         return true;
     }
 
-    private void PublishClaimed(RescuedPart[] parts, long? onlyId)
+    private bool PublishClaimed(RescuedPart[] parts, long? onlyId, ref (string Path, int Seconds)? saved)
     {
+        bool complete = true;
         for (int i = 0; i < parts.Length; i++)
         {
             var part = parts[i];
@@ -308,26 +310,30 @@ public sealed partial class ReplayEngine
                 string path = PublishRescued(part);
                 if (part.MissingAudio.Count != 0)
                 {
+                    complete = false;
                     string absent = string.Join(", ", part.MissingAudio);
                     NotifySaveFailed(Loc.Text($"Часть сохранена без дорожек {absent}. Файл {path}",
                         $"Segment saved without {absent} audio. File {path}"), id);
                     continue;
                 }
-                if (id.HasValue) NotifyReplaySaved(id.Value, path, part.Seconds);
+                if (id.HasValue) saved = (path, part.Seconds);
                 else NotifyObservers(RecordingPartSaved, send => send(path));
             }
             catch (Exception ex)
             {
+                complete = false;
                 Log.Error("Saver", ex);
                 NotifySaveFailed(Loc.Text(
                     $"Предыдущая часть не сохранена. Пока она в окне повтора, сохранение можно повторить. {ex.Message}",
                     $"Previous segment not saved. You can retry within the replay window. {ex.Message}"), id);
             }
         }
+        return complete;
     }
 
     // Снимки AAC готовятся параллельно, публикация файлов остаётся последовательной.
-    private void QueueSave(int seconds, Func<Action<long>, Func<(string Path, int Seconds)>>? prepare, SnapshotLease? lease = null, RescuedPart[]? parts = null)
+    private void QueueSave(int seconds, Func<Action<long>, Func<(string Path, int Seconds)>>? prepare, SnapshotLease? lease = null,
+        RescuedPart[]? parts = null, long? resetThrough = null)
     {
         Task previous = _saveTask ?? Task.CompletedTask;
         long reservation = lease?.AudioReservation ?? 0;
@@ -349,6 +355,7 @@ public sealed partial class ReplayEngine
                 Interlocked.Add(ref _queuedAudioBytes, delta);
             }
 
+            (string Path, int Seconds)? saved = null;
             Func<(string Path, int Seconds)>? write = null;
             try
             {
@@ -364,11 +371,7 @@ public sealed partial class ReplayEngine
                     _saveWorker = this;
                 }
                 SaveProgress = 0;
-                if (write is not null)
-                {
-                    var (path, duration) = write();
-                    NotifyReplaySaved(id, path, duration);
-                }
+                if (write is not null) saved = write();
             }
             catch (Exception ex)
             {
@@ -380,7 +383,16 @@ public sealed partial class ReplayEngine
                 try
                 {
                     lease?.Dispose();
-                    if (parts != null) PublishClaimed(parts, prepare == null ? id : null);
+                    bool partsOk = parts == null || PublishClaimed(parts, prepare == null ? id : null, ref saved);
+                    if (saved is { } result)
+                    {
+                        if (partsOk && resetThrough is long cutoff)
+                        {
+                            try { DiscardPublishedReplay(cutoff); }
+                            catch (Exception ex) { Log.Error("Saver", ex); }
+                        }
+                        NotifyReplaySaved(id, result.Path, result.Seconds);
+                    }
                 }
                 finally
                 {

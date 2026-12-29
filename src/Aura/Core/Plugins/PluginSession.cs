@@ -238,7 +238,7 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
     public void Log(string message) => Logging.Log.Info("Plugins", $"[{id}] {message}");
     public void Notify(string title, string? detail = null) =>
         Services.Notifications.Show(Notifications.NotificationKind.Info, title, detail);
-    public void SaveReplay(int? seconds = null) => App.SaveReplay(seconds);
+    public void SaveReplay(int? seconds = null) => App.SaveReplay(seconds, resetAfterSave: false);
     public void ToggleReplay() => App.ToggleEngine();
     public void StartRecording() => App.SafeStartRecording();
     public void StopRecording() => App.SafeStopRecording();
