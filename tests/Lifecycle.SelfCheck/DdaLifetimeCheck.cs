@@ -1,16 +1,41 @@
 using System.Reflection;
 using Aura.Core.Engine;
+using Vortice.Direct3D;
+using Vortice.Direct3D11;
+using Vortice.DXGI;
 
 internal static class DdaLifetimeCheck
 {
-    internal static void CheckLifetime()
+    private const BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Instance;
+
+    // A hosted runner has no physical output to duplicate. Stop must preserve
+    // the real WARP device and context and keep both output references until
+    // the worker exits. The null-handle wrappers never receive DXGI calls.
+    private static void PrepareSoftwareDevice(IDisposable capture)
     {
-        const BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Instance;
+        D3D11.D3D11CreateDevice(null, DriverType.Warp, DeviceCreationFlags.BgraSupport,
+            [FeatureLevel.Level_11_0], out ID3D11Device device, out _, out ID3D11DeviceContext context).CheckError();
+        void Set(string name, object value) => capture.GetType().GetField(name, Private)!.SetValue(capture, value);
+        Set("_device", device);
+        Set("_context", context);
+        Set("_monitorIdentity", "test-warp-" + Guid.NewGuid().ToString("N"));
+        Set("_generation", 1L);
+        Set("_output", new IDXGIOutput1(IntPtr.Zero));
+        Set("_duplication", new IDXGIOutputDuplication(IntPtr.Zero));
+        Set("_prepared", true);
+    }
+
+    internal static void CheckLifetime(bool software)
+    {
         var type = typeof(ReplayEngine).Assembly.GetType("Aura.Core.Capture.DesktopDuplicationSource")!;
         using var capture = (IDisposable)Activator.CreateInstance(type)!;
-        type.GetMethod("Prepare")!.Invoke(capture, [0, 30, false, 1L]);
+        if (software) PrepareSoftwareDevice(capture);
+        else type.GetMethod("Prepare")!.Invoke(capture, [0, 30, false, 1L]);
         string[] fields = ["_device", "_context", "_output", "_duplication"];
         var resources = fields.Select(name => type.GetField(name, Private)!.GetValue(capture)).ToArray();
+        if (resources.Any(r => r is null)) throw new Exception("DDA lifetime fixture has missing resources");
+        var device = (ID3D11Device)resources[0]!;
+        var context = (ID3D11DeviceContext)resources[1]!;
         using var release = new ManualResetEventSlim();
         var thread = new Thread(() => release.Wait()) { IsBackground = true };
         thread.Start();
@@ -36,14 +61,14 @@ internal static class DdaLifetimeCheck
             for (int i = 0; i < fields.Length; i++)
                 if (!ReferenceEquals(resources[i], type.GetField(fields[i], Private)!.GetValue(capture)))
                     throw new Exception("Hung DDA lost ownership of " + fields[i]);
+            if (device.NativePointer == IntPtr.Zero || context.NativePointer == IntPtr.Zero)
+                throw new Exception("Hung DDA released its device or context");
             try
             {
                 type.GetMethod("Prepare")!.Invoke(capture, [0, 30, false, 2L]);
                 throw new Exception("Hung DDA allowed Prepare to overwrite its resources");
             }
             catch (TargetInvocationException ex) when (ex.InnerException is InvalidOperationException) { }
-            Console.WriteLine("PASS: hung DDA retains all COM resources across repeated Stop/Dispose, " +
-                              "rejects reuse and marks its output as held");
         }
         finally
         {
@@ -54,6 +79,12 @@ internal static class DdaLifetimeCheck
             release.Set();
             thread.Join();
         }
+        capture.Dispose();
+        if (device.NativePointer != IntPtr.Zero || context.NativePointer != IntPtr.Zero ||
+            fields.Any(name => type.GetField(name, Private)!.GetValue(capture) != null))
+            throw new Exception("Completed DDA stop did not release its resources");
+        Console.WriteLine($"PASS: {(software ? "WARP" : "hardware")} DDA holds resources during timeout, " +
+                          "rejects reuse, marks its output and cleans up after completion");
     }
 
 }

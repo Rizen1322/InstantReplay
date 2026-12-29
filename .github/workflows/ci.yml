@@ -68,7 +68,7 @@ jobs:
           foreach ($case in '--nvenc-shutdown', '--dda-held', '--dda-lifetime', '--desktop-session') {
             $env:AURA_DATA_DIR = Join-Path $env:RUNNER_TEMP ("Aura-Lifecycle-" + [guid]::NewGuid().ToString("N"))
             $env:AURA_LOG_DIR = "$env:AURA_DATA_DIR-logs"
-            dotnet run --project tests/Lifecycle.SelfCheck -c Release -p:Platform=x64 --no-build -- $case
+            dotnet run --project tests/Lifecycle.SelfCheck -c Release -p:Platform=x64 --no-build -- $case --ci
             if ($LASTEXITCODE -ne 0) { throw "Lifecycle $case failed ($LASTEXITCODE)" }
           }
 

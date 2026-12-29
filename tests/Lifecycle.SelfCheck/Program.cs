@@ -51,7 +51,7 @@ if (args.Contains("--nvenc-shutdown"))
 }
 if (args.Contains("--dda-lifetime"))
 {
-    DdaLifetimeCheck.CheckLifetime();
+    DdaLifetimeCheck.CheckLifetime(args.Contains("--ci"));
     return;
 }
 if (args.Contains("--dda-held"))
