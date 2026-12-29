@@ -75,17 +75,13 @@
                         <TextBlock Grid.Column="3" Text="{l:Tr 'сейчас', 'now'}" FontSize="11" Foreground="{DynamicResource Tx3Brush}" HorizontalAlignment="Right"/>
                     </Grid>
 
-                    <StackPanel Grid.Row="3" Margin="2,8,0,0">
-                      <DockPanel>
+                    <DockPanel Grid.Row="3" Margin="2,8,0,0">
                         <Button x:Name="SavePick" DockPanel.Dock="Right" Height="28" Padding="11,0,11,0" FontSize="12"
                                 Visibility="Collapsed" Click="SavePick_Click"/>
                         <TextBlock x:Name="PickInfo" FontSize="12" Foreground="{DynamicResource Tx2Brush}" VerticalAlignment="Center"
                                    TextWrapping="Wrap" Margin="0,0,6,0"
                                    Text="{l:Tr 'Потяни по ленте, чтобы сохранить только последние секунды', 'Drag on the timeline to save only the last few seconds'}"/>
-                      </DockPanel>
-                      <TextBlock FontSize="11" Foreground="{DynamicResource Tx3Brush}" Margin="0,3,0,0" TextWrapping="Wrap"
-                                 Text="{l:Tr 'Длительность примерная. Начало сдвигается к предыдущему ключевому кадру. Буфер остаётся доступен после сохранения.', 'Duration is approximate. The clip starts at the preceding keyframe. The replay buffer remains available after saving.'}"/>
-                    </StackPanel>
+                    </DockPanel>
                 </Grid>
             </Border>
 

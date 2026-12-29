@@ -82,6 +82,7 @@ internal sealed class WindowsStartupTask : IStartupTaskStore
     {
         object? task = null;
         try { task = folder.GetTask(name); return (string)((dynamic)task).Xml; }
+        catch (System.IO.FileNotFoundException) { return ""; }
         catch (COMException ex) when (ex.HResult == unchecked((int)0x80070002)) { return ""; }
         finally { if (task is not null) Marshal.FinalReleaseComObject(task); }
     });
