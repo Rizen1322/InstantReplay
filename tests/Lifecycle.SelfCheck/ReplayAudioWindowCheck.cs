@@ -111,7 +111,7 @@ internal static class ReplayAudioWindowCheck
                 // Вызов Stop из события сохранения не ждёт свой же поток.
                 return index == 0 && change == Change.Stop ? () => ("synthetic.mp4", 120) : null!;
             }
-            Call("QueueSave", 120, (Func<Action<long>, Func<(string Path, int Seconds)>>)Read, null, null);
+            Call("QueueSave", 120, (Func<Action<long>, Func<(string Path, int Seconds)>>)Read, null, null, null);
             return Get<Task>("_saveTask");
         }
 
