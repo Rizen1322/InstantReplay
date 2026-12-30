@@ -18,12 +18,17 @@ public partial class PluginsPage : PageBase
             Return the file or a single C# code block with its suggested filename. No terminal commands, NuGet,
             separate XAML, external assets or project files. Use the actual SDK below. Include all using directives.
             Implement a single public sealed IAuraPlugin with a parameterless constructor, Start and Dispose.
-            Use the WPF UI thread, keep callbacks fast, stop timers and unsubscribe on Dispose.
+            Use the WPF UI thread for UI and SDK calls, keep callbacks fast, stop timers and unsubscribe on Dispose.
             Register commands in Start. Store preferences in DataDirectory. Do not collect or transmit private data.
             For a settings panel return a responsive WPF element from CreatePanel. Use PluginUi helpers and theme
             resources. Design a clear hierarchy, consistent spacing, readable labels and subtle accent colors.
-            For a video overlay call SetOverlay immediately in Start with a visible, transparent preview at its
-            natural pixel size for 1080p. Refresh only when content changes. Aura handles placement and scaling.
+            Register a video overlay in Start with a visible preview on a transparent background at its natural
+            1080p size. Aura handles placement and scaling. For infrequent changes use SetOverlay on the UI thread.
+            For live input (keys, mouse), use if (aura is ILiveOverlayContext live) and call
+            live.SetLiveOverlay(initial, Update, Corner.BottomLeft, 28) on the UI thread. Avoid DispatcherTimer for input.
+            Aura calls BitmapSource? Update() on a dedicated STA thread. Return null if unchanged, otherwise a Pbgra32
+            image the same size as initial. Use only worker-owned objects or frozen drawings. No UI or IAuraContext calls
+            in Update. Read only the current state of selected buttons. Never log keystrokes.
             Aura can also show the overlay over a game. Do not open your own window. Use a separate WPF tree for Render.
             Pass both Russian and English titles to AddCommand and AddClipCommand.
             For RU/EN use IAuraContext.Language ("ru"/"en") and EventKind.SettingsChanged with Detail "language".
@@ -35,9 +40,13 @@ public partial class PluginsPage : PageBase
             Регистрируй команды в Start. Настройки храни в DataDirectory. Не собирай и не отправляй личные данные.
             Для настроек верни из CreatePanel адаптивную WPF-панель. Используй PluginUi и ресурсы темы Aura.
             Сделай продуманный дизайн с ясной иерархией, ровными отступами, читаемыми подписями и аккуратными акцентами.
-            Если нужна графика в видео, сразу в Start вызови SetOverlay с видимым превью на прозрачном фоне.
-            Подбери естественный размер в пикселях для 1080p. Обновляй только при изменениях. Размещение и масштаб
-            настраивает Aura. Она сама показывает слой поверх игры. Не создавай своё окно. Для Render используй отдельное дерево WPF.
+            Для графики в видео в Start задай видимое превью на прозрачном фоне в размере для 1080p.
+            Для редких обновлений вызывай SetOverlay в UI-потоке. Для клавиш и мыши проверь if (aura is ILiveOverlayContext live)
+            и вызови live.SetLiveOverlay(initial, Update, Corner.BottomLeft, 28) в UI-потоке. Не опрашивай ввод через DispatcherTimer.
+            Aura вызывает BitmapSource? Update() в отдельном STA-потоке. Без изменений возвращай null, иначе изображение
+            Pbgra32 того же размера, что initial. Используй объекты этого потока или замороженные рисунки (Freeze).
+            В Update не обращайся к UI и IAuraContext. Читай только текущее состояние выбранных кнопок, не веди журнал нажатий.
+            Размещение, масштаб и показ поверх игры берёт на себя Aura. Не создавай своё окно. Для Render используй отдельное дерево WPF.
             В AddCommand и AddClipCommand передавай заголовки на русском и английском.
             Для RU/EN используй IAuraContext.Language ("ru"/"en") и EventKind.SettingsChanged с Detail "language".
             """) + "\n\n" + api + """
