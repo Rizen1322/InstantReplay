@@ -16,6 +16,9 @@ internal sealed class OverlayPixels(int size)
     private readonly object _sync = new();
     private Slot? _visible, _spare;
     private long _version;
+    private long _changedAt = long.MinValue;
+    internal long Version => Volatile.Read(ref _version);
+    internal long ChangedAt => Volatile.Read(ref _changedAt);
 
     internal OverlayPixels(byte[] pixels) : this(pixels.Length)
     {
@@ -39,7 +42,11 @@ internal sealed class OverlayPixels(int size)
             {
                 if (_visible is { Readers: 0 } previous) _spare = previous;
                 _visible = next;
-                return ++_version;
+                long version = _version + 1;
+                Volatile.Write(ref _version, version);
+                Volatile.Write(ref _changedAt, (long)(System.Diagnostics.Stopwatch.GetTimestamp() *
+                    (TimeSpan.TicksPerSecond / (double)System.Diagnostics.Stopwatch.Frequency)));
+                return version;
             }
         }
     }

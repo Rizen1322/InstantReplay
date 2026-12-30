@@ -56,7 +56,8 @@ internal sealed class PluginCompositor(ID3D11Device device, ID3D11DeviceContext 
 
     private unsafe void Upload(Sprite sprite, OverlayImage layer)
     {
-        if (sprite.Image == layer) return;
+        // A live layer can update pixels without replacing the UI layout.
+        if (sprite.Image?.Buffer == layer.Buffer && sprite.Image.Version == layer.Buffer.Version) return;
         if (sprite.Image?.Width != layer.Width || sprite.Image.Height != layer.Height)
         {
             sprite.Dispose();

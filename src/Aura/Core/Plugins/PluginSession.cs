@@ -18,7 +18,7 @@ internal sealed record OverlayImage(int Width, int Height, OverlayPixels Buffer,
         : this(width, height, new OverlayPixels(pixels), 1, corner, margin, placement) { }
 }
 
-internal sealed class PluginSession(string id, Action refreshLayers) : IAuraContext, IDisposable, INotifyPropertyChanged
+internal sealed partial class PluginSession(string id, Action refreshLayers) : IAuraContext, ILiveOverlayContext, IDisposable, INotifyPropertyChanged
 {
     private readonly Action _refreshLayers = refreshLayers;
     private readonly CancellationTokenSource _stop = new();
@@ -39,7 +39,8 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
     private string PlacementFile => Path.Combine(DataDirectory, "aura-placement.json");
     private string ScreenFile => Path.Combine(DataDirectory, "aura-screen.enabled");
     private Views.PluginScreenWindow? _screen;
-    private bool _onScreen, _editing, _previewVisible, _useDwmFrame;
+    private bool _onScreen, _useDwmFrame;
+    private volatile bool _editing, _previewVisible, _screenVisible;
     public int ScreenMode => _onScreen ? 1 : 0;
     internal void SetScreenMode(bool show)
     {
@@ -72,6 +73,7 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
     {
         var screen = _screen;
         _screen = null;
+        _screenVisible = false;
         screen?.Close();
     }
 
@@ -86,6 +88,7 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
         {
             _screen ??= Views.PluginScreenWindow.Create(id, _useDwmFrame);
             _screen.Present(Layer, Preview);
+            _screenVisible = _screen.IsVisible;
             _useDwmFrame = _screen.UsesDwmFrame;
             return true;
         }
@@ -274,6 +277,7 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
     public void SetOverlay(BitmapSource? image, Corner corner = Corner.BottomLeft, int margin = 24)
     {
         if (_stop.IsCancellationRequested) return;
+        bool replacingLive = Interlocked.Exchange(ref _live, null) != null;
         if (image == null) Layer = null;
         else
         {
@@ -282,7 +286,7 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
                 throw new ArgumentOutOfRangeException(nameof(image));
             if (image.Format != PixelFormats.Pbgra32)
                 image = new FormatConvertedBitmap(image, PixelFormats.Pbgra32, null, 0);
-            var buffer = Layer is { } old && old.Width == w && old.Height == h
+            var buffer = !replacingLive && Layer is { } old && old.Width == w && old.Height == h
                 ? old.Buffer : new OverlayPixels(w * h * 4);
             long version = buffer.Publish(pixels => image.CopyPixels(pixels, w * 4, 0));
             Layer = new(w, h, buffer, version, corner, Math.Clamp(margin, 0, 4096), _placement);
@@ -303,6 +307,7 @@ internal sealed class PluginSession(string id, Action refreshLayers) : IAuraCont
         _hotkeys.Clear();
         try { _stop.Cancel(); }
         catch (Exception ex) { Log(ex.Message); }
+        StopLiveOverlay();
         try { _plugin?.Dispose(); }
         catch (Exception ex) { Log(ex.Message); }
         _plugin = null;

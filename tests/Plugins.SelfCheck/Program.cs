@@ -32,6 +32,12 @@ internal static partial class Program
         if (SettingsManager.Dir != temp.FullName) throw new Exception("Test directory override failed");
         try
         {
+            if (args is ["--keyframe-motion"])
+            {
+                LoadTheme();
+                TestKeyframeInput(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "PluginTemplate", "Keyframe.cs")), true);
+                return;
+            }
             if (args is ["--screen"])
             {
                 TestDisplayAffinity();
@@ -63,6 +69,7 @@ internal static partial class Program
     // Never open a window, poll input, inspect installed plugins or capture a display on CI.
     private static void TestHeadless()
     {
+        TestKeyframeUpgrade();
         LoadTheme();
         TestWinterTheme();
         TestPageActivity();
@@ -72,6 +79,7 @@ internal static partial class Program
         TestProfileVideoValues();
         var source = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "PluginTemplate", "Keyframe.cs"));
         _ = PluginCompiler.Compile("Keyframe.cs", source, default);
+        TestKeyframeInput(source);
         var package = PluginCompiler.Compile("Overlay.cs", System.Text.Encoding.UTF8.GetBytes(Source), default);
         using var session = new PluginSession("Overlay.cs", () => { });
         session.Start(package);

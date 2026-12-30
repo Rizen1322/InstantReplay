@@ -89,7 +89,6 @@ public sealed class Keyframe : IAuraPlugin
 
     private Options o = new();
     private string FileName => Path.Combine(app.DataDirectory, "keyframe.json");
-    private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(16) };
     private readonly DispatcherTimer saveTimer = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private static bool ValidHex(string s) => s is { Length: 6 } && s.All(Uri.IsHexDigit);
 
@@ -117,9 +116,7 @@ public sealed class Keyframe : IAuraPlugin
         }
         catch (Exception ex) { app.Log(ex.Message); o = new(); }
         Rebuild();
-        timer.Tick += Tick;
         saveTimer.Tick += Save;
-        timer.Start();
     }
 
     private void Save(object? sender, EventArgs e)
@@ -148,8 +145,6 @@ public sealed class Keyframe : IAuraPlugin
 
     public void Dispose()
     {
-        timer.Stop();
-        timer.Tick -= Tick;
         saveTimer.Tick -= Save;
         if (saveTimer.IsEnabled) Save(null, EventArgs.Empty);
         parts.Clear();
@@ -163,7 +158,7 @@ public sealed class Keyframe : IAuraPlugin
     {
         public readonly int Code = code;
         public readonly Drawing Idle = idle, Lit = lit;
-        public bool Down;
+        public bool Down, Physical;
         public long Until;
     }
 
@@ -257,40 +252,47 @@ public sealed class Keyframe : IAuraPlugin
             Mouse(6, "M 2,106 L 14,106 L 19,133 L 7,133 Z");
             Mouse(5, "M 8,140 L 20,140 L 25,167 L 13,167 Z");
         }
-        Render();
+        // A rebuild publishes an independent layout. Only frozen drawings cross threads.
+        var layout = parts.ToArray();
+        var initial = new Renderer(layout, width, height, o.Hold).Draw();
+        var worker = new Renderer(layout, width, height, o.Hold);
+        ((ILiveOverlayContext)app).SetLiveOverlay(initial, worker.Update, Corner.BottomLeft, 28);
     }
 
-    private void Tick(object? sender, EventArgs e)
+    private sealed class Renderer(Part[] layout, int width, int height, int hold)
     {
-        if (!app.IsPreviewVisible && !app.IsCapturing) return;
-        long now = Environment.TickCount64;
-        bool dirty = false;
-        foreach (var p in parts)
+        private DrawingVisual? scene;
+        private RenderTargetBitmap? bitmap;
+
+        public BitmapSource? Update()
         {
-            if (p.Code == 0) continue;
-            bool down = (GetAsyncKeyState(p.Code) & 0x8000) != 0;
-            if (down && !p.Down) p.Until = now + o.Hold;
-            down |= now < p.Until;
-            if (down == p.Down) continue;
-            p.Down = down;
-            dirty = true;
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool dirty = false;
+            foreach (var p in layout)
+            {
+                if (p.Code == 0) continue;
+                bool physical = (GetAsyncKeyState(p.Code) & 0x8000) != 0;
+                if (physical && !p.Physical)
+                    p.Until = now + hold * System.Diagnostics.Stopwatch.Frequency / 1000;
+                p.Physical = physical;
+                bool down = physical || now < p.Until;
+                if (down == p.Down) continue;
+                p.Down = down;
+                dirty = true;
+            }
+            return dirty ? Draw() : null;
         }
-        if (dirty) Render();
-    }
 
-    private readonly DrawingVisual scene = new();
-    private RenderTargetBitmap? bitmap;
-
-    private void Render()
-    {
-        using (var dc = scene.RenderOpen())
-            foreach (var part in parts) dc.DrawDrawing(part.Down ? part.Lit : part.Idle);
-        if (bitmap == null || bitmap.PixelWidth != width || bitmap.PixelHeight != height)
-            bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
-        else
-            bitmap.Clear();
-        bitmap.Render(scene);
-        app.SetOverlay(bitmap, Corner.BottomLeft, 28);
+        public BitmapSource Draw()
+        {
+            scene ??= new DrawingVisual();
+            using (var dc = scene.RenderOpen())
+                foreach (var part in layout) dc.DrawDrawing(part.Down ? part.Lit : part.Idle);
+            if (bitmap == null) bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+            else bitmap.Clear();
+            bitmap.Render(scene);
+            return bitmap;
+        }
     }
 
     private readonly StackPanel root = new();

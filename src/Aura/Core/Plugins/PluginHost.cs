@@ -26,8 +26,18 @@ internal sealed class PluginEntry(string id, bool source = false)
 }
 
 // Обновление оверлея — самостоятельное изменение кадра, даже если WGC не прислал новый фон.
-internal sealed record OverlaySnapshot(OverlayImage[] Layers, long ChangedAt)
+internal sealed record OverlaySnapshot(OverlayImage[] Layers, long LayoutChangedAt)
 {
+    internal long ChangedAt
+    {
+        get
+        {
+            long latest = LayoutChangedAt;
+            foreach (var layer in Layers) latest = Math.Max(latest, layer.Buffer.ChangedAt);
+            return latest;
+        }
+    }
+
     internal long TimestampFor(long capturedAt) => Math.Max(capturedAt, ChangedAt);
 }
 
@@ -139,18 +149,24 @@ internal sealed partial class PluginHost : IDisposable
         entry.Error = null;
     }
 
-    // Однократная установка по профилю. Маркер хранится отдельно от файла и сброса настроек.
+    // Маркер предотвращает повторную установку после удаления. Доверие проверяет ScanSourcesAsync.
     internal static void InstallKeyframe(bool restore = false)
     {
         string data = Path.Combine(SettingsManager.Dir, "PluginData", DefaultFile);
         string marker = Path.Combine(data, ".installed");
-        if (!restore && File.Exists(marker)) return;
-        Directory.CreateDirectory(Root);
-        Directory.CreateDirectory(data);
         string target = Path.Combine(Root, DefaultFile);
-        if (!File.Exists(target))
-            File.Copy(Path.Combine(AppContext.BaseDirectory, "PluginTemplate", DefaultFile), target, overwrite: false);
-        if (!File.Exists(marker)) File.Open(marker, FileMode.CreateNew, FileAccess.Write).Dispose();
+        string template = Path.Combine(AppContext.BaseDirectory, "PluginTemplate", DefaultFile);
+        bool installed = File.Exists(marker);
+        if (!restore && installed && !File.Exists(target)) return;
+        Directory.CreateDirectory(Root);
+        if ((File.GetAttributes(Root) & FileAttributes.ReparsePoint) != 0) return;
+        if (File.Exists(target))
+            UpgradeKeyframe(target, template, LegacyKeyframeHashes);
+        else if (!installed || restore)
+            File.Copy(template, target, overwrite: false);
+        if (installed) return;
+        Directory.CreateDirectory(data);
+        File.Open(marker, FileMode.CreateNew, FileAccess.Write).Dispose();
     }
 
     internal async Task RemoveAsync(PluginEntry entry)

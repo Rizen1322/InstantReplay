@@ -26,6 +26,13 @@ public static class Changelog
 {
     public static ChangelogEntry[] Entries =>
     [
+        new("3.2.7", Loc.Text("Подсветка клавиш в Keyframe", "Keyframe input highlights"),
+        [
+            Loc.Text("Keyframe теперь обрабатывает нажатия и отпускания клавиш и кнопок мыши даже при высокой нагрузке на интерфейс Aura.",
+                     "Keyframe now handles keyboard and mouse button presses and releases even when the Aura interface is busy."),
+            Loc.Text("После обновления стандартной копии Keyframe проверьте код и снова включите плагин. Настройки сохранятся. Изменённые вручную копии останутся без изменений.",
+                     "After the bundled Keyframe updates, review its code and enable it again. Your settings and manually edited copies are preserved."),
+        ]),
         new("3.2.6", Loc.Text("Меньше повторов кадров", "Fewer repeated frames"),
         [
             Loc.Text("Если новый кадр немного задержался, Aura успевает проверить его ещё раз до следующего кадра записи. Это уменьшает рывки при движении.",

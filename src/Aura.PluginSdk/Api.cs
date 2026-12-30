@@ -55,3 +55,15 @@ public interface IAuraContext
     /// <summary>До 4096×4096, максимум 4 Мп. По одному слою на плагин. null убирает слой.</summary>
     void SetOverlay(BitmapSource? image, Corner corner = Corner.BottomLeft, int margin = 24);
 }
+
+/// <summary>Дополнительная возможность для часто меняющихся оверлеев.</summary>
+public interface ILiveOverlayContext
+{
+    /// <summary>
+    /// Регистрация из UI. После неё Aura вызывает update на отдельном STA-потоке
+    /// только во время захвата или показа. Возвращайте null без изменений либо
+    /// Pbgra32 того же размера. Не обращайтесь к UI и IAuraContext из update.
+    /// При замене слоя уже начатый вызов может завершиться на старом буфере.
+    /// </summary>
+    void SetLiveOverlay(BitmapSource initial, Func<BitmapSource?> update, Corner corner, int margin);
+}
